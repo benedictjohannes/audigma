@@ -214,13 +214,15 @@ mod tests {
         use crate::metadata::{AudioMetadata, Picture, PictureType};
 
         let mut out = Vec::new();
-        let mut meta = AudioMetadata::default();
-        meta.title = Some("Flac Title".into());
-        meta.artist = Some("Flac Artist".into());
-        meta.album = Some("Flac Album".into());
-        meta.track_number = Some(7);
-        meta.track_total = Some(14);
-        meta.date = Some("2023".into());
+        let mut meta = AudioMetadata {
+            title: Some("Flac Title".into()),
+            artist: Some("Flac Artist".into()),
+            album: Some("Flac Album".into()),
+            track_number: Some(7),
+            track_total: Some(14),
+            date: Some("2023".into()),
+            ..Default::default()
+        };
         meta.pictures.push(Picture {
             picture_type: PictureType::CoverFront,
             mime_type: "image/jpeg".into(),

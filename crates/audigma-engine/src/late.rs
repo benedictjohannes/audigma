@@ -644,11 +644,11 @@ impl LateEpisodeAggregator {
             episode.totals.headroom.merge(&window);
         }
 
-        if let Some(fill) = self.telemetry.current_fill_ms() {
-            if let Some(episode) = self.episode.as_mut() {
-                episode.sample_interval_fill(fill);
-                episode.totals.sample_fill(fill);
-            }
+        if let Some(fill) = self.telemetry.current_fill_ms()
+            && let Some(episode) = self.episode.as_mut()
+        {
+            episode.sample_interval_fill(fill);
+            episode.totals.sample_fill(fill);
         }
 
         if self.episode.is_some() && mono_now_ns >= self.next_boundary_ns {

@@ -775,22 +775,20 @@ impl OfflinePipeline {
                 if let Some((start_b, end_b)) = tail_manager
                     .process_slice_range(req_bytes * 8)
                     .map(|(s, e)| (s / 8, e / 8))
+                    && end_b > start_b
                 {
-                    if end_b > start_b {
-                        container_writer
-                            .write_stereo_dsd(&dsd_l[start_b..end_b], &dsd_r[start_b..end_b])?;
-                    }
+                    container_writer
+                        .write_stereo_dsd(&dsd_l[start_b..end_b], &dsd_r[start_b..end_b])?;
                 }
             }
             TargetRateSpec::Pcm { .. } => {
                 let pcm_l = self.processor.channel_pcm(0);
                 let pcm_r = self.processor.channel_pcm(1);
 
-                if let Some((start, end)) = tail_manager.process_slice_range(pcm_l.len()) {
-                    if end > start {
-                        container_writer
-                            .write_stereo_pcm(&pcm_l[start..end], &pcm_r[start..end])?;
-                    }
+                if let Some((start, end)) = tail_manager.process_slice_range(pcm_l.len())
+                    && end > start
+                {
+                    container_writer.write_stereo_pcm(&pcm_l[start..end], &pcm_r[start..end])?;
                 }
             }
         }

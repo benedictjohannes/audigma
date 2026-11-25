@@ -46,7 +46,7 @@ pub fn downmix_interleaved_to_stereo(
         }
         2 => {
             // Stereo passthrough
-            for chunk in interleaved[..frames * 2].chunks_exact(2) {
+            for chunk in interleaved[..frames * 2].as_chunks::<2>().0 {
                 out_left.push(chunk[0]);
                 out_right.push(chunk[1]);
             }
@@ -54,7 +54,7 @@ pub fn downmix_interleaved_to_stereo(
         3 => {
             // 3 channels: FL, FR, C
             let norm = 1.0 / (1.0 + CENTER_SURROUND_SCALE);
-            for chunk in interleaved[..frames * 3].chunks_exact(3) {
+            for chunk in interleaved[..frames * 3].as_chunks::<3>().0 {
                 let fl = chunk[0];
                 let fr = chunk[1];
                 let c = chunk[2];
@@ -64,7 +64,7 @@ pub fn downmix_interleaved_to_stereo(
         }
         6 => {
             // 5.1 Surround: [0: FL, 1: FR, 2: C, 3: LFE, 4: SL, 5: SR]
-            for chunk in interleaved[..frames * 6].chunks_exact(6) {
+            for chunk in interleaved[..frames * 6].as_chunks::<6>().0 {
                 let fl = chunk[0];
                 let fr = chunk[1];
                 let c = chunk[2];
@@ -81,7 +81,7 @@ pub fn downmix_interleaved_to_stereo(
         }
         8 => {
             // 7.1 Surround: [0: FL, 1: FR, 2: C, 3: LFE, 4: SL, 5: SR, 6: BL, 7: BR]
-            for chunk in interleaved[..frames * 8].chunks_exact(8) {
+            for chunk in interleaved[..frames * 8].as_chunks::<8>().0 {
                 let fl = chunk[0];
                 let fr = chunk[1];
                 let c = chunk[2];

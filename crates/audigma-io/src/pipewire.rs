@@ -551,18 +551,17 @@ pub fn parse_props_pod(bytes: &[u8]) -> Option<VolumeUpdate> {
                     }
                     _ => {}
                 }
-            } else if prop.key == libspa::sys::SPA_PROP_channelVolumes {
-                if let Value::ValueArray(ValueArray::Float(floats)) = prop.value {
-                    if !floats.is_empty() {
-                        let avg: f32 = floats.iter().sum::<f32>() / floats.len() as f32;
-                        let pct = f_to_pct(avg);
-                        vol_pct = Some(pct);
-                        vol_db = Some(audigma_dsp::alsamixer_percentage_to_db(
-                            pct,
-                            audigma_dsp::DEFAULT_SOFTWARE_MIN_DB,
-                        ));
-                    }
-                }
+            } else if prop.key == libspa::sys::SPA_PROP_channelVolumes
+                && let Value::ValueArray(ValueArray::Float(floats)) = prop.value
+                && !floats.is_empty()
+            {
+                let avg: f32 = floats.iter().sum::<f32>() / floats.len() as f32;
+                let pct = f_to_pct(avg);
+                vol_pct = Some(pct);
+                vol_db = Some(audigma_dsp::alsamixer_percentage_to_db(
+                    pct,
+                    audigma_dsp::DEFAULT_SOFTWARE_MIN_DB,
+                ));
             }
         }
 
@@ -1041,11 +1040,11 @@ impl PipeWireVirtualSink {
                                 } else {
                                     build_buffers_pod(quantum_frames, stride)
                                 };
-                                if let Ok(buf_bytes) = buffers {
-                                    if let Some(buf_pod) = Pod::from_bytes(&buf_bytes) {
-                                        let mut params = [buf_pod];
-                                        let _ = stream.update_params(&mut params);
-                                    }
+                                if let Ok(buf_bytes) = buffers
+                                    && let Some(buf_pod) = Pod::from_bytes(&buf_bytes)
+                                {
+                                    let mut params = [buf_pod];
+                                    let _ = stream.update_params(&mut params);
                                 }
                                 // Re-request the quantum at the new rate: a single latency
                                 // fraction would land off the power-of-two grid in the
@@ -1302,37 +1301,34 @@ impl PipeWireVirtualSink {
                                     let offset = chunk_info.offset() as usize;
                                     let size = chunk_info.size() as usize;
 
-                                    if let Some(raw_bytes) = data.data() {
-                                        if offset + size <= raw_bytes.len() && size > 0 {
-                                            let valid_bytes = &raw_bytes[offset..offset + size];
-                                            let total_floats = valid_bytes.len() / sample_size;
-                                            if total_floats > 0 {
-                                                let mut chunk = TaggedChunk::new(total_floats);
-                                                let mut float_buf =
-                                                    Vec::with_capacity(total_floats);
-                                                for chunk_bytes in
-                                                    valid_bytes.chunks_exact(sample_size)
-                                                {
-                                                    let f = f32::from_le_bytes(
-                                                        chunk_bytes.try_into().unwrap(),
-                                                    );
-                                                    float_buf.push(f as f64);
-                                                }
+                                    if let Some(raw_bytes) = data.data()
+                                        && offset + size <= raw_bytes.len()
+                                        && size > 0
+                                    {
+                                        let valid_bytes = &raw_bytes[offset..offset + size];
+                                        let total_floats = valid_bytes.len() / sample_size;
+                                        if total_floats > 0 {
+                                            let mut chunk = TaggedChunk::new(total_floats);
+                                            let mut float_buf = Vec::with_capacity(total_floats);
+                                            for chunk_bytes in valid_bytes.chunks_exact(sample_size)
+                                            {
+                                                let f = f32::from_le_bytes(
+                                                    chunk_bytes.try_into().unwrap(),
+                                                );
+                                                float_buf.push(f as f64);
+                                            }
 
-                                                chunk.set(cur_gen, n_ch, &float_buf);
-                                                let units = chunk.frames() as u64;
-                                                capture_units_cb.store(units, Ordering::Release);
-                                                buffered_units_cb
-                                                    .fetch_add(units, Ordering::Relaxed);
-                                                if producer.push(chunk).is_err() {
-                                                    let _ = buffered_units_cb.try_update(
-                                                        Ordering::Relaxed,
-                                                        Ordering::Relaxed,
-                                                        |cur| Some(cur.saturating_sub(units)),
-                                                    );
-                                                    dropped_chunks_cb
-                                                        .fetch_add(1, Ordering::Relaxed);
-                                                }
+                                            chunk.set(cur_gen, n_ch, &float_buf);
+                                            let units = chunk.frames() as u64;
+                                            capture_units_cb.store(units, Ordering::Release);
+                                            buffered_units_cb.fetch_add(units, Ordering::Relaxed);
+                                            if producer.push(chunk).is_err() {
+                                                let _ = buffered_units_cb.try_update(
+                                                    Ordering::Relaxed,
+                                                    Ordering::Relaxed,
+                                                    |cur| Some(cur.saturating_sub(units)),
+                                                );
+                                                dropped_chunks_cb.fetch_add(1, Ordering::Relaxed);
                                             }
                                         }
                                     }
@@ -1377,15 +1373,15 @@ impl PipeWireVirtualSink {
                 if let Some(pcm_pod) = Pod::from_bytes(&pcm_pod_bytes) {
                     param_vec.push(pcm_pod);
                 }
-                if let Some(ref dsd_bytes_ref) = dsd_bytes {
-                    if let Some(dsd_pod) = Pod::from_bytes(dsd_bytes_ref) {
-                        param_vec.push(dsd_pod);
-                    }
+                if let Some(ref dsd_bytes_ref) = dsd_bytes
+                    && let Some(dsd_pod) = Pod::from_bytes(dsd_bytes_ref)
+                {
+                    param_vec.push(dsd_pod);
                 }
-                if let Some(ref buf_bytes_ref) = init_buffers_bytes {
-                    if let Some(buf_pod) = Pod::from_bytes(buf_bytes_ref) {
-                        param_vec.push(buf_pod);
-                    }
+                if let Some(ref buf_bytes_ref) = init_buffers_bytes
+                    && let Some(buf_pod) = Pod::from_bytes(buf_bytes_ref)
+                {
+                    param_vec.push(buf_pod);
                 }
 
                 if stream

@@ -223,11 +223,13 @@ mod tests {
         use crate::metadata::{AudioMetadata, Picture, PictureType};
 
         let mut buffer = Cursor::new(Vec::new());
-        let mut meta = AudioMetadata::default();
-        meta.title = Some("DSD Title".into());
-        meta.artist = Some("DSD Artist".into());
-        meta.album = Some("DSD Album".into());
-        meta.track_number = Some(5);
+        let mut meta = AudioMetadata {
+            title: Some("DSD Title".into()),
+            artist: Some("DSD Artist".into()),
+            album: Some("DSD Album".into()),
+            track_number: Some(5),
+            ..Default::default()
+        };
         meta.pictures.push(Picture {
             picture_type: PictureType::CoverFront,
             mime_type: "image/jpeg".into(),

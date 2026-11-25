@@ -114,9 +114,9 @@ impl PcmRateHz {
     /// Determines whether this PCM rate belongs to the `44.1 kHz` or `48 kHz` clock family.
     #[inline]
     pub const fn rate_family(self) -> RateFamily {
-        if self.0 > 0 && self.0 % 44_100 == 0 {
+        if self.0 > 0 && self.0.is_multiple_of(44_100) {
             RateFamily::Hz44100
-        } else if self.0 > 0 && self.0 % 48_000 == 0 {
+        } else if self.0 > 0 && self.0.is_multiple_of(48_000) {
             RateFamily::Hz48000
         } else {
             RateFamily::Other
@@ -126,7 +126,7 @@ impl PcmRateHz {
     /// If `target` is an exact power-of-two multiple (`2^K`) of `self`, returns `Some(K)`.
     #[inline]
     pub const fn power_of_two_stages_to(self, target: PcmRateHz) -> Option<u32> {
-        if self.0 == 0 || target.0 < self.0 || target.0 % self.0 != 0 {
+        if self.0 == 0 || target.0 < self.0 || !target.0.is_multiple_of(self.0) {
             return None;
         }
         let ratio = target.0 / self.0;
@@ -239,7 +239,7 @@ impl DsdBitRateHz {
     /// Constructs a `DsdBitRateHz` if it is a valid non-zero multiple of 32 (required for `DSD_U32`/byte framing).
     #[inline]
     pub const fn new(hz: u32) -> Option<Self> {
-        if hz == 0 || hz % 32 != 0 {
+        if hz == 0 || !hz.is_multiple_of(32) {
             None
         } else {
             Some(Self(hz))
@@ -309,9 +309,9 @@ impl DsdBitRateHz {
     /// Returns the clock family (`44.1 kHz` vs `48 kHz`) of this DSD rate.
     #[inline]
     pub const fn rate_family(self) -> RateFamily {
-        if self.0 > 0 && self.0 % (44_100 * 64) == 0 {
+        if self.0 > 0 && self.0.is_multiple_of(44_100 * 64) {
             RateFamily::Hz44100
-        } else if self.0 > 0 && self.0 % (48_000 * 64) == 0 {
+        } else if self.0 > 0 && self.0.is_multiple_of(48_000 * 64) {
             RateFamily::Hz48000
         } else {
             RateFamily::Other
@@ -338,7 +338,7 @@ impl DsdBitRateHz {
     /// If `target` PCM rate is an exact power-of-two decimation submultiple (`f_bit / 2^M`), returns `Some(M)`.
     #[inline]
     pub const fn power_of_two_decimation_stages_to(self, target: PcmRateHz) -> Option<u32> {
-        if target.0 == 0 || self.0 < target.0 || self.0 % target.0 != 0 {
+        if target.0 == 0 || self.0 < target.0 || !self.0.is_multiple_of(target.0) {
             return None;
         }
         let ratio = self.0 / target.0;

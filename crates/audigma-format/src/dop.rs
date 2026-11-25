@@ -167,7 +167,7 @@ impl DopPacker {
                 right: right_msb_bytes.len(),
             });
         }
-        if left_msb_bytes.len() % DSD_BYTES_PER_DOP_FRAME != 0 {
+        if !left_msb_bytes.len().is_multiple_of(DSD_BYTES_PER_DOP_FRAME) {
             return Err(FormatError::UnalignedDsdByteCount {
                 count: left_msb_bytes.len(),
                 required_multiple: DSD_BYTES_PER_DOP_FRAME,
@@ -259,7 +259,7 @@ pub fn unpack_stereo_dop_frames(
 ) -> Result<(Vec<u8>, Vec<u8>), FormatError> {
     let sample_bytes = format.bytes_per_sample();
     let frame_bytes = format.bytes_per_stereo_frame();
-    if in_frames.len() % frame_bytes != 0 {
+    if !in_frames.len().is_multiple_of(frame_bytes) {
         return Err(FormatError::UnalignedDsdByteCount {
             count: in_frames.len(),
             required_multiple: frame_bytes,
@@ -283,14 +283,14 @@ pub fn unpack_stereo_dop_frames(
             });
         }
 
-        if let Some(exp) = expected_marker {
-            if l_marker != exp {
-                return Err(FormatError::InvalidDopMarker {
-                    frame_index: frame_idx,
-                    left_marker: l_marker,
-                    right_marker: r_marker,
-                });
-            }
+        if let Some(exp) = expected_marker
+            && l_marker != exp
+        {
+            return Err(FormatError::InvalidDopMarker {
+                frame_index: frame_idx,
+                left_marker: l_marker,
+                right_marker: r_marker,
+            });
         }
 
         expected_marker = Some(if l_marker == DOP_MARKER_EVEN {

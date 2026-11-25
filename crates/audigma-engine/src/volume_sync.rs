@@ -232,10 +232,8 @@ impl VolumeSync {
                 }
             }
         }
-        if !mute_echo {
-            if let Some(m) = r.is_muted {
-                control.set_muted(m);
-            }
+        if !mute_echo && let Some(m) = r.is_muted {
+            control.set_muted(m);
         }
         // The stream already holds the reported value; nothing to push back.
         let mut state = known;

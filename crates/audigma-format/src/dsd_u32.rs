@@ -35,7 +35,7 @@ pub fn pack_stereo_dsd_u32_be(
             right: right_msb_bytes.len(),
         });
     }
-    if left_msb_bytes.len() % DSD_BYTES_PER_U32_WORD != 0 {
+    if !left_msb_bytes.len().is_multiple_of(DSD_BYTES_PER_U32_WORD) {
         return Err(FormatError::UnalignedDsdByteCount {
             count: left_msb_bytes.len(),
             required_multiple: DSD_BYTES_PER_U32_WORD,
@@ -72,7 +72,7 @@ pub fn unpack_stereo_dsd_u32_be(
     in_frames: &[u8],
     bitrev: bool,
 ) -> Result<(Vec<u8>, Vec<u8>), FormatError> {
-    if in_frames.len() % STEREO_DSD_U32_FRAME_BYTES != 0 {
+    if !in_frames.len().is_multiple_of(STEREO_DSD_U32_FRAME_BYTES) {
         return Err(FormatError::UnalignedDsdByteCount {
             count: in_frames.len(),
             required_multiple: STEREO_DSD_U32_FRAME_BYTES,
@@ -83,7 +83,7 @@ pub fn unpack_stereo_dsd_u32_be(
     let mut left = Vec::with_capacity(num_frames * DSD_BYTES_PER_U32_WORD);
     let mut right = Vec::with_capacity(num_frames * DSD_BYTES_PER_U32_WORD);
 
-    for frame in in_frames.chunks_exact(STEREO_DSD_U32_FRAME_BYTES) {
+    for frame in in_frames.as_chunks::<STEREO_DSD_U32_FRAME_BYTES>().0 {
         for &b in &frame[0..4] {
             left.push(if bitrev { b.reverse_bits() } else { b });
         }

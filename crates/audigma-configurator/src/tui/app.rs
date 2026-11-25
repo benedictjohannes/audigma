@@ -333,10 +333,10 @@ impl App {
         }
         let mut resolved = BTreeMap::new();
         for f in self.catalog.fields() {
-            if f.kind == FieldKind::Value {
-                if let Some(d) = &f.default {
-                    resolved.insert(f.path.clone(), d.clone());
-                }
+            if f.kind == FieldKind::Value
+                && let Some(d) = &f.default
+            {
+                resolved.insert(f.path.clone(), d.clone());
             }
         }
         resolved.extend(set.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -533,10 +533,10 @@ impl App {
                 .iter()
                 .map(|(i, o)| {
                     let mut label = option_label(&o.key, &o.label);
-                    if let Some((u, Some(r))) = &recommended {
-                        if *r == o.key {
-                            label.push_str(&format!(" (Recommended for {})", use_case_label(*u)));
-                        }
+                    if let Some((u, Some(r))) = &recommended
+                        && *r == o.key
+                    {
+                        label.push_str(&format!(" (Recommended for {})", use_case_label(*u)));
                     }
                     ListItem {
                         label,
@@ -771,12 +771,12 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.guided_sel = self.guided_sel.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => self.guided_sel = (self.guided_sel + 1).min(last),
             KeyCode::Backspace | KeyCode::Char('b') if !discovering => {
-                if let Some(g) = self.guided.as_mut() {
-                    if g.back(&mut self.draft) {
-                        self.refresh();
-                        self.sync_use_case();
-                        self.guided_sync();
-                    }
+                if let Some(g) = self.guided.as_mut()
+                    && g.back(&mut self.draft)
+                {
+                    self.refresh();
+                    self.sync_use_case();
+                    self.guided_sync();
                 }
             }
             KeyCode::Char('r') if !discovering => {
@@ -883,13 +883,12 @@ impl App {
         if let Some((id, path)) = self.pending_assist.take() {
             let still_there =
                 self.popup.is_none() && self.focused_field().is_some_and(|f| f.path == path);
-            if still_there {
-                if let Some(f) = self.focused_field().cloned() {
-                    if let Some(p) = self.assist_list(&id, &f) {
-                        self.notice = None;
-                        self.popup = Some(p);
-                    }
-                }
+            if still_there
+                && let Some(f) = self.focused_field().cloned()
+                && let Some(p) = self.assist_list(&id, &f)
+            {
+                self.notice = None;
+                self.popup = Some(p);
             }
         }
     }
@@ -1008,10 +1007,10 @@ impl App {
                 None => {}
             },
             KeyCode::Backspace | KeyCode::Delete => {
-                if let Some(Row::Field(p)) = self.focused() {
-                    if self.set.contains_key(&p) {
-                        self.unset(&p);
-                    }
+                if let Some(Row::Field(p)) = self.focused()
+                    && self.set.contains_key(&p)
+                {
+                    self.unset(&p);
                 }
             }
             KeyCode::Char(']') => self.help_scroll = self.help_scroll.saturating_add(3),
@@ -1325,14 +1324,13 @@ impl App {
         if let (Some([lo, hi]), Some(x)) = (
             self.catalog.field(path).and_then(|f| f.range),
             value.as_f64(),
-        ) {
-            if x < lo || x > hi {
-                return Err(format!(
-                    "Must be between {} and {}.",
-                    show_num(lo),
-                    show_num(hi)
-                ));
-            }
+        ) && (x < lo || x > hi)
+        {
+            return Err(format!(
+                "Must be between {} and {}.",
+                show_num(lo),
+                show_num(hi)
+            ));
         }
         self.draft.set(path, &value).map_err(|e| e.to_string())?;
         self.refresh();

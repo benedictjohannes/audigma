@@ -618,10 +618,10 @@ impl Catalog {
                     "`{p}`: set either default or default_text, not both"
                 ));
             }
-            if let Some([lo, hi]) = f.range {
-                if lo > hi {
-                    return invalid(format!("`{p}`: range min exceeds max"));
-                }
+            if let Some([lo, hi]) = f.range
+                && lo > hi
+            {
+                return invalid(format!("`{p}`: range min exceeds max"));
             }
             for id in &f.assist {
                 if !self.assists.contains_key(id) {

@@ -283,58 +283,57 @@ fn draw_guided(f: &mut Frame, app: &App, area: Rect) {
         .guided
         .as_ref()
         .filter(|_| matches!(view.id.as_str(), "discover" | "rate"))
+        && !g.discovery.is_empty()
     {
-        if !g.discovery.is_empty() {
-            lines.push(Line::default());
-            lines.push(Line::styled("Results (estimates)", BOLD));
-            for (key, state) in &g.discovery.tiers {
-                use crate::guided::TierState as T;
-                let (mark, text, st) = match state {
-                    T::Untested => ("  ", "not run".to_string(), DIM),
-                    T::Running => (
-                        "> ",
-                        format!("measuring {}", progress_bar(g.discovery.progress, 20)),
-                        WARN,
-                    ),
-                    T::Passed {
-                        throughput_x,
-                        p999_percent,
-                    } => (
-                        "ok",
-                        format!(
-                            "{throughput_x:.1}x real time, p99.9 at {p999_percent:.0}% of the block budget"
-                        ),
-                        OK,
-                    ),
-                    T::Failed {
-                        throughput_x,
-                        p999_percent,
-                    } => (
-                        "x ",
-                        format!(
-                            "fails the gates: {throughput_x:.1}x real time, p99.9 at {p999_percent:.0}%"
-                        ),
-                        ERR,
-                    ),
-                    T::Error { message: m } => ("! ", format!("not measured: {m}"), ERR),
-                    T::Cancelled => ("  ", "cancelled".to_string(), DIM),
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" {mark} "), st),
-                    Span::raw(format!("{:<16}", g.tier_label(key))),
-                    Span::styled(text, st),
-                ]));
-            }
-            if app
-                .guided
-                .as_ref()
-                .is_some_and(|g| g.discovery_stale(&app.draft))
-            {
-                lines.push(Line::styled(
-                    "The quality settings changed since: these results are out of date.",
+        lines.push(Line::default());
+        lines.push(Line::styled("Results (estimates)", BOLD));
+        for (key, state) in &g.discovery.tiers {
+            use crate::guided::TierState as T;
+            let (mark, text, st) = match state {
+                T::Untested => ("  ", "not run".to_string(), DIM),
+                T::Running => (
+                    "> ",
+                    format!("measuring {}", progress_bar(g.discovery.progress, 20)),
                     WARN,
-                ));
-            }
+                ),
+                T::Passed {
+                    throughput_x,
+                    p999_percent,
+                } => (
+                    "ok",
+                    format!(
+                        "{throughput_x:.1}x real time, p99.9 at {p999_percent:.0}% of the block budget"
+                    ),
+                    OK,
+                ),
+                T::Failed {
+                    throughput_x,
+                    p999_percent,
+                } => (
+                    "x ",
+                    format!(
+                        "fails the gates: {throughput_x:.1}x real time, p99.9 at {p999_percent:.0}%"
+                    ),
+                    ERR,
+                ),
+                T::Error { message: m } => ("! ", format!("not measured: {m}"), ERR),
+                T::Cancelled => ("  ", "cancelled".to_string(), DIM),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {mark} "), st),
+                Span::raw(format!("{:<16}", g.tier_label(key))),
+                Span::styled(text, st),
+            ]));
+        }
+        if app
+            .guided
+            .as_ref()
+            .is_some_and(|g| g.discovery_stale(&app.draft))
+        {
+            lines.push(Line::styled(
+                "The quality settings changed since: these results are out of date.",
+                WARN,
+            ));
         }
     }
     let height = inner.height as usize;
@@ -578,13 +577,13 @@ pub fn help_lines(app: &App, width: u16, option: Option<usize>) -> Vec<Line<'sta
             out.push(Line::default());
             out.extend(detail);
         }
-    } else if let (Some(n), Some(v)) = (&fd.also_integer, app.resolved_value(&fd.path)) {
-        if v.is_i64() || v.is_u64() {
-            out.push(Line::default());
-            out.push(Line::styled(format!("{}: {}", n.label, n.summary), BOLD));
-            if !n.description.trim().is_empty() {
-                out.extend(render(&n.description, width, Style::default()));
-            }
+    } else if let (Some(n), Some(v)) = (&fd.also_integer, app.resolved_value(&fd.path))
+        && (v.is_i64() || v.is_u64())
+    {
+        out.push(Line::default());
+        out.push(Line::styled(format!("{}: {}", n.label, n.summary), BOLD));
+        if !n.description.trim().is_empty() {
+            out.extend(render(&n.description, width, Style::default()));
         }
     }
     out.push(Line::default());
@@ -598,20 +597,20 @@ pub fn help_lines(app: &App, width: u16, option: Option<usize>) -> Vec<Line<'sta
         facts.push_str(&format!(" Range: {lo} to {hi}."));
     }
     out.extend(render(&facts, width, DIM));
-    if let Some(uc) = app.use_case {
-        if let Some(r) = fd.recommended.get(&uc) {
-            out.push(Line::default());
-            out.extend(render(
-                &format!(
-                    "Recommended for {}: `{}`. {}",
-                    use_case_label(uc),
-                    show_value(&r.value),
-                    r.why
-                ),
-                width,
-                Style::default().fg(Color::Cyan),
-            ));
-        }
+    if let Some(uc) = app.use_case
+        && let Some(r) = fd.recommended.get(&uc)
+    {
+        out.push(Line::default());
+        out.extend(render(
+            &format!(
+                "Recommended for {}: `{}`. {}",
+                use_case_label(uc),
+                show_value(&r.value),
+                r.why
+            ),
+            width,
+            Style::default().fg(Color::Cyan),
+        ));
     }
     if !fd.applies_to.is_empty() {
         let cmds: Vec<String> = fd

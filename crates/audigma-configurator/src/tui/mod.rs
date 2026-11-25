@@ -40,17 +40,17 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Res
             return Ok(());
         }
         let mut effects = Vec::new();
-        if event::poll(Duration::from_millis(80))? {
-            if let Event::Key(key) = event::read()? {
-                effects.extend(app.handle_key(key));
-            }
+        if event::poll(Duration::from_millis(80))?
+            && let Event::Key(key) = event::read()?
+        {
+            effects.extend(app.handle_key(key));
         }
         perform(effects, &mut probe_rx, &mut bench);
-        if let Some(rx) = &probe_rx {
-            if let Ok(report) = rx.try_recv() {
-                app.on_probe(report);
-                probe_rx = None;
-            }
+        if let Some(rx) = &probe_rx
+            && let Ok(report) = rx.try_recv()
+        {
+            app.on_probe(report);
+            probe_rx = None;
         }
         if let Some(b) = &bench {
             let mut finished = false;
@@ -59,10 +59,8 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Res
                 finished |= !matches!(ev, benchmark::BenchmarkEvent::Progress { .. });
                 effects.extend(app.on_bench(ev));
             }
-            if finished {
-                if let Some(b) = bench.take() {
-                    let _ = b.wait();
-                }
+            if finished && let Some(b) = bench.take() {
+                let _ = b.wait();
             }
             perform(effects, &mut probe_rx, &mut bench);
         }

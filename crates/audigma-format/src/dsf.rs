@@ -307,7 +307,7 @@ pub fn parse_stereo_dsf_file(
 
     let payload = &payload[..header.data_payload_bytes as usize];
     let stereo_block_bytes = DSF_BLOCK_SIZE_PER_CHANNEL * 2;
-    if payload.len() % stereo_block_bytes != 0 {
+    if !payload.len().is_multiple_of(stereo_block_bytes) {
         return Err(FormatError::InvalidDsfHeader(
             "DSF data payload is not a multiple of 8192 bytes (2 * 4096)",
         ));

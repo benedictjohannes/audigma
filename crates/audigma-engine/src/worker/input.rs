@@ -149,10 +149,9 @@ impl InputDspConfig {
         if let InputResampling::Adaptive {
             max_correction_ppm, ..
         } = self.resampling
+            && (!controls.drift_ppm.is_finite() || controls.drift_ppm.abs() > max_correction_ppm)
         {
-            if !controls.drift_ppm.is_finite() || controls.drift_ppm.abs() > max_correction_ppm {
-                return Err(invalid("ASRC correction exceeds the prepared worker limit"));
-            }
+            return Err(invalid("ASRC correction exceeds the prepared worker limit"));
         }
         Ok(())
     }

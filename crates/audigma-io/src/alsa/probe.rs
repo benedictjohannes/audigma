@@ -344,10 +344,10 @@ pub fn parse_stream0(content: &str) -> Vec<UsbAltsetInfo> {
                 &mut current_rates,
                 &mut current_dsd_raw,
             );
-            if let Some(num_str) = trimmed.strip_prefix("Altset ") {
-                if let Ok(num) = num_str.trim().parse::<u32>() {
-                    current_altset = Some(num);
-                }
+            if let Some(num_str) = trimmed.strip_prefix("Altset ")
+                && let Ok(num) = num_str.trim().parse::<u32>()
+            {
+                current_altset = Some(num);
             }
         } else if let Some(fmt_val) = trimmed.strip_prefix("Format: ") {
             current_format = Some(fmt_val.trim().to_string());
@@ -423,10 +423,10 @@ pub fn read_proc_active_status<P: AsRef<Path>>(
             if let Ok(val) = p.trim().parse::<u64>() {
                 period_size = val;
             }
-        } else if let Some(b) = l.strip_prefix("buffer_size: ") {
-            if let Ok(val) = b.trim().parse::<u64>() {
-                buffer_size = val;
-            }
+        } else if let Some(b) = l.strip_prefix("buffer_size: ")
+            && let Ok(val) = b.trim().parse::<u64>()
+        {
+            buffer_size = val;
         }
     }
 
@@ -468,98 +468,97 @@ pub fn probe_alsa_devices_procfs_only() -> Result<AlsaProbeReport, String> {
             continue;
         }
 
-        if let Some(first_space) = trimmed.find(' ') {
-            if let Ok(index) = trimmed[..first_space].parse::<i32>() {
-                let rest = trimmed[first_space..].trim();
-                if let (Some(start_id), Some(end_id)) = (rest.find('['), rest.find(']')) {
-                    let card_id = rest[start_id + 1..end_id].trim().to_string();
-                    let colon_idx = rest.find(':');
-                    let name = colon_idx
-                        .map(|c| rest[c + 1..].trim().to_string())
-                        .unwrap_or_else(|| card_id.clone());
+        if let Some(first_space) = trimmed.find(' ')
+            && let Ok(index) = trimmed[..first_space].parse::<i32>()
+        {
+            let rest = trimmed[first_space..].trim();
+            if let (Some(start_id), Some(end_id)) = (rest.find('['), rest.find(']')) {
+                let card_id = rest[start_id + 1..end_id].trim().to_string();
+                let colon_idx = rest.find(':');
+                let name = colon_idx
+                    .map(|c| rest[c + 1..].trim().to_string())
+                    .unwrap_or_else(|| card_id.clone());
 
-                    // The next line often contains long description
-                    let longname = if let Some(next_l) = lines.peek() {
-                        if next_l.starts_with("  ") || next_l.starts_with('\t') {
-                            lines.next().unwrap_or("").trim().to_string()
-                        } else {
-                            name.clone()
-                        }
+                // The next line often contains long description
+                let longname = if let Some(next_l) = lines.peek() {
+                    if next_l.starts_with("  ") || next_l.starts_with('\t') {
+                        lines.next().unwrap_or("").trim().to_string()
                     } else {
                         name.clone()
-                    };
-
-                    let usb_id_path = format!("/proc/asound/card{index}/usbid");
-                    let usb_id = fs::read_to_string(&usb_id_path)
-                        .ok()
-                        .map(|s| s.trim().to_string());
-
-                    let stream0_path = format!("/proc/asound/card{index}/stream0");
-                    let usb_altsets = fs::read_to_string(&stream0_path)
-                        .ok()
-                        .map(|s| parse_stream0(&s))
-                        .unwrap_or_default();
-
-                    let status_path = format!("/proc/asound/card{index}/pcm0p/sub0/status");
-                    let hw_params_path = format!("/proc/asound/card{index}/pcm0p/sub0/hw_params");
-                    let active_status = read_proc_active_status(&status_path, &hw_params_path);
-                    let is_busy = active_status.is_some();
-
-                    let mut formats_set = BTreeSet::new();
-                    let mut rates_set = BTreeSet::new();
-                    let mut dsd_raw = None;
-
-                    for alt in &usb_altsets {
-                        formats_set.insert(alt.format.clone());
-                        for &r in &alt.rates_hz {
-                            rates_set.insert(r);
-                        }
-                        if alt.dsd_raw.is_some() && dsd_raw.is_none() {
-                            dsd_raw = alt.dsd_raw.clone();
-                        }
                     }
+                } else {
+                    name.clone()
+                };
 
-                    let formats: Vec<String> = formats_set.into_iter().collect();
-                    let rates_hz: Vec<u32> = rates_set.into_iter().collect();
-                    let (native_dsd, dop) =
-                        analyze_capabilities(&formats, &rates_hz, dsd_raw.clone());
+                let usb_id_path = format!("/proc/asound/card{index}/usbid");
+                let usb_id = fs::read_to_string(&usb_id_path)
+                    .ok()
+                    .map(|s| s.trim().to_string());
 
-                    let capabilities = if !formats.is_empty() || !rates_hz.is_empty() {
-                        Some(DeviceCapabilities {
-                            formats,
-                            rates_hz,
-                            min_channels: 2,
-                            max_channels: 2,
-                            native_dsd,
-                            dop,
-                            usb_altsets,
-                        })
-                    } else {
-                        None
-                    };
+                let stream0_path = format!("/proc/asound/card{index}/stream0");
+                let usb_altsets = fs::read_to_string(&stream0_path)
+                    .ok()
+                    .map(|s| parse_stream0(&s))
+                    .unwrap_or_default();
 
-                    let dev_report = AlsaDeviceReport {
-                        card_index: index,
-                        device_index: 0,
-                        id: card_id.clone(),
-                        name: name.clone(),
-                        device_path: format!("hw:CARD={card_id},DEV=0"),
-                        is_busy,
-                        active_status,
-                        capabilities,
-                        error: None,
-                    };
+                let status_path = format!("/proc/asound/card{index}/pcm0p/sub0/status");
+                let hw_params_path = format!("/proc/asound/card{index}/pcm0p/sub0/hw_params");
+                let active_status = read_proc_active_status(&status_path, &hw_params_path);
+                let is_busy = active_status.is_some();
 
-                    cards.push(AlsaCardReport {
-                        index,
-                        id: card_id,
-                        name,
-                        longname,
-                        usb_id,
-                        devices: vec![dev_report],
-                        mixer_controls: Vec::new(),
-                    });
+                let mut formats_set = BTreeSet::new();
+                let mut rates_set = BTreeSet::new();
+                let mut dsd_raw = None;
+
+                for alt in &usb_altsets {
+                    formats_set.insert(alt.format.clone());
+                    for &r in &alt.rates_hz {
+                        rates_set.insert(r);
+                    }
+                    if alt.dsd_raw.is_some() && dsd_raw.is_none() {
+                        dsd_raw = alt.dsd_raw.clone();
+                    }
                 }
+
+                let formats: Vec<String> = formats_set.into_iter().collect();
+                let rates_hz: Vec<u32> = rates_set.into_iter().collect();
+                let (native_dsd, dop) = analyze_capabilities(&formats, &rates_hz, dsd_raw.clone());
+
+                let capabilities = if !formats.is_empty() || !rates_hz.is_empty() {
+                    Some(DeviceCapabilities {
+                        formats,
+                        rates_hz,
+                        min_channels: 2,
+                        max_channels: 2,
+                        native_dsd,
+                        dop,
+                        usb_altsets,
+                    })
+                } else {
+                    None
+                };
+
+                let dev_report = AlsaDeviceReport {
+                    card_index: index,
+                    device_index: 0,
+                    id: card_id.clone(),
+                    name: name.clone(),
+                    device_path: format!("hw:CARD={card_id},DEV=0"),
+                    is_busy,
+                    active_status,
+                    capabilities,
+                    error: None,
+                };
+
+                cards.push(AlsaCardReport {
+                    index,
+                    id: card_id,
+                    name,
+                    longname,
+                    usb_id,
+                    devices: vec![dev_report],
+                    mixer_controls: Vec::new(),
+                });
             }
         }
     }

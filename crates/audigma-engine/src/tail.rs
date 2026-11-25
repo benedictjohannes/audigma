@@ -88,16 +88,16 @@ impl TailManager {
         let mut end = chunk_len;
 
         // Check if we have hit the target sample ceiling in TrimToDuration mode
-        if self.policy == TailPolicy::TrimToDuration {
-            if let Some(target) = self.target_output_samples {
-                let remaining = target.saturating_sub(self.samples_written);
-                if remaining == 0 {
-                    return None;
-                }
-                let available = (end - start) as u64;
-                if available > remaining {
-                    end = start + (remaining as usize);
-                }
+        if self.policy == TailPolicy::TrimToDuration
+            && let Some(target) = self.target_output_samples
+        {
+            let remaining = target.saturating_sub(self.samples_written);
+            if remaining == 0 {
+                return None;
+            }
+            let available = (end - start) as u64;
+            if available > remaining {
+                end = start + (remaining as usize);
             }
         }
 
@@ -108,10 +108,10 @@ impl TailManager {
 
     /// Returns `true` if `TrimToDuration` has reached its target output sample count.
     pub fn is_target_satisfied(&self) -> bool {
-        if self.policy == TailPolicy::TrimToDuration {
-            if let Some(target) = self.target_output_samples {
-                return self.samples_written >= target;
-            }
+        if self.policy == TailPolicy::TrimToDuration
+            && let Some(target) = self.target_output_samples
+        {
+            return self.samples_written >= target;
         }
         false
     }

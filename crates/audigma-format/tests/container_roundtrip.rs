@@ -12,15 +12,17 @@ use audigma_format::wav_writer::PcmWavWriter;
 use std::io::Cursor;
 
 fn create_sample_metadata() -> AudioMetadata {
-    let mut meta = AudioMetadata::default();
-    meta.title = Some("Audigma Anthem".to_string());
-    meta.artist = Some("Audigma Artist".to_string());
-    meta.album = Some("Hi-Res Album".to_string());
-    meta.date = Some("2025".to_string());
-    meta.genre = Some("Audiophile".to_string());
-    meta.track_number = Some(7);
-    meta.track_total = Some(10);
-    meta.comment = Some("Bit-perfect test".to_string());
+    let mut meta = AudioMetadata {
+        title: Some("Audigma Anthem".to_string()),
+        artist: Some("Audigma Artist".to_string()),
+        album: Some("Hi-Res Album".to_string()),
+        date: Some("2025".to_string()),
+        genre: Some("Audiophile".to_string()),
+        track_number: Some(7),
+        track_total: Some(10),
+        comment: Some("Bit-perfect test".to_string()),
+        ..Default::default()
+    };
     meta.pictures.push(Picture {
         picture_type: PictureType::CoverFront,
         mime_type: "image/jpeg".to_string(),

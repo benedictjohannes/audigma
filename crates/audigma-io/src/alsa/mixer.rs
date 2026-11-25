@@ -93,24 +93,24 @@ impl AlsaHardwareMixer {
             let mut matched = None;
             for &candidate in CANDIDATE_MIXER_CONTROLS {
                 let id = SelemId::new(candidate, 0);
-                if let Some(selem) = mixer.find_selem(&id) {
-                    if selem.has_playback_volume() {
-                        matched = Some((candidate.to_string(), 0));
-                        break;
-                    }
+                if let Some(selem) = mixer.find_selem(&id)
+                    && selem.has_playback_volume()
+                {
+                    matched = Some((candidate.to_string(), 0));
+                    break;
                 }
             }
 
             // 3. Fallback: scan all selems on the card for any element with playback volume
             if matched.is_none() {
                 for elem in mixer.iter() {
-                    if let Some(selem) = Selem::new(elem) {
-                        if selem.has_playback_volume() {
-                            let id = selem.get_id();
-                            if let Ok(name) = id.get_name() {
-                                matched = Some((name.to_string(), id.get_index()));
-                                break;
-                            }
+                    if let Some(selem) = Selem::new(elem)
+                        && selem.has_playback_volume()
+                    {
+                        let id = selem.get_id();
+                        if let Ok(name) = id.get_name() {
+                            matched = Some((name.to_string(), id.get_index()));
+                            break;
                         }
                     }
                 }

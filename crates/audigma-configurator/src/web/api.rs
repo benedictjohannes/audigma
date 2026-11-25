@@ -181,12 +181,11 @@ pub fn handle(sh: &Arc<Shared>, req: &Request) -> Response {
         );
     }
     let safe = matches!(req.method.as_str(), "GET" | "HEAD");
-    if !safe {
-        if let Some(origin) = req.header("origin") {
-            if req.header("host") != Some(origin_authority(origin)) {
-                return json_err(403, &ApiError::new("cross-origin request refused"));
-            }
-        }
+    if !safe
+        && let Some(origin) = req.header("origin")
+        && req.header("host") != Some(origin_authority(origin))
+    {
+        return json_err(403, &ApiError::new("cross-origin request refused"));
     }
     // First visit: trade the URL token for a cookie and drop it from the address bar.
     if req.method == "GET" && !req.path.starts_with("/api/") && req.query("token").is_some() {

@@ -1326,34 +1326,35 @@ impl Settings {
             ));
         }
 
-        if let Some(gain) = &self.gain {
-            if ![0.0, 0.25, 0.5].contains(&gain.dsd_safety_margin_db) {
-                return Err(SettingsError::invalid(
-                    "gain.dsd_safety_margin_db",
-                    "must be 0, 0.25 or 0.5",
-                ));
-            }
+        if let Some(gain) = &self.gain
+            && ![0.0, 0.25, 0.5].contains(&gain.dsd_safety_margin_db)
+        {
+            return Err(SettingsError::invalid(
+                "gain.dsd_safety_margin_db",
+                "must be 0, 0.25 or 0.5",
+            ));
         }
 
-        if let Some(resampler) = &self.resampler {
-            if resampler.modulator_order != 5 && resampler.modulator_order != 7 {
-                return Err(SettingsError::invalid(
-                    "resampler.modulator_order",
-                    "must be 5 or 7",
-                ));
-            }
+        if let Some(resampler) = &self.resampler
+            && resampler.modulator_order != 5
+            && resampler.modulator_order != 7
+        {
+            return Err(SettingsError::invalid(
+                "resampler.modulator_order",
+                "must be 5 or 7",
+            ));
         }
 
         // Validate [input] channel positions and stdio constraints (Design.md §3.4 & §5.3)
         if let Some(input) = &self.input {
             if let Some(positions) = &input.channel_positions {
-                if let Some(ch) = input.channels {
-                    if positions.len() != ch as usize {
-                        return Err(SettingsError::invalid(
-                            "input.channel_positions",
-                            "length must strictly match channels",
-                        ));
-                    }
+                if let Some(ch) = input.channels
+                    && positions.len() != ch as usize
+                {
+                    return Err(SettingsError::invalid(
+                        "input.channel_positions",
+                        "length must strictly match channels",
+                    ));
                 }
                 for pos in positions {
                     if !is_valid_channel_position(pos) {
@@ -1365,59 +1366,57 @@ impl Settings {
                 }
             }
 
-            if let Some(ref dsd) = input.dsd {
-                if let Some(gain_db) = dsd.gain_db {
-                    if !(-30.0..=30.0).contains(&gain_db) || gain_db.is_nan() {
-                        return Err(SettingsError::invalid(
-                            "input.dsd.gain_db",
-                            "must be between -30.0 and +30.0 dB",
-                        ));
-                    }
-                }
+            if let Some(ref dsd) = input.dsd
+                && let Some(gain_db) = dsd.gain_db
+                && (!(-30.0..=30.0).contains(&gain_db) || gain_db.is_nan())
+            {
+                return Err(SettingsError::invalid(
+                    "input.dsd.gain_db",
+                    "must be between -30.0 and +30.0 dB",
+                ));
             }
 
-            if let Some(ms) = input.buffer_ms {
-                if !(5..=500).contains(&ms) {
-                    return Err(SettingsError::invalid(
-                        "input.buffer_ms",
-                        "must be between 5 and 500 ms",
-                    ));
-                }
+            if let Some(ms) = input.buffer_ms
+                && !(5..=500).contains(&ms)
+            {
+                return Err(SettingsError::invalid(
+                    "input.buffer_ms",
+                    "must be between 5 and 500 ms",
+                ));
             }
         }
 
         // Validate [gain] ranges against the representable volume span.
         // This mirrors `audigma set volume`, so a config file cannot request gain
         // the volume curve cannot represent (and `play -v 80` fails loudly too).
-        if let Some(gain) = &self.gain {
-            if !gain.preamp_db.is_finite()
+        if let Some(gain) = &self.gain
+            && (!gain.preamp_db.is_finite()
                 || !(audigma_dsp::MIN_VOLUME_DB..=audigma_dsp::MAX_VOLUME_DB)
-                    .contains(&gain.preamp_db)
-            {
-                return Err(SettingsError::invalid(
-                    "gain.preamp_db",
-                    "must be between -120.0 and +12.0 dB",
-                ));
-            }
+                    .contains(&gain.preamp_db))
+        {
+            return Err(SettingsError::invalid(
+                "gain.preamp_db",
+                "must be between -120.0 and +12.0 dB",
+            ));
         }
 
         // Validate [output] & [target] cross-field constraints (Design.md §1.4 & §5.3)
         if let Some(output) = &self.output {
-            if let Some(wait) = output.device_wait_ms {
-                if wait < -1 {
-                    return Err(SettingsError::invalid(
-                        "output.device_wait_ms",
-                        "must be >= -1",
-                    ));
-                }
+            if let Some(wait) = output.device_wait_ms
+                && wait < -1
+            {
+                return Err(SettingsError::invalid(
+                    "output.device_wait_ms",
+                    "must be >= -1",
+                ));
             }
-            if let Some(keep) = output.keep_audio_sink_ms {
-                if keep < -1 {
-                    return Err(SettingsError::invalid(
-                        "output.keep_audio_sink_ms",
-                        "must be >= -1",
-                    ));
-                }
+            if let Some(keep) = output.keep_audio_sink_ms
+                && keep < -1
+            {
+                return Err(SettingsError::invalid(
+                    "output.keep_audio_sink_ms",
+                    "must be >= -1",
+                ));
             }
 
             // Exclusive ALSA needs an explicit hardware device (no implicit "default").
@@ -1431,15 +1430,14 @@ impl Settings {
             }
 
             // DSD output must never return to PipeWire normal PCM graph (Design.md §1.4)
-            if let Some(target) = &self.target {
-                if target.format == TargetFormat::Dsd
-                    && output.backend == Some(OutputBackend::Pipewire)
-                {
-                    return Err(SettingsError::invalid(
-                        "output.backend",
-                        "cannot be \"pipewire\" when [target] format = \"dsd\"; DSD output needs exclusive ALSA",
-                    ));
-                }
+            if let Some(target) = &self.target
+                && target.format == TargetFormat::Dsd
+                && output.backend == Some(OutputBackend::Pipewire)
+            {
+                return Err(SettingsError::invalid(
+                    "output.backend",
+                    "cannot be \"pipewire\" when [target] format = \"dsd\"; DSD output needs exclusive ALSA",
+                ));
             }
         }
 

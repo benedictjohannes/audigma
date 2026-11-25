@@ -685,7 +685,7 @@ impl AudioMetadata {
             body.push(0x00); // null terminator
 
             // RIFF word alignment
-            if subchunk_len % 2 != 0 {
+            if !subchunk_len.is_multiple_of(2) {
                 body.push(0x00);
             }
         }
@@ -770,7 +770,7 @@ pub fn parse_wav_riff_metadata<R: std::io::Read + std::io::Seek>(
                     }
                     remaining -= sub_len;
                     // 2-byte word alignment
-                    if sub_len % 2 != 0 && remaining > 0 {
+                    if !sub_len.is_multiple_of(2) && remaining > 0 {
                         let mut pad = [0u8; 1];
                         let _ = reader.read_exact(&mut pad);
                         remaining -= 1;
@@ -780,7 +780,7 @@ pub fn parse_wav_riff_metadata<R: std::io::Read + std::io::Seek>(
                 let _ = reader.seek(std::io::SeekFrom::Current((chunk_len - 4) as i64));
             }
         } else {
-            let pad = if chunk_len % 2 != 0 { 1 } else { 0 };
+            let pad = if !chunk_len.is_multiple_of(2) { 1 } else { 0 };
             if reader
                 .seek(std::io::SeekFrom::Current((chunk_len + pad) as i64))
                 .is_err()
@@ -850,12 +850,14 @@ mod tests {
 
     #[test]
     fn test_id3_roundtrip() {
-        let mut meta = AudioMetadata::default();
-        meta.title = Some("Cold Cold Heart".into());
-        meta.artist = Some("Norah Jones".into());
-        meta.album = Some("Come Away With Me".into());
-        meta.track_number = Some(3);
-        meta.date = Some("2012".into());
+        let mut meta = AudioMetadata {
+            title: Some("Cold Cold Heart".into()),
+            artist: Some("Norah Jones".into()),
+            album: Some("Come Away With Me".into()),
+            track_number: Some(3),
+            date: Some("2012".into()),
+            ..Default::default()
+        };
         meta.pictures.push(Picture {
             picture_type: PictureType::CoverFront,
             mime_type: "image/jpeg".into(),

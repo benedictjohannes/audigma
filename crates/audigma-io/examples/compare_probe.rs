@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Deinterleave probe_dump bytes [L0, R0, L1, R1, ...]
     let mut pw_l = Vec::new();
     let mut pw_r = Vec::new();
-    for chunk in dump_bytes.chunks_exact(2).take(4096) {
+    for chunk in dump_bytes.as_chunks::<2>().0.iter().take(4096) {
         pw_l.push(chunk[0]);
         pw_r.push(chunk[1]);
     }

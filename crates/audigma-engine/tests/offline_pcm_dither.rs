@@ -55,7 +55,9 @@ fn wav_i16(bytes: Vec<u8>) -> Vec<i16> {
 
 fn raw_i16(bytes: &[u8]) -> Vec<i16> {
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|b| i16::from_le_bytes([b[0], b[1]]))
         .collect()
 }
@@ -122,7 +124,9 @@ fn raw_s24le_uses_24_bit_scale() {
         settings(SampleFormat::S24Le, DitherType::None, None),
     );
     let max = bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]).abs())
         .max()
         .unwrap();

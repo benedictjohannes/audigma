@@ -256,17 +256,17 @@ pub fn check(settings: &Settings, probe: &AlsaProbeReport) -> Vec<CapabilityFind
                     &mut out,
                 );
             }
-            if let Some(name) = target.sample_format.and_then(alsa_format_name) {
-                if !caps.formats.iter().any(|f| f == name) {
-                    out.push(finding(
-                        "target.sample_format",
-                        Severity::Error,
-                        format!(
-                            "The device does not offer {name}; it offers {}.",
-                            caps.formats.join(", ")
-                        ),
-                    ));
-                }
+            if let Some(name) = target.sample_format.and_then(alsa_format_name)
+                && !caps.formats.iter().any(|f| f == name)
+            {
+                out.push(finding(
+                    "target.sample_format",
+                    Severity::Error,
+                    format!(
+                        "The device does not offer {name}; it offers {}.",
+                        caps.formats.join(", ")
+                    ),
+                ));
             }
         }
     }

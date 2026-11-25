@@ -118,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let n_planes = datas.len();
 
                 // For the first 10 buffers and every 100th buffer, print chunk metadata
-                if buffer_count <= 10 || buffer_count % 100 == 0 {
+                if buffer_count <= 10 || buffer_count.is_multiple_of(100) {
                     print!("[probe buf #{buffer_count}] planes={n_planes} ");
                     for (i, d) in datas.iter().enumerate() {
                         let c = d.chunk();

@@ -119,32 +119,30 @@ pub fn resolve_card_index(device_str: &str) -> Option<u32> {
     if let Some(card_part) = device_str.strip_prefix("hw:CARD=") {
         let card_name = card_part.split(',').next().unwrap_or("").trim();
         // Check /proc/asound/<name> symlink if present
-        if let Ok(target) = std::fs::read_link(format!("/proc/asound/{card_name}")) {
-            if let Some(file_name) = target.file_name().and_then(|f| f.to_str()) {
-                if let Some(idx_str) = file_name.strip_prefix("card") {
-                    if let Ok(idx) = idx_str.parse::<u32>() {
-                        return Some(idx);
-                    }
-                }
-            }
+        if let Ok(target) = std::fs::read_link(format!("/proc/asound/{card_name}"))
+            && let Some(file_name) = target.file_name().and_then(|f| f.to_str())
+            && let Some(idx_str) = file_name.strip_prefix("card")
+            && let Ok(idx) = idx_str.parse::<u32>()
+        {
+            return Some(idx);
         }
         #[cfg(feature = "alsa")]
         {
-            if let Ok(c_str) = CString::new(card_name) {
-                if let Ok(card) = alsa::Card::from_str(&c_str) {
-                    return Some(card.get_index() as u32);
-                }
+            if let Ok(c_str) = CString::new(card_name)
+                && let Ok(card) = alsa::Card::from_str(&c_str)
+            {
+                return Some(card.get_index() as u32);
             }
             for c in alsa::card::Iter::new().flatten() {
-                if let Ok(name) = c.get_name() {
-                    if name.eq_ignore_ascii_case(card_name) {
-                        return Some(c.get_index() as u32);
-                    }
+                if let Ok(name) = c.get_name()
+                    && name.eq_ignore_ascii_case(card_name)
+                {
+                    return Some(c.get_index() as u32);
                 }
-                if let Ok(longname) = c.get_longname() {
-                    if longname.eq_ignore_ascii_case(card_name) {
-                        return Some(c.get_index() as u32);
-                    }
+                if let Ok(longname) = c.get_longname()
+                    && longname.eq_ignore_ascii_case(card_name)
+                {
+                    return Some(c.get_index() as u32);
                 }
             }
         }
@@ -175,22 +173,22 @@ pub fn is_alsa_device_present(device: &str) -> bool {
         // If format is hw:CARD=<name>,... check card by name
         if let Some(card_part) = device.strip_prefix("hw:CARD=") {
             let target_name = card_part.split(',').next().unwrap_or("").trim();
-            if let Ok(c_str) = CString::new(target_name) {
-                if alsa::Card::from_str(&c_str).is_ok() {
-                    return true;
-                }
+            if let Ok(c_str) = CString::new(target_name)
+                && alsa::Card::from_str(&c_str).is_ok()
+            {
+                return true;
             }
 
             for c in alsa::card::Iter::new().flatten() {
-                if let Ok(name) = c.get_name() {
-                    if name.eq_ignore_ascii_case(target_name) {
-                        return true;
-                    }
+                if let Ok(name) = c.get_name()
+                    && name.eq_ignore_ascii_case(target_name)
+                {
+                    return true;
                 }
-                if let Ok(longname) = c.get_longname() {
-                    if longname.eq_ignore_ascii_case(target_name) {
-                        return true;
-                    }
+                if let Ok(longname) = c.get_longname()
+                    && longname.eq_ignore_ascii_case(target_name)
+                {
+                    return true;
                 }
             }
 
@@ -198,18 +196,17 @@ pub fn is_alsa_device_present(device: &str) -> bool {
         }
 
         // If format is hw:<index>,... check card index
-        if let Some(stripped) = device.strip_prefix("hw:") {
-            if let Some(idx_str) = stripped.split(',').next() {
-                if let Ok(idx) = idx_str.parse::<i32>() {
-                    for c in alsa::card::Iter::new().flatten() {
-                        if c.get_index() == idx {
-                            return true;
-                        }
-                    }
-
-                    return false;
+        if let Some(stripped) = device.strip_prefix("hw:")
+            && let Some(idx_str) = stripped.split(',').next()
+            && let Ok(idx) = idx_str.parse::<i32>()
+        {
+            for c in alsa::card::Iter::new().flatten() {
+                if c.get_index() == idx {
+                    return true;
                 }
             }
+
+            return false;
         }
 
         // Fallback: check if we can open the card/device ctl
@@ -258,10 +255,10 @@ pub fn wait_for_alsa_device(
                 None
             };
             while !cancel_flag.load(Ordering::Relaxed) {
-                if let Some(lim) = limit {
-                    if start.elapsed() >= lim {
-                        return Ok(false);
-                    }
+                if let Some(lim) = limit
+                    && start.elapsed() >= lim
+                {
+                    return Ok(false);
                 }
                 std::thread::sleep(Duration::from_millis(100));
                 if is_alsa_device_present(device) {

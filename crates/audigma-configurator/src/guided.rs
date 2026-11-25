@@ -306,16 +306,14 @@ impl Guided {
         if let (Some(Value::String(dev)), Some(Ok(report))) = (
             m.get("output.device").cloned(),
             probe.map(|p| p.alsa.as_ref()),
-        ) {
-            if let Some((_, d)) = capability::find_device(report, &dev) {
-                if let Some(c) = &d.capabilities {
-                    m.insert(
-                        "device.native_dsd".into(),
-                        Value::Bool(c.native_dsd.supported),
-                    );
-                    m.insert("device.dop".into(), Value::Bool(c.dop.supported));
-                }
-            }
+        ) && let Some((_, d)) = capability::find_device(report, &dev)
+            && let Some(c) = &d.capabilities
+        {
+            m.insert(
+                "device.native_dsd".into(),
+                Value::Bool(c.native_dsd.supported),
+            );
+            m.insert("device.dop".into(), Value::Bool(c.dop.supported));
         }
         m
     }
@@ -340,29 +338,29 @@ impl Guided {
             .filter(|c| c.show_if.as_ref().is_none_or(|s| s.eval(r)))
             .cloned()
             .collect();
-        if let Some(id) = &step.presets {
-            if let Some(a) = catalog.assist(id) {
-                for p in &a.presets {
-                    // A bundle never sets a key that is hidden for this target (the modulator
-                    // order on a PCM target).
-                    let sets = p
-                        .values
-                        .iter()
-                        .filter(|(k, _)| catalog.is_visible(k, r))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    out.push(ChoiceDef {
-                        key: p.key.clone(),
-                        label: p.label.clone(),
-                        summary: p.summary.clone(),
-                        description: None,
-                        caution: None,
-                        show_if: None,
-                        sets,
-                        unsets: Vec::new(),
-                        use_case: None,
-                    });
-                }
+        if let Some(id) = &step.presets
+            && let Some(a) = catalog.assist(id)
+        {
+            for p in &a.presets {
+                // A bundle never sets a key that is hidden for this target (the modulator
+                // order on a PCM target).
+                let sets = p
+                    .values
+                    .iter()
+                    .filter(|(k, _)| catalog.is_visible(k, r))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                out.push(ChoiceDef {
+                    key: p.key.clone(),
+                    label: p.label.clone(),
+                    summary: p.summary.clone(),
+                    description: None,
+                    caution: None,
+                    show_if: None,
+                    sets,
+                    unsets: Vec::new(),
+                    use_case: None,
+                });
             }
         }
         out
@@ -389,11 +387,11 @@ impl Guided {
         let backup = draft.clone();
         let current = set_values(draft);
         for p in &c.unsets {
-            if current.contains_key(p) {
-                if let Err(e) = draft.unset(p) {
-                    *draft = backup;
-                    return Err(format!("{p}: {e}"));
-                }
+            if current.contains_key(p)
+                && let Err(e) = draft.unset(p)
+            {
+                *draft = backup;
+                return Err(format!("{p}: {e}"));
             }
         }
         for (p, v) in &c.sets {

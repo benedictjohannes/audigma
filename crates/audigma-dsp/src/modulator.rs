@@ -400,7 +400,7 @@ impl<C: CrfbCore> GenericCrfbModulator<C> {
         input: &[f64],
         out_bytes: &mut [u8],
     ) -> Result<(), ModulatorError> {
-        if input.len() % 8 != 0 {
+        if !input.len().is_multiple_of(8) {
             return Err(ModulatorError::UnalignedInputLength {
                 len: input.len(),
                 alignment: 8,
@@ -484,7 +484,7 @@ impl<C: CrfbCore> GenericCrfbModulator<C> {
         input: &[f64],
         out_words: &mut [u32],
     ) -> Result<(), ModulatorError> {
-        if input.len() % 32 != 0 {
+        if !input.len().is_multiple_of(32) {
             return Err(ModulatorError::UnalignedInputLength {
                 len: input.len(),
                 alignment: 32,

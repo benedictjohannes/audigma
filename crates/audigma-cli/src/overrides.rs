@@ -57,10 +57,9 @@ pub fn parse_override_value(raw_value: &str) -> toml::Value {
         // extracted, so extra keys in the fragment cannot leak into the table.
         if let Ok(toml::Value::Table(mut doc)) =
             toml::from_str::<toml::Value>(&format!("v = {trimmed}"))
+            && let Some(value) = doc.remove("v")
         {
-            if let Some(value) = doc.remove("v") {
-                return value;
-            }
+            return value;
         }
     }
     toml::Value::String(trimmed.to_string())

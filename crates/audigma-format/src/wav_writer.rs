@@ -160,29 +160,29 @@ impl<W: Write + Seek> PcmWavWriter<W> {
             .finalize()
             .map_err(|e| FormatError::EncoderError(format!("failed to finalize WAV: {e}")))?;
 
-        if let Some(ref meta) = self.metadata {
-            if let Some(info_bytes) = meta.encode_wav_riff_info_chunk() {
-                let mut inner = self.inner.lock().unwrap();
-                let end_pos = inner
-                    .seek(SeekFrom::End(0))
-                    .map_err(|e| FormatError::IoError(e.to_string()))?;
-                inner
-                    .write_all(&info_bytes)
-                    .map_err(|e| FormatError::IoError(e.to_string()))?;
+        if let Some(ref meta) = self.metadata
+            && let Some(info_bytes) = meta.encode_wav_riff_info_chunk()
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let end_pos = inner
+                .seek(SeekFrom::End(0))
+                .map_err(|e| FormatError::IoError(e.to_string()))?;
+            inner
+                .write_all(&info_bytes)
+                .map_err(|e| FormatError::IoError(e.to_string()))?;
 
-                let new_total_size = end_pos + (info_bytes.len() as u64);
-                let new_riff_size = (new_total_size.saturating_sub(8)) as u32;
+            let new_total_size = end_pos + (info_bytes.len() as u64);
+            let new_riff_size = (new_total_size.saturating_sub(8)) as u32;
 
-                inner
-                    .seek(SeekFrom::Start(4))
-                    .map_err(|e| FormatError::IoError(e.to_string()))?;
-                inner
-                    .write_all(&new_riff_size.to_le_bytes())
-                    .map_err(|e| FormatError::IoError(e.to_string()))?;
-                inner
-                    .flush()
-                    .map_err(|e| FormatError::IoError(e.to_string()))?;
-            }
+            inner
+                .seek(SeekFrom::Start(4))
+                .map_err(|e| FormatError::IoError(e.to_string()))?;
+            inner
+                .write_all(&new_riff_size.to_le_bytes())
+                .map_err(|e| FormatError::IoError(e.to_string()))?;
+            inner
+                .flush()
+                .map_err(|e| FormatError::IoError(e.to_string()))?;
         }
 
         Ok(frames)
@@ -231,13 +231,15 @@ mod tests {
         use crate::metadata::AudioMetadata;
 
         let mut buffer = Cursor::new(Vec::new());
-        let mut meta = AudioMetadata::default();
-        meta.title = Some("WAV Song".into());
-        meta.artist = Some("WAV Artist".into());
-        meta.album = Some("WAV Album".into());
-        meta.date = Some("2024".into());
-        meta.genre = Some("Acoustic".into());
-        meta.track_number = Some(2);
+        let meta = AudioMetadata {
+            title: Some("WAV Song".into()),
+            artist: Some("WAV Artist".into()),
+            album: Some("WAV Album".into()),
+            date: Some("2024".into()),
+            genre: Some("Acoustic".into()),
+            track_number: Some(2),
+            ..Default::default()
+        };
 
         let mut writer = PcmWavWriter::new(&mut buffer, PcmRateHz::PCM_48000, SampleFormat::S16Le)
             .unwrap()
