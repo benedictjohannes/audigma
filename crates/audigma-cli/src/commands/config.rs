@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use audigma_dsp::rates::PcmRateHz;
+use audigma_engine::PipelineTopology;
 use audigma_settings::Settings;
 use clap::{Args, Subcommand};
 use serde_json::json;
@@ -78,13 +79,18 @@ pub fn run_config(args: ConfigArgs) -> Result<(), CliError> {
                 CliError::Config(format!("unsupported input sample rate {input_rate} Hz"))
             })?;
             let plan = settings.explain_for_input_rate(pcm_rate)?;
+            let topology = PipelineTopology::resolve(pcm_rate, plan.stream_spec.target)?;
+            let applied = plan
+                .dsp_config
+                .apodization
+                .applied_at(topology.stage0_rate());
 
             if json {
                 let json_val = json!({
                     "config_file": path.display().to_string(),
                     "input_rate_hz": input_rate,
                     "phase": plan.dsp_config.phase,
-                    "apodization": plan.dsp_config.apodization,
+                    "apodization": applied.pass_edge_hz().map_or(json!("off"), |hz| json!(hz)),
                     "target_spec": format!("{:?}", plan.stream_spec.target),
                     "total_configured_gain_db": plan.dsp_config.total_configured_gain_db(),
                     "preamp_db": plan.dsp_config.preamp_db,
@@ -98,7 +104,10 @@ pub fn run_config(args: ConfigArgs) -> Result<(), CliError> {
             } else {
                 println!("Configuration: {}", path.display());
                 println!("Input Rate:    {} Hz", input_rate);
-                println!("Filter:        {}", plan.dsp_config.filter_description());
+                println!(
+                    "Filter:        {}",
+                    topology.filter_description(&plan.dsp_config)
+                );
                 println!("Target:        {:?}", plan.stream_spec.target);
                 println!(
                     "Total Gain:    {:.2} dB (preamp: {:.2} dB, headroom: {:.2} dB)",

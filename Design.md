@@ -182,19 +182,23 @@ decode / unpack / DSD decimation
    - Rational mode: exact output phases (one bank row per reduced output phase, e.g. 160 rows for 44.1k → 48k, 147 for 48k → 44.1k). ASRC: 256 rows, 4-point Lagrange interpolation between rows (interpolation error far below the prototype stopband).
 2. **Staged $2\times$ Half-Band FIR Cascade:** Power-of-two upsampling ($2^K$) cascades $2\times$ half-band FIR stages (zero even taps, 0.5 centre tap). There is no quality preset: every filter is designed for $\ge 140\text{ dB}$ image rejection (`tools/design/design_halfband.py`).
    - **Construction:** exact half-band (Vaidyanathan-Nguyen): a one-band minimax filter of length $(N+1)/2$ is interleaved with the 0.5 centre tap, with DC pinned inside the minimax (a narrow, heavily weighted band at DC), so unity DC costs no rejection. A half-band has equal pass and stop ripple, so the rejection fixes the passband deviation ($\approx 10^{-6}\text{ dB}$); there is no separate ripple goal.
-   - **Per-stage designs:** stage $k$ outputs at $88.2\text{ kHz} \cdot 2^k$ (44.1 kHz family; the 48 kHz family runs the same tables, so every edge scales by 48/44.1). Passband 20 kHz at every stage, stopband at the mirror $f_s/2 - 20\text{ kHz}$. Stage 0 has 199 taps (145.7 dB), stage 1 31 taps; stages 2+ use the shortest length that reaches the target (19/15/11/11/7/7/7 taps for stages 2..8).
+   - **Per-stage designs:** stage $k$ outputs at $88.2\text{ kHz} \cdot 2^k$ (44.1 kHz family; the 48 kHz family runs the same half-band tables, so every edge scales by 48/44.1). Passband 20 kHz at every stage, stopband at the mirror $f_s/2 - 20\text{ kHz}$. Stage 0 has 199 taps (145.7 dB), stage 1 31 taps; stages 2+ use the shortest length that reaches the target (19/15/11/11/7/7/7 taps for stages 2..8).
    - **Decimation** (DSD inputs, and PCM inputs above the target tier) runs the same designs from its output backwards: its last stage (into the output rate) is stage 0, the one before it stage 1, and so on, so each stage rejects exactly what would alias into the output passband. Decimation is always linear phase.
 3. **Filter Controls (`[resampler]`):**
    - `phase = "linear" | "minimum"`: minimum phase is the homomorphic minimum-phase equivalent of each linear-phase design (same magnitude, causal energy).
-   - `apodization = "off" | 18000 | 18500 | 19000 | 20000` (default `"off"`; `"gentle"` is an alias for `19000`; any other value fails validation). `"off"` uses the half-band stage 0 (stopband 24.1 kHz). A pass edge (Hz, 44.1 kHz-family sources; scaled by 48/44.1 for 48 kHz sources) replaces stage 0 with a Kaiser-windowed apodizing low-pass from that edge to a 22.05 kHz stopband (the source Nyquist, which is what makes it apodizing), $\ge 140\text{ dB}$, linear or minimum phase. Apodization affects stage 0 only.
+   - `apodization = "off" | 18000 | 18500 | 19000 | 20000` (default `"off"`; `"gentle"` is an alias for `19000`; any other value fails validation). `"off"` uses the half-band stage 0 (stopband 24.1 kHz). Any other value replaces stage 0 with a Kaiser-windowed apodizing low-pass whose stopband is the source Nyquist (which is what makes it apodizing), $\ge 140\text{ dB}$, linear or minimum phase. Apodization affects stage 0 only, and the rate stage 0 interpolates from (the source rate, or the rate a cross-family source is converted to) decides the filter:
+     - **44.1 kHz:** the value is the pass edge in Hz; stopband 22.05 kHz.
+     - **48 kHz:** every value runs one design, pass edge 20 kHz, stopband 24 kHz. The 4 kHz transition is as wide as the 18 kHz edge's at 44.1 kHz, so it is flat to 20 kHz and rings as briefly.
+     - **88.2 kHz and above, or no interpolation stage** (a PCM target at or below the source rate): the half-band, as with `"off"`. An apodizing filter there would act only above 40 kHz.
 
-| Apodization | Stage-0 taps | -3 dB point | Gain @ 19 kHz | Gain @ 20 kHz | Gain @ 22.05 kHz |
+| Stage 0 | Taps | -3 dB point | Gain @ 19 kHz | Gain @ 20 kHz | Gain @ source Nyquist |
 |---|---:|---:|---:|---:|---:|
-| `off` | 199 | 21.8 kHz | 0.0 dB | 0.0 dB | -6.0 dB |
-| `18000` | 209 | 19.7 kHz | -0.2 dB | -5.7 dB | $\le -140$ dB |
-| `18500` | 237 | 20.0 kHz | 0.0 dB | -2.8 dB | $\le -140$ dB |
-| `19000` | 277 | 20.3 kHz | 0.0 dB | -0.8 dB | $\le -140$ dB |
-| `20000` | 409 | 20.9 kHz | 0.0 dB | 0.0 dB | $\le -140$ dB |
+| 44.1 kHz, `off` | 199 | 21.8 kHz | 0.0 dB | 0.0 dB | -6.0 dB |
+| 44.1 kHz, `18000` | 209 | 19.7 kHz | -0.2 dB | -5.7 dB | $\le -140$ dB |
+| 44.1 kHz, `18500` | 237 | 20.0 kHz | 0.0 dB | -2.8 dB | $\le -140$ dB |
+| 44.1 kHz, `19000` | 277 | 20.3 kHz | 0.0 dB | -0.8 dB | $\le -140$ dB |
+| 44.1 kHz, `20000` | 409 | 20.9 kHz | 0.0 dB | 0.0 dB | $\le -140$ dB |
+| 48 kHz, any value but `off` | 229 | 21.7 kHz | 0.0 dB | 0.0 dB | $\le -140$ dB |
 
 ### 4.3 1-Bit Delta-Sigma Modulator (CRFB)
 - **Topology:** `f64` 5th-order Cascade of Resonators with Feedback (**CRFB**) as the baseline modulator for `DSD64`, `DSD128`, `DSD256`, and `DSD512` (`[resampler] modulator_order = 7` optional).
@@ -540,7 +544,7 @@ Every filter setting and modulator order is verified by automated measurements i
    - **Bit-exact reference:** the direct-modulator record must equal, bit for bit, a Python run of the designed CRFB loop on the same input.
 2. **Linear-Path Measurements:**
    - Measurements drive the production DSP code and never re-implement it; constants the analysis needs (tap and phase counts, resampling ratio) are read back from the implementation, so the analysis cannot drift from it.
-   - **Cascade:** the impulse response of the implemented cascade (every phase x apodization, K in {1, 2, 3, 4, 6, 9}) gives passband ripple, droop, image rejection in the bands $k \cdot f_s \pm 20\text{ kHz}$ and group delay; it must equal, sample by sample, the cascade rebuilt from the `design_halfband.py` taps of every stage, stage 0 must reproduce the design's ripple and rejection, and coherent tones must agree with the impulse-response prediction.
+   - **Cascade:** the impulse response of the implemented cascade (every phase x apodization at a 44.1 kHz stage 0, `off` and the apodizing design at a 48 kHz stage 0, K in {1, 2, 3, 4, 6, 9}) gives passband ripple, droop, image rejection in the bands $k \cdot f_s \pm 20\text{ kHz}$ and group delay; it must equal, sample by sample, the cascade rebuilt from the `design_halfband.py` taps of every stage, stage 0 must reproduce the design's ripple and rejection, and coherent tones must agree with the impulse-response prediction.
    - **Resampler:** coherent tones through rational resampling (every 44.1k/48k matched tier, both directions) and ASRC (several drifts and ratios) plus multi-tier downsampling (96k → 44.1k, 88.2k → 48k) and stopband tones (alias levels) give gain, worst spur and residual; every filter bank a resampler builds must equal `design_src.py` to 1e-14.
    - Quality figures are gated by the requirements of item 6 (image rejection and passband deviation for the cascade, in-band error for the resampler); the method checks (design match, tone vs impulse, tables vs generator) also fail the run.
    - Reports: one file per family in `docs/measurements/` (`modulator.md`, `cascade.md`, `resampler.md`, `signal.md`, `presets.md`) and an index `README.md`. Spectral verification is fully deterministic and machine-independent.

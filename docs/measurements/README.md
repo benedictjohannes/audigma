@@ -11,7 +11,7 @@ This index lists the per-family reports and the invariant check. Filter and resa
 | Report | Contents | Headline |
 |---|---|---|
 | [Modulator](modulator.md) | CRFB modulators: direct-sine verification against the synthesis oracle, stability envelope. | Stable in all stress cases; DSD64 in-band SNR 115 dB (5th) / 134 dB (7th); 0 failing check(s) |
-| [Cascade](cascade.md) | Half-band interpolation cascade as implemented (impulse response, tones) and cascade + modulator end to end. | Worst image rejection 145.8 dB over 60 filter/stage combinations; 0 failing check(s) |
+| [Cascade](cascade.md) | Half-band interpolation cascade as implemented (impulse response, tones) and cascade + modulator end to end. | Worst image rejection 145.8 dB over 84 filter/stage combinations; 0 failing check(s) |
 | [Resampler](resampler.md) | Polyphase rational SRC (44.1k <-> 48k families) and ASRC (clock-drift tracking). | Worst spur on 1-18 kHz tones: 44.1k->48k -146 dBc, 48k->44.1k -157 dBc, ASRC at +50 ppm -146 dBc; worst in-band error -141.4 dB re input (requirement <= -141); 0 failing check(s) |
 | [Signal](signal.md) | Production DSD chain (gain L - M, DC blocker, cascade, dithered modulator): quality tiers, level sweep, dither, DC, IMD, ultrasonic noise, rate families. | Production chain: DSD64 DR (A) 118 dB (5th) / 137 dB (7th); quality tiers (§8.6) met, documented exception DSD64 5th order (DR (A)); 0 failing check(s) |
 | [NTF presets](presets.md) | `[resampler] modulator_ntf` presets: per preset, order and rate, bit-exact against the pinned design, stability at L, quality against the preset's target. | 64 preset cells: bit-exact against the pinned designs, stable at L; 5 documented target shortfall(s) (Design.md §8.6); 0 failing check(s) |

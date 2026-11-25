@@ -22,8 +22,8 @@ pub use tables::{
 };
 
 pub use config::{
-    Apodization, DitherType, DspConfiguration, FilterPhase, ModulatorNtf, OverloadPolicy,
-    SampleFormat, StreamSpec, TargetFormat, TargetRateSpec,
+    Apodization, AppliedApodization, DitherType, DspConfiguration, FilterPhase, ModulatorNtf,
+    OverloadPolicy, SampleFormat, StreamSpec, TargetFormat, TargetRateSpec,
 };
 pub use dc_blocker::{DC_BLOCKER_CORNER_HZ, DcBlocker};
 pub use defaults::{

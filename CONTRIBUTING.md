@@ -98,7 +98,7 @@ AI coding assistants (Claude, Codex, Antigravity, Cursor, etc.) are welcomed in 
 ## 6. Development Prerequisites & Building
 
 ### Prerequisites (Linux)
-- **Rust:** Rust 1.85+ (2024 edition).
+- **Rust:** Rust 1.95+ (2024 edition).
 - **System Libraries:**
   - ALSA development headers (`libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora).
   - PipeWire development headers (`libpipewire-0.3-dev`, `libspa-0.2-dev`).

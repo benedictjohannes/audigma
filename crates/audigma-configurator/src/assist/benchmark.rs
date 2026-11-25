@@ -312,6 +312,9 @@ pub fn run(
             (stages, None)
         }
     };
+    // Stage 0 runs at the input rate; that rate decides the filter the apodization setting runs.
+    let stage0_rate = (stages > 0).then_some(input_rate);
+    let apodization = plan.dsp_config.apodization.applied_at(stage0_rate);
     let is_dsd = dsd_rate.is_some();
     let tile_expanded = BLOCK_FRAMES * (1usize << stages);
     let amp = 10.0f64.powf(-6.0 / 20.0);
@@ -324,14 +327,8 @@ pub fn run(
     }
 
     // Stage 2: single-threaded sequential baseline (L and R on one thread).
-    let new_cascade = || {
-        HalfBandCascade::new(
-            plan.dsp_config.phase,
-            plan.dsp_config.apodization,
-            stages,
-            BLOCK_FRAMES,
-        )
-    };
+    let new_cascade =
+        || HalfBandCascade::new(plan.dsp_config.phase, apodization, stages, BLOCK_FRAMES);
     let mut seq_cascade_l = new_cascade();
     let mut seq_cascade_r = new_cascade();
     let mut exp_l = vec![0.0f64; tile_expanded];
@@ -402,7 +399,7 @@ pub fn run(
     let mut worker_pool = ChannelWorkerPool::new(
         2,
         plan.dsp_config.phase,
-        plan.dsp_config.apodization,
+        apodization,
         stages,
         BLOCK_FRAMES,
         target_dsd,
@@ -459,7 +456,7 @@ pub fn run(
     let avg_ns = block_times_ns.iter().sum::<u64>() / blocks as u64;
 
     Ok(BenchmarkResult {
-        filter: plan.dsp_config.filter_description(),
+        filter: plan.dsp_config.filter_description(stage0_rate),
         input_rate_hz: input_rate.get(),
         target_format: format!("{:?}", report.target_format),
         worker_throughput_x,

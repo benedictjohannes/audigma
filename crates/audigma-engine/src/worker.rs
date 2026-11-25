@@ -22,7 +22,9 @@ use crate::lifecycle::FrameGain;
 use crate::timing::PoolTimings;
 use crate::traits::EngineError;
 use audigma_dsp::DcBlocker;
-use audigma_dsp::config::{Apodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy};
+use audigma_dsp::config::{
+    AppliedApodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy,
+};
 use audigma_dsp::fir::HalfBandCascade;
 use audigma_dsp::ftz::ScopedFtzDaz;
 use audigma_dsp::modulator::Modulator;
@@ -103,7 +105,7 @@ fn process_dsd_tile(
 ) -> Result<(), EngineError> {
     // Preserve the original validation/error ordering: the FIR advances through
     // the entire tile even if the modulator rejects an unaligned input length.
-    if pcm.len() % 8 != 0 {
+    if !pcm.len().is_multiple_of(8) {
         process_pcm_tile(cascade, dc, input, pcm, subtile_frames)?;
         return Ok(modulator.process_tile_bytes(pcm, dsd)?);
     }
@@ -260,10 +262,10 @@ impl ChannelState {
                 if let Some(ref mut m) = self.modulator {
                     m.reset();
                 }
-                if cmd == CMD_RESET {
-                    if let Some(ref mut processor) = self.input_processor {
-                        processor.reset();
-                    }
+                if cmd == CMD_RESET
+                    && let Some(ref mut processor) = self.input_processor
+                {
+                    processor.reset();
                 }
                 Ok(())
             }
@@ -432,7 +434,7 @@ struct PoolShape {
 fn build_channel_states(
     channels: usize,
     phase: FilterPhase,
-    apodization: Apodization,
+    apodization: AppliedApodization,
     stages: usize,
     tile_baseband_frames: usize,
     target_dsd: Option<&TargetDsdConfig>,
@@ -605,7 +607,7 @@ impl ChannelWorkerPool {
     pub fn new(
         channels: usize,
         phase: FilterPhase,
-        apodization: Apodization,
+        apodization: AppliedApodization,
         stages: usize,
         tile_baseband_frames: usize,
         target_dsd: Option<TargetDsdConfig>,
@@ -630,7 +632,7 @@ impl ChannelWorkerPool {
     pub fn new_with_input(
         channels: usize,
         phase: FilterPhase,
-        apodization: Apodization,
+        apodization: AppliedApodization,
         stages: usize,
         tile_baseband_frames: usize,
         target_dsd: Option<TargetDsdConfig>,
@@ -839,7 +841,7 @@ impl ChannelWorkerPool {
     pub fn reconfigure(
         &mut self,
         phase: FilterPhase,
-        apodization: Apodization,
+        apodization: AppliedApodization,
         stages: usize,
         tile_baseband_frames: usize,
         target_dsd: Option<TargetDsdConfig>,
@@ -1374,11 +1376,15 @@ mod tests {
             let subtile_frames = 32;
             for order in [5, 7] {
                 for policy in [OverloadPolicy::Error, OverloadPolicy::MuteRecover] {
-                    let mut whole =
-                        HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, stages, 97);
+                    let mut whole = HalfBandCascade::new(
+                        FilterPhase::Linear,
+                        AppliedApodization::Off,
+                        stages,
+                        97,
+                    );
                     let mut tiled = HalfBandCascade::new(
                         FilterPhase::Linear,
-                        Apodization::Off,
+                        AppliedApodization::Off,
                         stages,
                         subtile_frames,
                     );
@@ -1471,7 +1477,15 @@ mod tests {
     #[test]
     fn test_zero_tile_capacity_is_rejected() {
         assert!(matches!(
-            ChannelWorkerPool::new(1, FilterPhase::Linear, Apodization::Off, 9, 0, None, None),
+            ChannelWorkerPool::new(
+                1,
+                FilterPhase::Linear,
+                AppliedApodization::Off,
+                9,
+                0,
+                None,
+                None
+            ),
             Err(EngineError::InvalidTopology { .. })
         ));
     }
@@ -1495,7 +1509,7 @@ mod tests {
         let mut pool = ChannelWorkerPool::new(
             CHANNELS,
             FilterPhase::Linear,
-            Apodization::Off,
+            AppliedApodization::Off,
             STAGES,
             FRAMES,
             Some(dsd_cfg.clone()),
@@ -1505,9 +1519,9 @@ mod tests {
 
         // Sequential reference
         let mut seq_cascade_l =
-            HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, STAGES, FRAMES);
+            HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, STAGES, FRAMES);
         let mut seq_cascade_r =
-            HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, STAGES, FRAMES);
+            HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, STAGES, FRAMES);
         let mut seq_mod_l = Modulator::new(
             dsd_cfg.modulator_order,
             dsd_cfg.modulator_ntf,
@@ -1601,7 +1615,7 @@ mod tests {
         let mut pool = ChannelWorkerPool::new(
             CHANNELS,
             FilterPhase::Linear,
-            Apodization::Off,
+            AppliedApodization::Off,
             STAGES,
             FRAMES,
             Some(dsd_cfg.clone()),
@@ -1610,9 +1624,9 @@ mod tests {
         .expect("worker pool creation failed");
 
         let mut seq_cascade_l =
-            HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, STAGES, FRAMES);
+            HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, STAGES, FRAMES);
         let mut seq_cascade_r =
-            HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, STAGES, FRAMES);
+            HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, STAGES, FRAMES);
         let mut seq_mod_l = Modulator::new(
             dsd_cfg.modulator_order,
             dsd_cfg.modulator_ntf,
@@ -1687,7 +1701,7 @@ mod tests {
         let mut pool = ChannelWorkerPool::new(
             CHANNELS,
             FilterPhase::Linear,
-            Apodization::Off,
+            AppliedApodization::Off,
             STAGES,
             FRAMES,
             None,
@@ -1720,7 +1734,7 @@ mod tests {
         let mut pool = ChannelWorkerPool::new(
             CHANNELS,
             FilterPhase::Linear,
-            Apodization::Off,
+            AppliedApodization::Off,
             STAGES,
             FRAMES,
             None,
@@ -1745,8 +1759,15 @@ mod tests {
 
     #[test]
     fn test_worker_pool_zero_channels_returns_invalid_topology() {
-        let res =
-            ChannelWorkerPool::new(0, FilterPhase::Linear, Apodization::Off, 2, 128, None, None);
+        let res = ChannelWorkerPool::new(
+            0,
+            FilterPhase::Linear,
+            AppliedApodization::Off,
+            2,
+            128,
+            None,
+            None,
+        );
         match res {
             Err(EngineError::InvalidTopology { message }) => {
                 assert!(message.contains("requires at least 1 channel"));

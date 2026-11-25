@@ -1,7 +1,9 @@
 //! Worker count is decoupled from channel count: channels map round-robin onto workers
 //! (`channel % workers`) and the output is identical to one worker per channel.
 
-use audigma_dsp::config::{Apodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy};
+use audigma_dsp::config::{
+    AppliedApodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy,
+};
 use audigma_dsp::rates::DsdBitRateHz;
 use audigma_engine::timing::{MaxSlot, TimingTracker};
 use audigma_engine::worker::{ChannelWorkerPool, TargetDsdConfig};
@@ -27,7 +29,7 @@ fn build(workers: Option<usize>, dsd: bool, hook: Option<ThreadInitHook>) -> Cha
     ChannelWorkerPool::new(
         CHANNELS,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         6,
         FRAMES,
         dsd.then(dsd_cfg),
@@ -110,7 +112,7 @@ fn reconfigure_with_fewer_workers_matches_fresh_pool_and_keeps_threads() {
     run(&mut pool, true, 4);
     pool.reconfigure(
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         7,
         FRAMES,
         Some(dsd_cfg()),
@@ -121,7 +123,7 @@ fn reconfigure_with_fewer_workers_matches_fresh_pool_and_keeps_threads() {
     let mut fresh = ChannelWorkerPool::new(
         CHANNELS,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         7,
         FRAMES,
         Some(dsd_cfg()),
@@ -172,7 +174,7 @@ fn inline_mode_matches_threaded_pool_and_reconfigures() {
     run(&mut pool, true, 3);
     pool.reconfigure(
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         7,
         FRAMES,
         Some(dsd_cfg()),
@@ -183,7 +185,7 @@ fn inline_mode_matches_threaded_pool_and_reconfigures() {
     let mut fresh = ChannelWorkerPool::new(
         CHANNELS,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         7,
         FRAMES,
         Some(dsd_cfg()),

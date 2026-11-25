@@ -1,7 +1,7 @@
 //! The pool blocks through the `Waiter` its `WorkerSetup` carries (`Design.md §3.4`), and the
 //! waiter does not affect the output.
 
-use audigma_dsp::config::{Apodization, FilterPhase};
+use audigma_dsp::config::{AppliedApodization, FilterPhase};
 use audigma_engine::worker::ChannelWorkerPool;
 use audigma_engine::{ThreadPlacement, Waiter, WorkerSetup};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -31,7 +31,7 @@ fn run(waiter: Waiter) -> Vec<Vec<f64>> {
     let mut pool = ChannelWorkerPool::new(
         CHANNELS,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         4,
         FRAMES,
         None,

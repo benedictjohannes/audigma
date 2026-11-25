@@ -1,7 +1,7 @@
 # audigma
 
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Rust](https://img.shields.io/badge/rust-2024%20(1.85%2B)-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-2024%20(1.95%2B)-orange.svg)](https://www.rust-lang.org/)
 
 **audigma** is an open-source Rust audio engine, CLI, and Linux audio service for high-precision PCM resampling and real-time PCM-to-1-bit Delta-Sigma Modulation (DSD). 
 
@@ -42,7 +42,7 @@ Playing audiophile streams on a Linux desktop usually forces compromises:
 ## Building & Installation
 
 ### Prerequisites (Linux)
-Building Audigma requires a Rust toolchain (1.85+), `pkg-config`, the ALSA, PipeWire and SPA development headers, and `libclang` (the PipeWire bindings are generated at build time). If something is missing, Cargo's build errors name the library it could not find on your host.
+Building Audigma requires a Rust toolchain (1.95+), `pkg-config`, the ALSA, PipeWire and SPA development headers, and `libclang` (the PipeWire bindings are generated at build time). If something is missing, Cargo's build errors name the library it could not find on your host.
 
 On Debian (tested on a clean `debian:stable`), that is:
 

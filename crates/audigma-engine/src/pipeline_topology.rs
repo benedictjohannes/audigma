@@ -129,6 +129,22 @@ impl PipelineTopology {
         1 << self.decimation_stages
     }
 
+    /// Rate stage 0 of the interpolation cascade runs from, or `None` without interpolation stages;
+    /// it decides which stage-0 filter an apodization setting runs (`Design.md §4.2`).
+    #[inline]
+    pub const fn stage0_rate(&self) -> Option<PcmRateHz> {
+        if self.cascade_stages > 0 {
+            Some(self.intermediate_rate)
+        } else {
+            None
+        }
+    }
+
+    /// Filter summary of `dsp_config` for this stream (`docs/Telemetry.md`): what stage 0 runs here.
+    pub fn filter_description(&self, dsp_config: &DspConfiguration) -> String {
+        dsp_config.filter_description(self.stage0_rate())
+    }
+
     /// Returns `true` if the target is a 1-bit DSD stream.
     #[inline]
     pub fn is_dsd(&self) -> bool {
@@ -200,6 +216,34 @@ mod tests {
         assert_eq!(topo.rate_multiplier, 512);
         assert!(!topo.requires_rational_src);
         assert!(topo.is_dsd());
+    }
+
+    /// Stage 0 runs at the intermediate rate, so a cross-family 44.1 kHz source reaches it at 48 kHz,
+    /// and a downsampling PCM target has no stage 0 (`Design.md §4.2`).
+    #[test]
+    fn test_stage0_rate_decides_the_applied_filter() {
+        let rate = |hz| PcmRateHz::new(hz).unwrap();
+        let dsd = |bit_rate| TargetRateSpec::Dsd { bit_rate };
+        let pcm = |hz| TargetRateSpec::Pcm {
+            rate: rate(hz),
+            sample_format: SampleFormat::S32Le,
+        };
+        let cases = [
+            (44_100, dsd(DsdBitRateHz::DSD256), Some(44_100)),
+            (44_100, dsd(DsdBitRateHz::DSD256_48), Some(48_000)),
+            (96_000, dsd(DsdBitRateHz::DSD256_48), Some(96_000)),
+            (96_000, dsd(DsdBitRateHz::DSD256), Some(88_200)),
+            (96_000, pcm(48_000), None),
+            (44_100, pcm(44_100), None),
+        ];
+        for (in_hz, target, want) in cases {
+            let topo = PipelineTopology::resolve(rate(in_hz), target).unwrap();
+            assert_eq!(
+                topo.stage0_rate(),
+                want.map(rate),
+                "{in_hz} Hz -> {target:?}"
+            );
+        }
     }
 
     #[test]

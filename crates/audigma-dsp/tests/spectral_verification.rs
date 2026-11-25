@@ -3,7 +3,7 @@
 use std::f64::consts::PI;
 
 use audigma_dsp::{
-    Apodization, CrfbModulator, CrfbModulator7, DitherType, DsdBitRateHz, FilterPhase,
+    AppliedApodization, CrfbModulator, CrfbModulator7, DitherType, DsdBitRateHz, FilterPhase,
     HalfBandCascade, Modulator, ModulatorNtf, OverloadPolicy, ScopedFtzDaz, get_crfb5_coefficients,
     get_crfb7_coefficients,
 };
@@ -138,7 +138,7 @@ fn test_overload_policy_recovery() {
 fn test_cascade_and_modulator_end_to_end_filters() {
     let _ftz = ScopedFtzDaz::new();
     for phase in [FilterPhase::Linear, FilterPhase::Minimum] {
-        for apodization in Apodization::ALL {
+        for apodization in AppliedApodization::ALL {
             let mut cascade = HalfBandCascade::new(phase, apodization, 6, 64); // 64x to DSD64
             let coeffs =
                 *get_crfb5_coefficients(DsdBitRateHz::DSD64, ModulatorNtf::Reference).unwrap();
@@ -234,7 +234,7 @@ fn test_cascade_and_modulator7_end_to_end_phases() {
     let _ftz = ScopedFtzDaz::new();
     for phase in [FilterPhase::Linear, FilterPhase::Minimum] {
         // Test 128x to DSD128 with 7th-order modulator
-        let mut cascade = HalfBandCascade::new(phase, Apodization::Off, 7, 64);
+        let mut cascade = HalfBandCascade::new(phase, AppliedApodization::Off, 7, 64);
         let mut modulator = Modulator::new(
             7,
             ModulatorNtf::Reference,
@@ -278,7 +278,7 @@ fn test_cascade_and_modulator_dsd512_end_to_end() {
 
     for order in [5, 7] {
         // Test 512x upsampling (9 stages) from 44.1 kHz baseband to DSD512 (22.5792 MHz)
-        let mut cascade = HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, 9, 64);
+        let mut cascade = HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, 9, 64);
         let mut modulator = Modulator::new(
             order,
             ModulatorNtf::Reference,

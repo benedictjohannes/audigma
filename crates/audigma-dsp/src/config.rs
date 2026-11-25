@@ -43,10 +43,10 @@ pub enum FilterPhase {
     Minimum,
 }
 
-/// Stage-0 apodization (`Design.md §4.2`): `Off` uses the brick-wall half-band (pass 20 kHz, stop 24.1 kHz);
-/// a pass edge selects an apodizing low-pass from that edge to a 22.05 kHz stopband (the source Nyquist).
+/// Configured stage-0 apodization (`Design.md §4.2`): `Off` uses the brick-wall half-band (pass 20 kHz, stop 24.1 kHz);
+/// a pass edge selects an apodizing low-pass with the stopband at the source Nyquist.
 ///
-/// Edges are for 44.1 kHz-family sources; the 48 kHz family runs the same tables, so they scale by 48/44.1.
+/// The edge is what a 44.1 kHz stage 0 uses; [`Self::applied_at`] gives the filter a stage-0 rate actually runs.
 /// TOML: `"off"`, `18000`, `18500`, `19000`, `20000`, or `"gentle"` (alias for `19000`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Apodization {
@@ -106,6 +106,79 @@ impl Apodization {
     pub fn name(self) -> String {
         self.pass_edge_hz()
             .map_or_else(|| "off".to_string(), |hz| hz.to_string())
+    }
+
+    /// The stage-0 filter run when stage 0 interpolates from `stage0_rate` (`None`: no interpolation stage).
+    ///
+    /// Apodizing removes the ringing the source's own anti-alias filter left at its Nyquist, so it only acts
+    /// when stage 0 runs at the source's base rate. At 88.2 kHz and above the whole filter lies above 40 kHz,
+    /// where it changes nothing audible but still costs its taps, so those rates use the half-band. A 48 kHz
+    /// stage 0 has 4 kHz between 20 kHz and its Nyquist, enough for one short design that is flat to 20 kHz
+    /// and as short-ringing as the 18 kHz edge at 44.1 kHz, so every apodizing setting maps to it.
+    pub const fn applied_at(self, stage0_rate: Option<PcmRateHz>) -> AppliedApodization {
+        let Some(rate) = stage0_rate else {
+            return AppliedApodization::Off;
+        };
+        match (rate.get(), self) {
+            (_, Self::Off) => AppliedApodization::Off,
+            (44_100, Self::PassEdge18000) => AppliedApodization::PassEdge18000,
+            (44_100, Self::PassEdge18500) => AppliedApodization::PassEdge18500,
+            (44_100, Self::PassEdge19000) => AppliedApodization::PassEdge19000,
+            (44_100, Self::PassEdge20000) => AppliedApodization::PassEdge20000,
+            (48_000, _) => AppliedApodization::Stop24000,
+            _ => AppliedApodization::Off,
+        }
+    }
+}
+
+/// Stage-0 filter actually run (`Design.md §4.2`): an [`Apodization`] resolved by [`Apodization::applied_at`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AppliedApodization {
+    /// Half-band stage 0 (pass 20 kHz, stop 24.1 kHz at 44.1 kHz; edges scale with the rate).
+    #[default]
+    Off,
+    /// 44.1 kHz stage 0, apodizing from 18 kHz to 22.05 kHz.
+    PassEdge18000,
+    /// 44.1 kHz stage 0, apodizing from 18.5 kHz to 22.05 kHz.
+    PassEdge18500,
+    /// 44.1 kHz stage 0, apodizing from 19 kHz to 22.05 kHz.
+    PassEdge19000,
+    /// 44.1 kHz stage 0, apodizing from 20 kHz to 22.05 kHz.
+    PassEdge20000,
+    /// 48 kHz stage 0, apodizing from 20 kHz to 24 kHz.
+    Stop24000,
+}
+
+impl AppliedApodization {
+    /// Every stage-0 filter, `Off` first.
+    pub const ALL: [Self; 6] = [
+        Self::Off,
+        Self::PassEdge18000,
+        Self::PassEdge18500,
+        Self::PassEdge19000,
+        Self::PassEdge20000,
+        Self::Stop24000,
+    ];
+
+    /// The apodizing pass edge in Hz, or `None` for the half-band.
+    pub const fn pass_edge_hz(self) -> Option<u32> {
+        match self {
+            Self::Off => None,
+            Self::PassEdge18000 => Some(18_000),
+            Self::PassEdge18500 => Some(18_500),
+            Self::PassEdge19000 => Some(19_000),
+            Self::PassEdge20000 | Self::Stop24000 => Some(20_000),
+        }
+    }
+
+    /// The stage-0 input rate the apodizing filter is designed for (its stopband is half of it), or `None`
+    /// for the half-band, which serves every rate.
+    pub const fn source_rate(self) -> Option<PcmRateHz> {
+        match self {
+            Self::Off => None,
+            Self::Stop24000 => Some(PcmRateHz::PCM_48000),
+            _ => Some(PcmRateHz::PCM_44100),
+        }
     }
 }
 
@@ -323,16 +396,34 @@ impl DspConfiguration {
         Ok(())
     }
 
-    /// Human-readable filter summary for logs and telemetry, e.g. `"linear, apodization off"`
-    /// or `"minimum, apodization 19000 Hz"`.
-    pub fn filter_description(&self) -> String {
+    /// Human-readable filter summary for logs and telemetry (`docs/Telemetry.md`) when stage 0 interpolates
+    /// from `stage0_rate` (`None`: no interpolation stage). The applied filter comes first; a configured
+    /// edge that differs from it follows in brackets, e.g. `"linear, apodization off"`,
+    /// `"minimum, apodization 19000 Hz"` or `"linear, apodization off (19000 Hz not applied at 96 kHz)"`.
+    pub fn filter_description(&self, stage0_rate: Option<PcmRateHz>) -> String {
         let phase = match self.phase {
             FilterPhase::Linear => "linear",
             FilterPhase::Minimum => "minimum",
         };
-        match self.apodization.pass_edge_hz() {
-            None => format!("{phase}, apodization off"),
-            Some(hz) => format!("{phase}, apodization {hz} Hz"),
+        let applied = self.apodization.applied_at(stage0_rate);
+        let (Some(configured), applied_hz) =
+            (self.apodization.pass_edge_hz(), applied.pass_edge_hz())
+        else {
+            return format!("{phase}, apodization off");
+        };
+        match (applied_hz, stage0_rate) {
+            (Some(hz), _) if hz == configured => format!("{phase}, apodization {hz} Hz"),
+            (Some(hz), Some(rate)) => format!(
+                "{phase}, apodization {hz} Hz ({configured} Hz configured; {} kHz uses {hz} Hz)",
+                f64::from(rate.get()) / 1000.0
+            ),
+            (None, Some(rate)) => format!(
+                "{phase}, apodization off ({configured} Hz not applied at {} kHz)",
+                f64::from(rate.get()) / 1000.0
+            ),
+            (_, None) => {
+                format!("{phase}, apodization off ({configured} Hz not applied: no upsampling)")
+            }
         }
     }
 
@@ -484,6 +575,85 @@ mod tests {
             Some(Apodization::PassEdge19000)
         );
         assert_eq!(Apodization::from_name("17500"), None);
+    }
+
+    /// Apodization only acts at a 44.1 or 48 kHz stage 0, where 48 kHz runs one 20 kHz-edge design;
+    /// the status string names the applied filter first (`Design.md §4.2`, `docs/Telemetry.md`).
+    #[test]
+    fn test_apodization_follows_the_stage0_rate() {
+        let khz = |hz| Some(PcmRateHz::new(hz).unwrap());
+        for a in Apodization::ALL {
+            assert_eq!(
+                a.applied_at(khz(44_100)).pass_edge_hz(),
+                a.pass_edge_hz(),
+                "{a:?} at 44.1 kHz"
+            );
+            let at48 = a.applied_at(khz(48_000));
+            let want48 = if a == Apodization::Off {
+                AppliedApodization::Off
+            } else {
+                AppliedApodization::Stop24000
+            };
+            assert_eq!(at48, want48, "{a:?} at 48 kHz");
+            for hz in [88_200, 96_000, 176_400, 192_000, 32_000] {
+                assert_eq!(
+                    a.applied_at(khz(hz)),
+                    AppliedApodization::Off,
+                    "{a:?} at {hz}"
+                );
+            }
+            assert_eq!(a.applied_at(None), AppliedApodization::Off);
+        }
+
+        let describe = |phase, apodization, rate: Option<u32>| {
+            DspConfiguration::new(phase, apodization, 0.0, 0.0, OverloadPolicy::MuteRecover)
+                .filter_description(rate.and_then(PcmRateHz::new))
+        };
+        use Apodization::{Off, PassEdge18000, PassEdge19000, PassEdge20000};
+        use FilterPhase::{Linear, Minimum};
+        let cases = [
+            (Linear, Off, Some(44_100), "linear, apodization off"),
+            (Linear, Off, Some(96_000), "linear, apodization off"),
+            (
+                Minimum,
+                PassEdge19000,
+                Some(44_100),
+                "minimum, apodization 19000 Hz",
+            ),
+            (
+                Linear,
+                PassEdge20000,
+                Some(48_000),
+                "linear, apodization 20000 Hz",
+            ),
+            (
+                Linear,
+                PassEdge18000,
+                Some(48_000),
+                "linear, apodization 20000 Hz (18000 Hz configured; 48 kHz uses 20000 Hz)",
+            ),
+            (
+                Linear,
+                PassEdge19000,
+                Some(96_000),
+                "linear, apodization off (19000 Hz not applied at 96 kHz)",
+            ),
+            (
+                Minimum,
+                PassEdge19000,
+                Some(88_200),
+                "minimum, apodization off (19000 Hz not applied at 88.2 kHz)",
+            ),
+            (
+                Linear,
+                PassEdge19000,
+                None,
+                "linear, apodization off (19000 Hz not applied: no upsampling)",
+            ),
+        ];
+        for (phase, apodization, rate, want) in cases {
+            assert_eq!(describe(phase, apodization, rate), want);
+        }
     }
 
     #[test]

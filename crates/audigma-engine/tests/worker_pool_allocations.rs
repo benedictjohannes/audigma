@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use audigma_dsp::PcmRateHz;
 use audigma_dsp::{
-    Apodization, DitherType, DsdBitRateHz, FilterPhase, ModulatorNtf, OverloadPolicy,
+    AppliedApodization, DitherType, DsdBitRateHz, FilterPhase, ModulatorNtf, OverloadPolicy,
 };
 use audigma_engine::lifecycle::FrameGain;
 use audigma_engine::traits::DsdDecodeConfig;
@@ -52,7 +52,7 @@ fn test_dsd_subtiles_allocate_nothing_in_steady_state() {
         let mut pool = ChannelWorkerPool::new(
             2,
             FilterPhase::Linear,
-            Apodization::Off,
+            AppliedApodization::Off,
             9,
             512,
             Some(TargetDsdConfig {
@@ -95,7 +95,7 @@ fn check_input_dsp_allocations() {
         let mut pool = ChannelWorkerPool::new_with_input(
             2,
             FilterPhase::Linear,
-            Apodization::Off,
+            AppliedApodization::Off,
             9,
             512,
             Some(TargetDsdConfig {

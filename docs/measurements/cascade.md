@@ -15,7 +15,9 @@ FFT-ed with 512 baseband frames (zero padded x8). The cascade is linear and time
 input, so this response describes it completely. The requirement (`Design.md` §8.6: image rejection >= 120 dB, passband
 deviation <= 0.01 dB with apodization `off`) is checked in the index's compliance table. "Image rejection" is the worst level inside the bands `k*44.1 kHz +- 20 kHz` (k = 1, 2, ...) that must be removed;
 "droop" is the gain at that frequency relative to DC. Every filter is designed for >= 140 dB (`design_halfband.py`); apodization
-is `off` (half-band, stopband 24.1 kHz) or the pass edge of an apodizing stage 0 whose stopband is 22.05 kHz.
+is `off` (half-band, stopband 24.1 kHz) or the pass edge of an apodizing stage 0 whose stopband is the source Nyquist (22.05 kHz).
+A 48 kHz stage 0 runs the same half-band scaled by 48/44.1, or for every apodizing setting one design from 20 kHz to 24 kHz
+(rows `48k`, measured with a 48 kHz baseband).
 
 ### Stage designs (`design_halfband.py`)
 
@@ -34,12 +36,13 @@ designs from its output backwards (its last stage is stage 0).
 | 7 | 11,289.6 kHz | 7 | 5,624.8 kHz | 186.1 | 186.1 |
 | 8 | 22,579.2 kHz | 7 | 11,269.6 kHz | 210.2 | 210.2 |
 
-| Apodizing stage 0, pass edge | Taps | Design rejection >= 22.05 kHz, linear (dB) | minimum (dB) |
-|---:|---:|---:|---:|
-| 18000 Hz | 209 | 143.0 | 143.0 |
-| 18500 Hz | 237 | 143.0 | 143.0 |
-| 19000 Hz | 277 | 143.0 | 143.0 |
-| 20000 Hz | 409 | 141.8 | 141.8 |
+| Apodizing stage 0 | Taps | Stopband from | Design rejection, linear (dB) | minimum (dB) |
+|---|---:|---:|---:|---:|
+| 18000 Hz (44.1 kHz) | 209 | 22.05 kHz | 143.0 | 143.0 |
+| 18500 Hz (44.1 kHz) | 237 | 22.05 kHz | 143.0 | 143.0 |
+| 19000 Hz (44.1 kHz) | 277 | 22.05 kHz | 143.0 | 143.0 |
+| 20000 Hz (44.1 kHz) | 409 | 22.05 kHz | 141.8 | 141.8 |
+| 20000 Hz (48 kHz) | 229 | 24 kHz | 143.0 | 143.0 |
 
 ### Every stage against the design
 
@@ -59,6 +62,10 @@ response peak; tolerance 1e-12.
 | minimum | 18500 Hz | 0.0e+00 | 1.8e-16 | 3.6e-16 | 5.3e-16 | 5.3e-16 | 1.1e-15 | yes |
 | minimum | 19000 Hz | 0.0e+00 | 3.6e-16 | 3.5e-16 | 3.5e-16 | 7.1e-16 | 8.9e-16 | yes |
 | minimum | 20000 Hz | 0.0e+00 | 3.5e-16 | 3.5e-16 | 3.5e-16 | 5.3e-16 | 8.8e-16 | yes |
+| linear | 48k: off | 0.0e+00 | 2.2e-16 | 2.2e-16 | 3.3e-16 | 3.3e-16 | 5.6e-16 | yes |
+| linear | 48k: any edge (20 kHz) | 0.0e+00 | 2.4e-16 | 3.6e-16 | 4.8e-16 | 6.1e-16 | 8.5e-16 | yes |
+| minimum | 48k: off | 0.0e+00 | 1.6e-16 | 3.2e-16 | 4.8e-16 | 8.0e-16 | 9.6e-16 | yes |
+| minimum | 48k: any edge (20 kHz) | 0.0e+00 | 1.8e-16 | 3.6e-16 | 7.1e-16 | 1.1e-15 | 1.2e-15 | yes |
 
 ### Stage 0 (K = 1) against the design
 
@@ -74,8 +81,12 @@ response peak; tolerance 1e-12.
 | minimum | 18500 Hz | 2.64e-06 | 2.63e-06 | 143.0 | 143.2 | yes |
 | minimum | 19000 Hz | 1.43e-06 | 1.43e-06 | 143.0 | 143.1 | yes |
 | minimum | 20000 Hz | 2.51e-06 | 2.31e-06 | 141.8 | 141.8 | yes |
+| linear | 48k: off | 4.50e-07 | 4.47e-07 | 145.7 | 145.8 | yes |
+| linear | 48k: any edge (20 kHz) | 6.28e-07 | 6.28e-07 | 143.0 | 143.1 | yes |
+| minimum | 48k: off | 1.86e-06 | 1.79e-06 | 145.7 | 145.8 | yes |
+| minimum | 48k: any edge (20 kHz) | 1.75e-06 | 1.75e-06 | 143.0 | 143.1 | yes |
 
-Bands: `off` passband 0-20 kHz, stopband 24.1 kHz-Nyquist; apodizing passband 0-edge, stopband 22.05 kHz-Nyquist (the design's own definition). Match = rejection within 1.0 dB and ripple within 0.0001 dB of the design. The tails of all impulse records are below 1e-12 of the energy, so 512 frames capture the full response.
+Bands: `off` passband 0-20 kHz, stopband 24.1 kHz-Nyquist (x 48/44.1 at 48 kHz); apodizing passband 0-edge, stopband from the source Nyquist (the design's own definition). Match = rejection within 1.0 dB and ripple within 0.0001 dB of the design. The tails of all impulse records are below 1e-12 of the energy, so 512 frames capture the full response.
 
 ### Full cascade at DSD64 (K = 6, 64x), all filter settings
 
@@ -94,24 +105,24 @@ Bands: `off` passband 0-20 kHz, stopband 24.1 kHz-Nyquist; apodizing passband 0-
 
 ### Rate family: 44.1 kHz vs 48 kHz sources (K = 6, DSD64 / DSD64_48)
 
-The cascade uses the same normalised filters for both families, so a 48 kHz source sees every frequency scaled by 48/44.1
-(apodizing pass edge 19 kHz -> 20.7 kHz). The audio band stays 20 kHz, so the 48k family has more passband margin and a wider
-first image gap (28 kHz instead of 24.1 kHz). Image bands: `k*fs +- 20 kHz`.
+The half-band stages are the same normalised filters for both families, so a 48 kHz source sees them scaled by 48/44.1. Every
+apodizing setting runs the 48 kHz stage 0 (pass 20 kHz, stop 24 kHz) there, so the 48k column is the same for all of them.
+The audio band stays 20 kHz, so the 48k family has a wider first image gap (28 kHz instead of 24.1 kHz). Image bands: `k*fs +- 20 kHz`.
 
 | Phase | Apod. | Gain @ 20 kHz, 44.1k / 48k (dB) | Ripple 0-20 kHz, 44.1k / 48k (dB) | Worst image rejection, 44.1k / 48k (dB) | Group delay @ 1 kHz, 44.1k / 48k (ms) |
 |---|---|---:|---:|---:|---:|
 | linear | off | -0.000 / 0.000 | 7.54e-07 / 7.54e-07 | 145.8 / 145.8 | 1.271 / 1.167 |
-| linear | 18000 Hz | -5.698 / -0.002 | 5.62e+00 / 1.63e-03 | 149.8 / 152.4 | 1.316 / 1.209 |
-| linear | 18500 Hz | -2.803 / -0.000 | 2.75e+00 / 6.83e-07 | 149.9 / 152.4 | 1.475 / 1.355 |
-| linear | 19000 Hz | -0.812 / 0.000 | 7.85e-01 / 5.07e-07 | 151.6 / 152.4 | 1.701 / 1.563 |
-| linear | 20000 Hz | -0.000 / -0.000 | 7.13e-07 / 4.12e-07 | 152.1 / 152.4 | 2.450 / 2.251 |
+| linear | 18000 Hz | -5.698 / -0.000 | 5.62e+00 / 6.96e-07 | 149.8 / 152.4 | 1.316 / 1.313 |
+| linear | 18500 Hz | -2.803 / -0.000 | 2.75e+00 / 6.96e-07 | 149.9 / 152.4 | 1.475 / 1.313 |
+| linear | 19000 Hz | -0.812 / -0.000 | 7.85e-01 / 6.96e-07 | 151.6 / 152.4 | 1.701 / 1.313 |
+| linear | 20000 Hz | -0.000 / -0.000 | 7.13e-07 / 6.96e-07 | 152.1 / 152.4 | 2.450 / 1.313 |
 | minimum | off | -0.000 / -0.000 | 1.95e-06 / 1.51e-06 | 145.8 / 145.8 | 0.086 / 0.079 |
-| minimum | 18000 Hz | -5.698 / -0.002 | 5.62e+00 / 1.63e-03 | 149.8 / 152.4 | 0.100 / 0.092 |
-| minimum | 18500 Hz | -2.803 / -0.000 | 2.75e+00 / 2.82e-06 | 149.9 / 152.4 | 0.100 / 0.092 |
-| minimum | 19000 Hz | -0.812 / -0.000 | 7.86e-01 / 9.97e-07 | 151.6 / 152.4 | 0.100 / 0.091 |
-| minimum | 20000 Hz | -0.000 / -0.000 | 2.48e-06 / 1.51e-06 | 152.1 / 152.4 | 0.100 / 0.092 |
+| minimum | 18000 Hz | -5.698 / -0.000 | 5.62e+00 / 1.95e-06 | 149.8 / 152.4 | 0.100 / 0.092 |
+| minimum | 18500 Hz | -2.803 / -0.000 | 2.75e+00 / 1.95e-06 | 149.9 / 152.4 | 0.100 / 0.092 |
+| minimum | 19000 Hz | -0.812 / -0.000 | 7.86e-01 / 1.95e-06 | 151.6 / 152.4 | 0.100 / 0.092 |
+| minimum | 20000 Hz | -0.000 / -0.000 | 2.48e-06 / 1.95e-06 | 152.1 / 152.4 | 0.100 / 0.092 |
 
-Worst image rejection over all 60 combinations, 48k family: **145.8 dB** (44.1k family: 145.8 dB).
+Worst image rejection over all 24 combinations, 48k family: **145.8 dB** (44.1k family, 60 combinations: 145.8 dB).
 
 ### Stage count (K) scaling, `linear` / `off`
 

@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use audigma_dsp::{
     Apodization, DitherType, DsdBitRateHz, FilterPhase, HalfBandCascade, Modulator, ModulatorNtf,
-    OverloadPolicy, ScopedFtzDaz,
+    OverloadPolicy, PcmRateHz, ScopedFtzDaz,
 };
 use audigma_engine::worker::{ChannelWorkerPool, TargetDsdConfig};
 
@@ -127,6 +127,8 @@ fn main() {
             _ => panic!("unknown option: {arg}"),
         }
     }
+    // Stage 0 runs at the baseband rate, which decides the filter the setting runs.
+    let applied = apodization.applied_at(PcmRateHz::new(baseband_fs));
     assert!(frames > 0 && blocks > 0 && channels > 0);
     assert!(mode == "worker" || mode == "sequential");
     if let Some(ref cpus) = worker_cpus {
@@ -188,7 +190,7 @@ fn main() {
         pool = ChannelWorkerPool::new(
             channels,
             FilterPhase::Linear,
-            apodization,
+            applied,
             stages,
             frames,
             Some(config.clone()),
@@ -203,7 +205,7 @@ fn main() {
         })
     } else {
         cascades = (0..channels)
-            .map(|_| HalfBandCascade::new(FilterPhase::Linear, apodization, stages, subtile_frames))
+            .map(|_| HalfBandCascade::new(FilterPhase::Linear, applied, stages, subtile_frames))
             .collect::<Vec<_>>();
         modulators = (0..channels)
             .map(|ch| {

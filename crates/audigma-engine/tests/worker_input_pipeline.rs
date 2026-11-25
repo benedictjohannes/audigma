@@ -5,7 +5,8 @@ use audigma_dsp::DcBlocker;
 use audigma_dsp::fir::{HalfBandCascade, HalfBandDecimationCascade, PolyphaseResampler};
 use audigma_dsp::modulator::Modulator;
 use audigma_dsp::{
-    Apodization, DitherType, DsdBitRateHz, FilterPhase, ModulatorNtf, OverloadPolicy, PcmRateHz,
+    Apodization, AppliedApodization, DitherType, DsdBitRateHz, FilterPhase, ModulatorNtf,
+    OverloadPolicy, PcmRateHz,
 };
 use audigma_engine::decimator::ChannelDecimatorPool;
 use audigma_engine::lifecycle::FrameGain;
@@ -43,7 +44,7 @@ impl SerialChannel {
     fn new(
         config: InputDspConfig,
         phase: FilterPhase,
-        apodization: Apodization,
+        apodization: AppliedApodization,
         stages: usize,
         target: Option<&TargetDsdConfig>,
         channel: usize,
@@ -146,15 +147,15 @@ impl SerialChannel {
             *sample = gain.apply(*sample);
             *sample *= controls.linear_gain;
         }
-        if !baseband.is_empty() {
-            if let Some(resampler) = self.resampler.as_mut() {
-                resampler.set_drift_ppm(controls.drift_ppm);
-                let mut resampled = vec![0.0; self.output_capacity];
-                let (consumed, produced) = resampler.process(&baseband, &mut resampled);
-                assert_eq!(consumed, baseband.len());
-                resampled.truncate(produced);
-                baseband = resampled;
-            }
+        if !baseband.is_empty()
+            && let Some(resampler) = self.resampler.as_mut()
+        {
+            resampler.set_drift_ppm(controls.drift_ppm);
+            let mut resampled = vec![0.0; self.output_capacity];
+            let (consumed, produced) = resampler.process(&baseband, &mut resampled);
+            assert_eq!(consumed, baseband.len());
+            resampled.truncate(produced);
+            baseband = resampled;
         }
         if let Some(blocker) = self.dc_blocker.as_mut() {
             let input = baseband.clone();
@@ -259,7 +260,7 @@ fn pcm_input_workers_match_serial_decimation_gain_and_src() {
                     dsd: None,
                     resampling,
                 };
-                let apodization = Apodization::PassEdge19000;
+                let apodization = AppliedApodization::PassEdge19000;
                 let mut pool = ChannelWorkerPool::new_with_input(
                     2,
                     phase,
@@ -333,7 +334,7 @@ fn pcm_input_workers_match_serial_decimation_gain_and_src() {
 
 #[test]
 fn dsd64_to_dsd512_workers_match_serial_pipeline_bit_exactly() {
-    for apodization in [Apodization::Off, Apodization::PassEdge18500] {
+    for apodization in [AppliedApodization::Off, AppliedApodization::PassEdge18500] {
         for order in [5, 7] {
             for (phase, rate, pcm_rate) in [
                 (
@@ -451,7 +452,7 @@ fn raw_dsd_pcm_downsampling_and_synthetic_drains_preserve_both_residues() {
     let mut pool = ChannelWorkerPool::new_with_input(
         2,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         0,
         FRAMES,
         None,
@@ -464,7 +465,7 @@ fn raw_dsd_pcm_downsampling_and_synthetic_drains_preserve_both_residues() {
             SerialChannel::new(
                 config,
                 FilterPhase::Linear,
-                Apodization::Off,
+                AppliedApodization::Off,
                 0,
                 None,
                 ch,
@@ -525,7 +526,7 @@ fn input_job_validation_does_not_consume_residue_or_change_phase() {
     let mut pool = ChannelWorkerPool::new_with_input(
         2,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         0,
         FRAMES,
         None,
@@ -584,7 +585,7 @@ fn src_downsampling_keeps_output_only_api_capacity() {
     let mut pool = ChannelWorkerPool::new_with_input(
         2,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         2,
         FRAMES,
         None,
@@ -594,7 +595,8 @@ fn src_downsampling_keeps_output_only_api_capacity() {
     .unwrap();
     assert!(pool.output_frame_capacity() < FRAMES);
     let input: Vec<_> = (0..FRAMES).map(|i| (i as f64 * 0.17).sin() * 0.2).collect();
-    let mut reference = HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, 2, FRAMES);
+    let mut reference =
+        HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, 2, FRAMES);
     let mut expected = vec![0.0; FRAMES * 4];
     reference.process_tile(&input, &mut expected).unwrap();
     pool.process_tile_pcm(&[&input, &input]).unwrap();
@@ -614,7 +616,7 @@ fn output_only_errors_keep_pcm_view_and_clear_all_channel_errors() {
     let mut pool = ChannelWorkerPool::new(
         2,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         9,
         FRAMES,
         Some(TargetDsdConfig {
@@ -629,7 +631,8 @@ fn output_only_errors_keep_pcm_view_and_clear_all_channel_errors() {
     )
     .unwrap();
     let input = [f64::NAN; 31];
-    let mut reference = HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, 9, input.len());
+    let mut reference =
+        HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, 9, input.len());
     let mut expected = vec![0.0; input.len() * 512];
     reference.process_tile(&input, &mut expected).unwrap();
     assert!(matches!(
@@ -662,7 +665,7 @@ fn modulation_errors_still_account_for_consumed_input_residue() {
     let mut pool = ChannelWorkerPool::new_with_input(
         2,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         9,
         FRAMES,
         Some(TargetDsdConfig {
@@ -734,7 +737,7 @@ fn early_dispatch_reuses_exactly_one_thread_per_channel() {
     let mut pool = ChannelWorkerPool::new_with_input(
         2,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         0,
         FRAMES,
         None,
@@ -773,7 +776,7 @@ fn worker_termination_completes_surviving_jobs_and_rejects_reuse() {
     let mut pool = ChannelWorkerPool::new_with_input(
         2,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         2,
         FRAMES,
         None,

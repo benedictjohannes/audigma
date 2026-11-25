@@ -594,8 +594,7 @@ impl DaemonControlHandle {
         filter: &str,
         preamp_db: f64,
     ) {
-        self.set_stream_config(input_rate_hz, output_format, output_rate_hz);
-        *lock_unpoisoned(&self.telemetry.filter) = filter.to_string();
+        self.set_stream_config(input_rate_hz, output_format, output_rate_hz, filter);
         store_f64(&self.telemetry.preamp_db, preamp_db);
     }
 
@@ -794,13 +793,14 @@ impl DaemonControlHandle {
         store_f64(&self.telemetry.profile_headroom_db, headroom_db);
     }
 
-    /// Updates the input/output stream rates and target format after a reconfiguration.
-    #[inline]
+    /// Updates the stream rates, target format and active filter after a reconfiguration
+    /// (the filter follows the stage-0 rate, `Design.md §4.2`).
     pub fn set_stream_config(
         &self,
         input_rate_hz: u32,
         output_format: DaemonOutputFormat,
         output_rate_hz: u32,
+        filter: &str,
     ) {
         self.telemetry
             .input_rate_hz
@@ -811,6 +811,7 @@ impl DaemonControlHandle {
         self.telemetry
             .output_rate_hz
             .store(output_rate_hz, Ordering::Relaxed);
+        *lock_unpoisoned(&self.telemetry.filter) = filter.to_string();
     }
 
     /// Increments the sample rate switch counter.
@@ -1344,11 +1345,11 @@ impl LivePipeline {
         while control.is_active() {
             // Check for dynamic format changes. The rate may equal the current one: a new DSD
             // bit rate or a PCM/DSD flip at the same rate still rebuilds the input decoder.
-            if pending_rate_switch.is_none() {
-                if let Some(new_rate) = input.check_rate_change() {
-                    pending_rate_switch = Some(new_rate);
-                    lifecycle.request_stop();
-                }
+            if pending_rate_switch.is_none()
+                && let Some(new_rate) = input.check_rate_change()
+            {
+                pending_rate_switch = Some(new_rate);
+                lifecycle.request_stop();
             }
 
             // Two-way volume / mute sync with the input driver (handshake, push, echo filter)
@@ -1391,16 +1392,16 @@ impl LivePipeline {
             control.sync_telemetry(target_db, resolved_pct);
 
             // Synchronize hardware volume if bridge is present and mode is hardware
-            if vol_mode == DaemonVolumeMode::Hardware {
-                if let Some(ref mut bridge) = hw_bridge {
-                    if last_hw_vol != Some(target_db) {
-                        let _ = bridge.set_volume_db(target_db);
-                        last_hw_vol = Some(target_db);
-                    }
-                    if last_hw_mute != Some(is_muted) {
-                        let _ = bridge.set_mute(is_muted);
-                        last_hw_mute = Some(is_muted);
-                    }
+            if vol_mode == DaemonVolumeMode::Hardware
+                && let Some(ref mut bridge) = hw_bridge
+            {
+                if last_hw_vol != Some(target_db) {
+                    let _ = bridge.set_volume_db(target_db);
+                    last_hw_vol = Some(target_db);
+                }
+                if last_hw_mute != Some(is_muted) {
+                    let _ = bridge.set_mute(is_muted);
+                    last_hw_mute = Some(is_muted);
                 }
             }
 

@@ -8,10 +8,11 @@ REJECTION_GOAL_DB = 140.0
 
 
 def filter_goal(cascade_filters_res):
-    """Worst image rejection and passband deviation of the implemented cascade (every phase, apodization and K)."""
-    impulse = cascade_filters_res["impulse"]
-    rej = min(m["worst_image_db"] for m in impulse.values())
-    ripple_off = max(m["ripple_db"] for key, m in impulse.items() if key[1] == "off")
+    """Worst image rejection and passband deviation of the implemented cascade (every phase, apodization and K,
+    44.1 kHz and 48 kHz stage 0)."""
+    records = [*cascade_filters_res["impulse"].items(), *cascade_filters_res["impulse48"].items()]
+    rej = min(m["worst_image_db"] for _, m in records)
+    ripple_off = max(m["ripple_db"] for key, m in records if key[1] == "off")
     return rej, ripple_off, rej >= IMAGE_REJECTION_MIN_DB and ripple_off <= FILTER_PASSBAND_DEV_DB
 
 

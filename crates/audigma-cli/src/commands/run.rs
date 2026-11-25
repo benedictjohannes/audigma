@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 
 use audigma_dsp::config::TargetRateSpec;
 use audigma_dsp::rates::PcmRateHz;
-use audigma_engine::PauseReason;
 use audigma_engine::StreamExitReason;
 use audigma_engine::live_pipeline::{
     DaemonControlHandle, DaemonOutputFormat, DaemonState, DaemonVolumeMode, DspSession,
     LivePipeline,
 };
 use audigma_engine::traits::{AudioInput, AudioOutput, EngineError};
+use audigma_engine::{PauseReason, PipelineTopology};
 use audigma_io::alsa::{
     AlsaAudioOutput, AlsaHardwareMixer, AlsaOutputConfig, is_alsa_device_present,
     resolve_card_index, wait_for_alsa_device,
@@ -109,7 +109,8 @@ fn summarize(settings: &Settings) -> Result<StreamSummary, CliError> {
         input_rate_hz: input_rate.get(),
         output_format,
         output_rate_hz,
-        filter: plan.dsp_config.filter_description(),
+        filter: PipelineTopology::resolve(input_rate, plan.stream_spec.target)?
+            .filter_description(&plan.dsp_config),
         preamp_db: plan.dsp_config.preamp_db,
     })
 }
@@ -441,7 +442,7 @@ fn run_session(
         input_rate_hz = input_rate.get(),
         channels,
         output_backend = ?out_cfg.backend,
-        filter = %plan.dsp_config.filter_description(),
+        filter = %PipelineTopology::resolve(input_rate, target_spec)?.filter_description(&plan.dsp_config),
         "starting live daemon"
     );
 
@@ -1018,8 +1019,15 @@ fn run_session(
                                     "dynamic input format switch detected"
                                 );
 
-                                // Update telemetry
-                                control.set_stream_config(new_rate.get(), output_format, output_rate_hz);
+                                // Update telemetry; the active filter follows the new stage-0 rate.
+                                control.set_stream_config(
+                                    new_rate.get(),
+                                    output_format,
+                                    output_rate_hz,
+                                    &pipeline
+                                        .topology()
+                                        .filter_description(&pipeline.plan().dsp_config),
+                                );
 
                                 continue;
                             }

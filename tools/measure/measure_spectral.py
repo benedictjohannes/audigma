@@ -103,9 +103,9 @@ def main():
         report.write_family("cascade", [f_sec, c_sec])
         failures["cascade"] = f_sec.failures + c_sec.failures
         results["cascade"] = filt
-        imp = filt["impulse"]
+        imp = [*filt["impulse"].values(), *filt["impulse48"].values()]
         headlines["cascade"] = (
-            f"Worst image rejection {min(m['worst_image_db'] for m in imp.values()):.1f} dB over {len(imp)} filter/stage combinations; "
+            f"Worst image rejection {min(m['worst_image_db'] for m in imp):.1f} dB over {len(imp)} filter/stage combinations; "
             f"{len(failures['cascade'])} failing check(s)"
         )
 

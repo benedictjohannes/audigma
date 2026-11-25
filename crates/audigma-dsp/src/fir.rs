@@ -9,7 +9,7 @@
 //!   (44.1k <-> 48k at any tier, anti-aliased when downsampling) and ASRC drift tracking (256 phases,
 //!   cubic interpolation between them). Banks are built from a closed-form prototype at construction.
 
-use crate::config::{Apodization, FilterPhase};
+use crate::config::{AppliedApodization, FilterPhase};
 use crate::rates::PcmRateHz;
 use crate::tables::{
     HalfBandTaps, SRC_ASRC_PHASES, SRC_CUTOFF, SRC_KAISER_BETA, SRC_TAPS_UNITY,
@@ -743,12 +743,12 @@ impl HalfBandCascade {
     /// Creates a new power-of-two interpolation cascade.
     ///
     /// - `phase`: Linear- or minimum-phase coefficient family.
-    /// - `apodization`: Off (brick-wall half-band) or an apodizing stage-0 pass edge.
+    /// - `apodization`: the stage-0 filter, resolved for the stage-0 rate by `Apodization::applied_at`.
     /// - `stages`: Number of 2x stages (e.g. 8 stages for 256x upsampling to DSD256, 9 stages for 512x to DSD512).
     /// - `max_input_frames`: Maximum baseband frames processed in a single tile (e.g. 32 to 1024).
     pub fn new(
         phase: FilterPhase,
-        apodization: Apodization,
+        apodization: AppliedApodization,
         stages: usize,
         max_input_frames: usize,
     ) -> Self {
@@ -1098,7 +1098,10 @@ impl HalfBandDecimationStage {
         let mut done = 0;
         while done < out_len {
             let count = (out_len - done).min(DECIMATION_CHUNK);
-            let pairs = input[2 * done..2 * (done + count)].chunks_exact(2);
+            let pairs = input[2 * done..2 * (done + count)]
+                .as_chunks::<2>()
+                .0
+                .iter();
             let lines = self.even[hist..hist + count]
                 .iter_mut()
                 .zip(&mut self.odd[hist..hist + count]);
@@ -1239,7 +1242,7 @@ impl HalfBandDecimationCascade {
             });
         }
         let total_divider = 1 << self.num_stages;
-        if input.len() % total_divider != 0 {
+        if !input.len().is_multiple_of(total_divider) {
             return Err(FirError::UnalignedDecimationInput {
                 len: input.len(),
                 factor: total_divider,
@@ -1318,7 +1321,7 @@ impl HalfBandDecimationCascade {
             });
         }
         let total_divider = 1 << self.num_stages;
-        if total_samples % total_divider != 0 {
+        if !total_samples.is_multiple_of(total_divider) {
             return Err(FirError::UnalignedDecimationInput {
                 len: total_samples,
                 factor: total_divider,
@@ -1486,14 +1489,9 @@ fn lane_sum(acc: [f64; SRC_LANES]) -> f64 {
 #[inline]
 fn dot(row: &[f64], w: &[f64]) -> f64 {
     let mut acc = [0.0; SRC_LANES];
-    let (rc, wc) = (row.chunks_exact(SRC_LANES), w.chunks_exact(SRC_LANES));
-    let tail: f64 = rc
-        .remainder()
-        .iter()
-        .zip(wc.remainder())
-        .map(|(c, v)| c * v)
-        .sum();
-    for (c, v) in rc.zip(wc) {
+    let ((rc, r_rem), (wc, w_rem)) = (row.as_chunks::<SRC_LANES>(), w.as_chunks::<SRC_LANES>());
+    let tail: f64 = r_rem.iter().zip(w_rem).map(|(c, v)| c * v).sum();
+    for (c, v) in rc.iter().zip(wc) {
         for l in 0..SRC_LANES {
             acc[l] += c[l] * v[l];
         }
@@ -1511,11 +1509,13 @@ fn dot4_rows(rows: [&[f64]; 4], w: &[f64]) -> (f64, f64, f64, f64) {
         [0.0; SRC_LANES],
     );
     let chunks = rows[0]
-        .chunks_exact(SRC_LANES)
-        .zip(rows[1].chunks_exact(SRC_LANES))
-        .zip(rows[2].chunks_exact(SRC_LANES))
-        .zip(rows[3].chunks_exact(SRC_LANES))
-        .zip(w.chunks_exact(SRC_LANES));
+        .as_chunks::<SRC_LANES>()
+        .0
+        .iter()
+        .zip(rows[1].as_chunks::<SRC_LANES>().0)
+        .zip(rows[2].as_chunks::<SRC_LANES>().0)
+        .zip(rows[3].as_chunks::<SRC_LANES>().0)
+        .zip(w.as_chunks::<SRC_LANES>().0);
     for ((((c0, c1), c2), c3), v) in chunks {
         for l in 0..SRC_LANES {
             a0[l] += c0[l] * v[l];
@@ -1956,7 +1956,7 @@ mod tests {
             })
             .collect();
         for phase in [FilterPhase::Linear, FilterPhase::Minimum] {
-            for apodization in Apodization::ALL {
+            for apodization in AppliedApodization::ALL {
                 if let HalfBandTaps::General(taps) =
                     get_interpolation_stage_filter(0, phase, apodization)
                 {
@@ -2002,7 +2002,7 @@ mod tests {
             let k = self.taps.len();
             let window_len = 4 * k;
             let center_offset = 2 * k - 1;
-            for (out_idx, pair) in input.chunks_exact(2).enumerate() {
+            for (out_idx, pair) in input.as_chunks::<2>().0.iter().enumerate() {
                 self.history[self.head] = pair[0];
                 self.history[self.head + 1] = pair[1];
                 self.history[self.head + window_len] = pair[0];
@@ -2127,7 +2127,8 @@ mod tests {
     fn test_cascade_scratch_sizes_and_tile_boundaries() {
         let input: Vec<f64> = (0..37).map(|i| (i as f64 * 0.17).sin() * 0.4).collect();
         for stages in 0..=9 {
-            let mut tiled = HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, stages, 13);
+            let mut tiled =
+                HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, stages, 13);
             let expected_a = (0..stages.saturating_sub(1))
                 .filter(|i| i % 2 == 0)
                 .map(|i| 13 * (1 << (i + 1)))
@@ -2141,8 +2142,12 @@ mod tests {
             assert_eq!(tiled.scratch_a.len(), expected_a);
             assert_eq!(tiled.scratch_b.len(), expected_b);
 
-            let mut whole =
-                HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, stages, input.len());
+            let mut whole = HalfBandCascade::new(
+                FilterPhase::Linear,
+                AppliedApodization::Off,
+                stages,
+                input.len(),
+            );
             let multiplier = tiled.rate_multiplier();
             let mut actual = vec![0.0; input.len() * multiplier];
             let mut expected = actual.clone();
@@ -2183,7 +2188,7 @@ mod tests {
 
     #[test]
     fn test_halfband_cascade_256x_dsd256() {
-        let mut cascade = HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, 8, 32);
+        let mut cascade = HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, 8, 32);
         assert_eq!(cascade.rate_multiplier(), 256);
         assert_eq!(cascade.num_stages(), 8);
 
@@ -2196,7 +2201,7 @@ mod tests {
 
     #[test]
     fn test_halfband_cascade_512x_dsd512() {
-        let mut cascade = HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, 9, 32);
+        let mut cascade = HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, 9, 32);
         assert_eq!(cascade.rate_multiplier(), 512);
         assert_eq!(cascade.num_stages(), 9);
 
@@ -2212,7 +2217,7 @@ mod tests {
         let taps = match get_interpolation_stage_filter(
             0,
             FilterPhase::Linear,
-            Apodization::PassEdge19000,
+            AppliedApodization::PassEdge19000,
         ) {
             HalfBandTaps::General(taps) => taps,
             HalfBandTaps::Symmetric(_) => panic!("apodization must use general taps"),
@@ -2246,7 +2251,7 @@ mod tests {
     #[test]
     fn test_phase_apodization_modes_dc_unity() {
         for phase in [FilterPhase::Linear, FilterPhase::Minimum] {
-            for apodization in Apodization::ALL {
+            for apodization in AppliedApodization::ALL {
                 let mut cascade = HalfBandCascade::new(phase, apodization, 3, 512);
                 let input = [1.0f64; 512];
                 let mut output = [0.0f64; 4096];
@@ -2266,7 +2271,7 @@ mod tests {
 
     #[test]
     fn test_minimum_phase_is_causal_and_front_loaded() {
-        for apodization in Apodization::ALL {
+        for apodization in AppliedApodization::ALL {
             let mut cascade = HalfBandCascade::new(FilterPhase::Minimum, apodization, 1, 512);
             let mut input = [0.0f64; 512];
             let mut output = [0.0f64; 1024];
@@ -2301,7 +2306,8 @@ mod tests {
 
     #[test]
     fn test_linear_phase_remains_symmetric() {
-        let mut cascade = HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, 1, 512);
+        let mut cascade =
+            HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, 1, 512);
         let mut input = [0.0f64; 512];
         let mut output = [0.0f64; 1024];
         input[128] = 1.0;
@@ -2348,30 +2354,32 @@ mod tests {
 
     #[test]
     fn test_apodization_moves_the_stopband_to_source_nyquist() {
-        // Fractions of the 2x rate (88.2 kHz): source Nyquist 22.05 kHz, and 17 kHz in the passband.
+        // Stage 0 outputs at twice its source rate, so the source Nyquist is a quarter of that rate.
         let nyquist = 0.25;
-        let pass = 17_000.0 / 88_200.0;
         for phase in [FilterPhase::Linear, FilterPhase::Minimum] {
             // The brick-wall half-band is -6 dB at fs/4, by construction.
             let off = stage0_gain_db(
-                get_interpolation_stage_filter(0, phase, Apodization::Off),
+                get_interpolation_stage_filter(0, phase, AppliedApodization::Off),
                 nyquist,
             );
             assert!(
                 (off + 6.02).abs() < 0.01,
                 "{phase:?}: off at Nyquist {off} dB"
             );
-            for apodization in &Apodization::ALL[1..] {
+            for apodization in &AppliedApodization::ALL[1..] {
                 let taps = get_interpolation_stage_filter(0, phase, *apodization);
                 let at_nyquist = stage0_gain_db(taps, nyquist);
                 assert!(
                     at_nyquist < -crate::defaults::FILTER_REJECTION_TARGET_DB,
                     "{phase:?}/{apodization:?}: {at_nyquist} dB at the source Nyquist"
                 );
-                let in_band = stage0_gain_db(taps, pass);
+                // Flat up to the pass edge (20 kHz for the 48 kHz design).
+                let source_hz = f64::from(apodization.source_rate().unwrap().get());
+                let edge_hz = f64::from(apodization.pass_edge_hz().unwrap());
+                let at_edge = stage0_gain_db(taps, edge_hz / (2.0 * source_hz));
                 assert!(
-                    in_band.abs() < 1e-5,
-                    "{phase:?}/{apodization:?}: {in_band} dB at 17 kHz"
+                    at_edge.abs() < 1e-5,
+                    "{phase:?}/{apodization:?}: {at_edge} dB at the {edge_hz} Hz pass edge"
                 );
             }
         }
@@ -2379,8 +2387,8 @@ mod tests {
 
     #[test]
     fn test_minimum_phase_group_delay_is_lower() {
-        let linear = HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, 1, 128);
-        let minimum = HalfBandCascade::new(FilterPhase::Minimum, Apodization::Off, 1, 128);
+        let linear = HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, 1, 128);
+        let minimum = HalfBandCascade::new(FilterPhase::Minimum, AppliedApodization::Off, 1, 128);
         assert!(
             minimum.total_group_delay_output_samples() < linear.total_group_delay_output_samples(),
             "minimum-phase delay {} is not below linear delay {}",

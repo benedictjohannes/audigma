@@ -2,7 +2,9 @@
 //! and persistent real-time ChannelWorkerPool DSP execution (`Design.md §3.4`).
 
 use audigma_dsp::DcBlocker;
-use audigma_dsp::config::{Apodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy};
+use audigma_dsp::config::{
+    AppliedApodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy,
+};
 use audigma_dsp::fir::HalfBandCascade;
 use audigma_dsp::modulator::Modulator;
 use audigma_dsp::rates::DsdBitRateHz;
@@ -54,17 +56,17 @@ fn test_dsd_subtiles_partial_tiles_modes_and_reset() {
     {
         for order in [5, 7] {
             for (phase, apodization) in [
-                (FilterPhase::Linear, Apodization::Off),
-                (FilterPhase::Linear, Apodization::PassEdge19000),
-                (FilterPhase::Minimum, Apodization::Off),
-                (FilterPhase::Minimum, Apodization::PassEdge20000),
+                (FilterPhase::Linear, AppliedApodization::Off),
+                (FilterPhase::Linear, AppliedApodization::PassEdge19000),
+                (FilterPhase::Minimum, AppliedApodization::Off),
+                (FilterPhase::Minimum, AppliedApodization::Stop24000),
             ] {
                 let rate = if phase == FilterPhase::Linear {
                     DsdBitRateHz::DSD512
                 } else {
                     DsdBitRateHz::DSD512_48
                 };
-                let dither = if apodization == Apodization::Off {
+                let dither = if apodization == AppliedApodization::Off {
                     DitherType::Tpdf
                 } else {
                     DitherType::None
@@ -144,7 +146,7 @@ fn test_worker_pool_stereo_pcm_bit_exact() {
     let mut pool = ChannelWorkerPool::new(
         CHANNELS,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         STAGES,
         FRAMES,
         None,
@@ -153,9 +155,9 @@ fn test_worker_pool_stereo_pcm_bit_exact() {
     .expect("worker pool creation failed");
 
     let mut seq_cascade_l =
-        HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, STAGES, FRAMES);
+        HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, STAGES, FRAMES);
     let mut seq_cascade_r =
-        HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, STAGES, FRAMES);
+        HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, STAGES, FRAMES);
 
     let mult = pool.rate_multiplier();
     let req_pcm = FRAMES * mult;
@@ -201,7 +203,7 @@ fn test_worker_pool_7_1_surround_channels() {
     let mut pool = ChannelWorkerPool::new(
         CHANNELS,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         STAGES,
         FRAMES,
         None,
@@ -247,7 +249,7 @@ fn verify_stereo_dsd_bit_exact(
     let mut pool = ChannelWorkerPool::new(
         CHANNELS,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         stages,
         FRAMES,
         Some(dsd_cfg.clone()),
@@ -256,9 +258,9 @@ fn verify_stereo_dsd_bit_exact(
     .expect("worker pool creation failed");
 
     let mut seq_cascade_l =
-        HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, stages, FRAMES);
+        HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, stages, FRAMES);
     let mut seq_cascade_r =
-        HalfBandCascade::new(FilterPhase::Linear, Apodization::Off, stages, FRAMES);
+        HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, stages, FRAMES);
     let mut seq_mod_l = Modulator::new(
         order,
         ModulatorNtf::Reference,

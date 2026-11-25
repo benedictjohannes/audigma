@@ -18,12 +18,14 @@ Half-band stages (2x interpolation stage k, output rate 88.2 kHz * 2^k at the 44
   the one before it stage 1, and so on.
 
 Stage-0 apodizing filters (``apodization = <pass edge Hz>``): Kaiser-windowed linear-phase low-pass
-with the stopband at 22.05 kHz (the source Nyquist, which is what makes it apodizing) and a
-selectable pass edge. Exported as general (non-half-band) polyphase filters.
+with the stopband at the source Nyquist (which is what makes it apodizing) and a pass edge. 44.1 kHz
+sources have one per selectable pass edge (stopband 22.05 kHz); 48 kHz sources have a single design
+(pass 20 kHz, stopband 24 kHz) used for every apodizing setting. Exported as general (non-half-band)
+polyphase filters.
 
 Every linear-phase design also has a homomorphic minimum-phase equivalent (same magnitude).
-All full-length filters are renormalised to exact unity DC gain (sum(h) == 1). Band edges are for the
-44.1 kHz family; the 48 kHz family runs the same tables, so every edge scales by 48/44.1.
+All full-length filters are renormalised to exact unity DC gain (sum(h) == 1). Half-band edges are for
+the 44.1 kHz family; the 48 kHz family runs the same half-band tables, so their edges scale by 48/44.1.
 """
 
 import numpy as np
@@ -44,9 +46,14 @@ MAX_STAGES = 9
 # Fixed half-band lengths for stage 0 and 1 (N % 4 == 3); stages 2+ get the shortest that reaches the target.
 FIXED_HALFBAND_TAPS = {0: 199, 1: 31}
 
-# Apodizing stage 0: stopband at the source Nyquist, selectable pass edge (Hz, 44.1 kHz family).
+# Apodizing stage 0, 44.1 kHz sources: stopband at the source Nyquist, selectable pass edge (Hz).
 APODIZING_STOPBAND_HZ = 22_050.0
 APODIZING_PASS_EDGES_HZ = (18_000, 18_500, 19_000, 20_000)
+# Apodizing stage 0, 48 kHz sources: one design for every apodizing setting. The 4 kHz between the
+# audio band and the 24 kHz Nyquist leave room to stay flat to 20 kHz with a short filter.
+APODIZING_48K_PASS_EDGE_HZ = 20_000
+APODIZING_48K_STOPBAND_HZ = 24_000.0
+APODIZING_48K_FS_HZ = 96_000.0
 # Kaiser design attenuation, a few dB above the target for window/measurement differences.
 APODIZING_ATTENUATION_DB = 144.0
 
@@ -151,21 +158,21 @@ def _minimum_phase_record(source):
     }
 
 
-def design_apodizing(pass_edge_hz, fs_hz=STAGE0_FS_HZ):
-    """Kaiser-windowed linear-phase stage-0 low-pass: pass edge ``pass_edge_hz``, stopband 22.05 kHz."""
-    width = (APODIZING_STOPBAND_HZ - pass_edge_hz) / (fs_hz / 2.0)
+def design_apodizing(pass_edge_hz, stopband_hz=APODIZING_STOPBAND_HZ, fs_hz=STAGE0_FS_HZ):
+    """Kaiser-windowed linear-phase stage-0 low-pass from ``pass_edge_hz`` to ``stopband_hz`` (the source Nyquist)."""
+    width = (stopband_hz - pass_edge_hz) / (fs_hz / 2.0)
     numtaps, beta = signal.kaiserord(APODIZING_ATTENUATION_DB, width)
     numtaps += 1 - numtaps % 2
-    cutoff_hz = 0.5 * (pass_edge_hz + APODIZING_STOPBAND_HZ)
+    cutoff_hz = 0.5 * (pass_edge_hz + stopband_hz)
     h = np.asarray(signal.firwin(numtaps, cutoff_hz, window=("kaiser", beta), fs=fs_hz), dtype=np.float64)
     h /= np.sum(h)
-    ripple, rejection = _measure_response(h, fs_hz, pass_edge_hz, APODIZING_STOPBAND_HZ)
+    ripple, rejection = _measure_response(h, fs_hz, pass_edge_hz, stopband_hz)
     return {
         "numtaps": int(numtaps),
         "full_taps": h.tolist(),
         "fs_hz": fs_hz,
         "passband_hz": float(pass_edge_hz),
-        "stopband_hz": APODIZING_STOPBAND_HZ,
+        "stopband_hz": float(stopband_hz),
         "pb_ripple_db": ripple,
         "sb_rejection_db": rejection,
     }
@@ -179,7 +186,8 @@ def _verify(label, rec):
 
 
 def design_all():
-    """Returns {"halfband": [{"linear", "minimum"} per stage 0..MAX_STAGES-1], "apodizing": {edge: {...}}}."""
+    """Returns {"halfband": [{"linear", "minimum"} per stage 0..MAX_STAGES-1], "apodizing": {edge: {...}},
+    "apodizing_48k": {"linear", "minimum"}}."""
     halfband = []
     for stage in range(MAX_STAGES):
         linear = design_halfband_stage(stage)
@@ -196,6 +204,12 @@ def design_all():
         _verify(f"apodizing {edge} minimum", minimum)
         apodizing[edge] = {"linear": linear, "minimum": minimum}
 
+    linear = design_apodizing(APODIZING_48K_PASS_EDGE_HZ, APODIZING_48K_STOPBAND_HZ, APODIZING_48K_FS_HZ)
+    minimum = _minimum_phase_record(linear)
+    _verify("apodizing 48k linear", linear)
+    _verify("apodizing 48k minimum", minimum)
+    apodizing_48k = {"linear": linear, "minimum": minimum}
+
     print("=== Half-band stages ===")
     for stage, modes in enumerate(halfband):
         for mode, rec in modes.items():
@@ -205,13 +219,15 @@ def design_all():
                 f"rejection={rec['sb_rejection_db']:.2f} dB"
             )
     print("\n=== Apodizing stage 0 ===")
-    for edge, modes in apodizing.items():
+    rows = [(f"pass {edge} Hz", modes) for edge, modes in apodizing.items()]
+    rows.append(("48 kHz pass 20000 Hz", apodizing_48k))
+    for label, modes in rows:
         for mode, rec in modes.items():
             print(
-                f"pass {edge} Hz {mode:8s}: taps={rec['numtaps']:3d}, ripple={rec['pb_ripple_db']:.2e} dB, "
-                f"rejection={rec['sb_rejection_db']:.2f} dB"
+                f"{label} {mode:8s}: taps={rec['numtaps']:3d}, stop={rec['stopband_hz'] / 1e3:.2f}k, "
+                f"ripple={rec['pb_ripple_db']:.2e} dB, rejection={rec['sb_rejection_db']:.2f} dB"
             )
-    return {"halfband": halfband, "apodizing": apodizing}
+    return {"halfband": halfband, "apodizing": apodizing, "apodizing_48k": apodizing_48k}
 
 
 if __name__ == "__main__":

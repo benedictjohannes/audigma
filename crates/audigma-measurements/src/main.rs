@@ -15,8 +15,9 @@ mod pipeline_benchmark;
 const DEFAULT_BENCH_BLOCKS: usize = 20_000;
 
 use audigma_dsp::{
-    Apodization, DC_BLOCKER_CORNER_HZ, DcBlocker, DitherType, DsdBitRateHz, FilterPhase,
-    HalfBandCascade, Modulator, ModulatorNtf, OverloadPolicy, STABILITY_THRESHOLD, ScopedFtzDaz,
+    Apodization, AppliedApodization, DC_BLOCKER_CORNER_HZ, DcBlocker, DitherType, DsdBitRateHz,
+    FilterPhase, HalfBandCascade, Modulator, ModulatorNtf, OverloadPolicy, PcmRateHz,
+    STABILITY_THRESHOLD, ScopedFtzDaz,
 };
 
 #[derive(Debug, Clone)]
@@ -47,6 +48,14 @@ struct HarnessConfig {
     dc_blocker: bool,
     /// `benchmark`: timed blocks per configuration (`--blocks`).
     bench_blocks: usize,
+}
+
+impl HarnessConfig {
+    /// The stage-0 filter `--apodization` runs at the baseband rate of `--rate`.
+    fn stage0_filter(&self) -> AppliedApodization {
+        let (_, _, _, baseband_fs) = parse_rate(&self.rate);
+        self.apodization.applied_at(PcmRateHz::new(baseband_fs))
+    }
 }
 
 fn parse_args() -> HarnessConfig {
@@ -471,7 +480,7 @@ fn run_chain(
     let n = config.samples;
     let tile_expanded = TILE_BASEBAND * multiplier;
     assert!(
-        n % tile_expanded == 0,
+        n.is_multiple_of(tile_expanded),
         "--samples must be a multiple of {tile_expanded} at this rate"
     );
     let n_bb = (n / multiplier) as i64;
@@ -510,7 +519,7 @@ fn run_chain(
 
     let mut cascade = HalfBandCascade::new(
         config.phase,
-        config.apodization,
+        config.stage0_filter(),
         cascade_stages,
         TILE_BASEBAND,
     );
@@ -682,11 +691,11 @@ fn run_silence(config: &HarnessConfig, modulator: &mut Modulator, _f_bit_hz: u32
     let elapsed = start.elapsed();
     let ones_ratio = total_ones as f64 / n as f64;
 
-    if let Some(ref path) = config.out_bin {
-        if let Some(ref raw) = raw_bytes {
-            let mut f = File::create(path).unwrap();
-            f.write_all(raw).unwrap();
-        }
+    if let Some(ref path) = config.out_bin
+        && let Some(ref raw) = raw_bytes
+    {
+        let mut f = File::create(path).unwrap();
+        f.write_all(raw).unwrap();
     }
 
     if let Some(ref path) = config.out_json {
@@ -781,7 +790,7 @@ fn run_multitone(
 
     let mut cascade = HalfBandCascade::new(
         config.phase,
-        config.apodization,
+        config.stage0_filter(),
         cascade_stages,
         TILE_BASEBAND,
     );
@@ -1080,7 +1089,7 @@ fn run_benchmark(
 
     let mut cascade = HalfBandCascade::new(
         config.phase,
-        config.apodization,
+        config.stage0_filter(),
         cascade_stages,
         subtile_baseband,
     );

@@ -33,7 +33,11 @@ summary = "Trade top-of-band level for less ringing."
 description = """
 Applies to the first upsampling stage only. It decides where that stage rolls off.
 
-The numeric values are the pass edge in Hz. The response rolls off from the edge and reaches full rejection at 22.05 kHz, which shortens the ringing at the cost of attenuating the top of the audio band. For 48 kHz sources the edge is scaled by 48/44.1. Whether the shorter ringing is audible is a matter of taste; the level loss is measurable.
+The numeric values are the pass edge in Hz. The response rolls off from the edge and reaches full rejection at 22.05 kHz, which shortens the ringing at the cost of attenuating the top of the audio band. Whether the shorter ringing is audible is a matter of taste; the level loss is measurable. The levels quoted for each value are for 44.1 kHz sources.
+
+48 kHz sources use a 20 kHz edge for every value other than `off`: flat to 20 kHz, with ringing as short as the 18 kHz edge gives at 44.1 kHz.
+
+Applied only when this stage upsamples from 44.1 or 48 kHz: the source rate, or the rate it is converted to when the source and target rate families differ. At higher rates the filter would act only above about 40 kHz, so it is skipped and the setting behaves as `off`; `audigma status` shows when that happens.
 """
 default = "off"
 
@@ -41,7 +45,7 @@ default = "off"
 key = "off"
 label = "Off"
 summary = "Flat to 20 kHz, steepest cutoff."
-description = "Flat to 20 kHz, then a steep cutoff with full rejection at 24.1 kHz."
+description = "Flat to 20 kHz, then a steep cutoff with full rejection at 24.1 kHz (44.1 kHz sources; scaled by 48/44.1 for 48 kHz sources)."
 
 [[field.options]]
 key = "gentle"
@@ -68,7 +72,7 @@ caution = "Attenuates the top of the audio band (above about 18.5 kHz)."
 key = "20000"
 label = "20 kHz edge"
 summary = "Mildest roll-off; flat at 20 kHz, -3 dB at 20.9 kHz; longest stage."
-description = "Pass edge 20 kHz. The stage is flat at 20 kHz (its -3 dB point is 20.9 kHz) but is the longest filter (409 taps) and costs noticeably more CPU at DSD64."
+description = "Pass edge 20 kHz. The stage is flat at 20 kHz (its -3 dB point is 20.9 kHz) but is the longest filter (409 taps) and costs noticeably more CPU at DSD64. For 48 kHz sources this value is the same as every other edge."
 
 [[field]]
 key = "modulator_order"

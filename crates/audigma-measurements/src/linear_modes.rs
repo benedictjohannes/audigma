@@ -162,13 +162,14 @@ fn require_stages(a: &Args) -> usize {
 }
 
 fn new_cascade(a: &Args, stages: usize) -> HalfBandCascade {
-    HalfBandCascade::new(a.phase, a.apodization, stages, TILE_BASEBAND)
+    let applied = a.apodization.applied_at(PcmRateHz::new(a.base_hz as u32));
+    HalfBandCascade::new(a.phase, applied, stages, TILE_BASEBAND)
 }
 
 fn cascade_impulse(a: &Args) {
     let stages = require_stages(a);
     assert!(
-        a.n_bb % TILE_BASEBAND == 0,
+        a.n_bb.is_multiple_of(TILE_BASEBAND),
         "--n-bb must be a multiple of 64"
     );
     let mult = 1usize << stages;
@@ -204,7 +205,7 @@ fn cascade_impulse(a: &Args) {
 fn cascade_tone(a: &Args) {
     let stages = require_stages(a);
     assert!(
-        a.n_bb % TILE_BASEBAND == 0,
+        a.n_bb.is_multiple_of(TILE_BASEBAND),
         "--n-bb must be a multiple of 64"
     );
     let mult = 1usize << stages;

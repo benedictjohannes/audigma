@@ -104,7 +104,7 @@ impl TileProcessor {
         let worker_pool = ChannelWorkerPool::new_with_input(
             channels,
             phase,
-            apodization,
+            apodization.applied_at(topology.stage0_rate()),
             topology.cascade_stages,
             tile_baseband_frames,
             target_dsd,
@@ -178,7 +178,7 @@ impl TileProcessor {
     ) -> Result<(), EngineError> {
         self.worker_pool.reconfigure(
             phase,
-            apodization,
+            apodization.applied_at(topology.stage0_rate()),
             topology.cascade_stages,
             tile_baseband_frames,
             target_dsd,

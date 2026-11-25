@@ -18,12 +18,15 @@ from .linear import dtft_db, impulse_metrics, load_f64, tone_metrics
 PHASES = ["linear", "minimum"]
 # Apodization settings as the harness and the TOML spell them ("off" or the pass edge in Hz).
 APODS = ["off", "18000", "18500", "19000", "20000"]
+# A 48 kHz stage 0 runs one apodizing design for every setting (pass 20 kHz, stop 24 kHz), so one setting covers it.
+APODS_48K = ["off", "20000"]
 IMPULSE_STAGES = [1, 2, 3, 4, 6, 9]
 TONE_STAGES = [1, 6]
 TONE_HZ = [1000, 10000, 18000, 20000, 21000, 22000]
 IMPULSE_FRAMES = 512
 TONE_FRAMES = 4096
 BASE_HZ = 44_100
+BASE_48K_HZ = 48_000
 # Method-check tolerances (implementation vs design, tone vs impulse prediction).
 DESIGN_REJECTION_TOL_DB = 1.0
 DESIGN_RIPPLE_TOL_DB = 1e-4
@@ -36,19 +39,35 @@ def combos():
     return list(itertools.product(PHASES, APODS))
 
 
-def stage_design(design, stage, phase, apod):
+def combos_48k():
+    return list(itertools.product(PHASES, APODS_48K))
+
+
+def stage_design(design, stage, phase, apod, base_hz=BASE_HZ):
     """Design record of interpolation stage `stage` (the apodizing filter replaces stage 0)."""
     if stage == 0 and apod != "off":
+        if base_hz == BASE_48K_HZ:
+            return design["apodizing_48k"][phase]
         return design["apodizing"][int(apod)][phase]
     stages = design["halfband"]
     return stages[min(stage, len(stages) - 1)][phase]
 
 
-def design_impulse(design, phase, apod, k, n_out):
+def stage0_bands(apod, base_hz):
+    """(pass edge, stopband) of stage 0 in Hz, as its design defines them."""
+    if apod == "off":
+        scale = base_hz / BASE_HZ
+        return 20_000.0 * scale, 24_100.0 * scale
+    if base_hz == BASE_48K_HZ:
+        return 20_000.0, 24_000.0
+    return float(apod), 22_050.0
+
+
+def design_impulse(design, phase, apod, k, n_out, base_hz=BASE_HZ):
     """Impulse response of the designed K-stage cascade: zero-stuff by 2, then filter with 2*h, per stage."""
     x = np.array([1.0])
     for stage in range(k):
-        h = np.asarray(stage_design(design, stage, phase, apod)["full_taps"])
+        h = np.asarray(stage_design(design, stage, phase, apod, base_hz)["full_taps"])
         up = np.zeros(2 * len(x))
         up[0::2] = x
         x = np.convolve(up, 2.0 * h)[: n_out]
@@ -77,36 +96,41 @@ def design_deviation(measured, designed):
     return best
 
 
-def run(harness_bin, design):
-    """`design` is design_halfband.design_all() output (or None without scipy)."""
-    print("\n=== Cascade filters: impulse response and tone cross-check (HalfBandCascade) ===")
-    impulse, tones = {}, {}
-    for phase, apod in combos():
+def _measure_impulses(harness_bin, design, pairs, base_hz):
+    """Impulse metrics of every (phase, apod) pair and K at the baseband rate `base_hz`."""
+    impulse = {}
+    for phase, apod in pairs:
         for k in IMPULSE_STAGES:
-            stem = f"imp_{phase}_{apod}_k{k}"
+            stem = f"imp_{base_hz}_{phase}_{apod}_k{k}"
             meta, bin_out = run_harness(
                 harness_bin,
                 stem,
                 ["--mode", "cascade-impulse", "--stages", str(k), "--phase", phase,
-                 "--apodization", apod, "--n-bb", str(IMPULSE_FRAMES)],
+                 "--apodization", apod, "--base-hz", str(base_hz), "--n-bb", str(IMPULSE_FRAMES)],
                 with_bin=True,
             )
             h = load_f64(bin_out)
-            bands = None
-            if k == 1:
-                bands = (20_000.0, 24_100.0) if apod == "off" else (float(apod), 22_050.0)
-            m = impulse_metrics(h, meta["mult"], BASE_HZ, bands)
+            bands = stage0_bands(apod, base_hz) if k == 1 else None
+            m = impulse_metrics(h, meta["mult"], float(base_hz), bands)
             m["harness_group_delay_samples"] = meta["group_delay_output_samples"]
-            # The same normalised filters serve 48 kHz sources: image bands k*48 kHz +- 20 kHz, apodizing edge x 48/44.1.
-            m["fam48"] = impulse_metrics(h, meta["mult"], 48_000.0)
             if design is not None:
-                m["design_dev"], m["design_lag"] = design_deviation(h, design_impulse(design, phase, apod, k, len(h)))
+                m["design_dev"], m["design_lag"] = design_deviation(
+                    h, design_impulse(design, phase, apod, k, len(h), base_hz))
             m["h"] = h if k in TONE_STAGES else None
             impulse[(phase, apod, k)] = m
             bin_out.unlink()
-        print(f"  impulse {phase:7s} {apod:6s}: "
+        print(f"  impulse {base_hz / 1000:g}k {phase:7s} {apod:6s}: "
               + ", ".join(f"K={k}: worst image {impulse[(phase, apod, k)]['worst_image_db']:.1f} dB"
                           for k in (1, 6)))
+    return impulse
+
+
+def run(harness_bin, design):
+    """`design` is design_halfband.design_all() output (or None without scipy)."""
+    print("\n=== Cascade filters: impulse response and tone cross-check (HalfBandCascade) ===")
+    impulse = _measure_impulses(harness_bin, design, combos(), BASE_HZ)
+    impulse48 = _measure_impulses(harness_bin, design, combos_48k(), BASE_48K_HZ)
+    tones = {}
     for phase, apod in combos():
         for k in TONE_STAGES:
             stem = f"tone_{phase}_{apod}_k{k}"
@@ -129,18 +153,24 @@ def run(harness_bin, design):
                 rows.append(res)
             tones[(phase, apod, k)] = rows
             bin_out.unlink()
-    for m in impulse.values():
+    for m in [*impulse.values(), *impulse48.values()]:
         m["h"] = None
-    return {"impulse": impulse, "tones": tones, "design": design}
+    return {"impulse": impulse, "impulse48": impulse48, "tones": tones, "design": design}
 
 
-def _apod_label(apod):
+def _apod_label(apod, base_hz=BASE_HZ):
+    if base_hz == BASE_48K_HZ:
+        return "48k: off" if apod == "off" else "48k: any edge (20 kHz)"
     return "off" if apod == "off" else f"{apod} Hz"
 
 
 def render(res):
     failures = []
-    impulse, tones, design = res["impulse"], res["tones"], res["design"]
+    impulse, impulse48, tones, design = res["impulse"], res["impulse48"], res["tones"], res["design"]
+    # Every measured (base rate, phase, apodization) with its records, 44.1 kHz first.
+    families = [(BASE_HZ, p, a, impulse) for p, a in combos()] + [
+        (BASE_48K_HZ, p, a, impulse48) for p, a in combos_48k()
+    ]
     text = f"""
 ---
 
@@ -151,7 +181,9 @@ FFT-ed with {IMPULSE_FRAMES} baseband frames (zero padded x8). The cascade is li
 input, so this response describes it completely. The requirement (`Design.md` §8.6: image rejection >= 120 dB, passband
 deviation <= 0.01 dB with apodization `off`) is checked in the index's compliance table. "Image rejection" is the worst level inside the bands `k*44.1 kHz +- 20 kHz` (k = 1, 2, ...) that must be removed;
 "droop" is the gain at that frequency relative to DC. Every filter is designed for >= 140 dB (`design_halfband.py`); apodization
-is `off` (half-band, stopband 24.1 kHz) or the pass edge of an apodizing stage 0 whose stopband is 22.05 kHz.
+is `off` (half-band, stopband 24.1 kHz) or the pass edge of an apodizing stage 0 whose stopband is the source Nyquist (22.05 kHz).
+A 48 kHz stage 0 runs the same half-band scaled by 48/44.1, or for every apodizing setting one design from 20 kHz to 24 kHz
+(rows `48k`, measured with a 48 kHz baseband).
 """
     if design is not None:
         text += """
@@ -170,13 +202,15 @@ designs from its output backwards (its last stage is stage 0).
                 f"{lin['sb_rejection_db']:.1f} | {mn['sb_rejection_db']:.1f} |\n"
             )
         text += """
-| Apodizing stage 0, pass edge | Taps | Design rejection >= 22.05 kHz, linear (dB) | minimum (dB) |
-|---:|---:|---:|---:|
+| Apodizing stage 0 | Taps | Stopband from | Design rejection, linear (dB) | minimum (dB) |
+|---|---:|---:|---:|---:|
 """
-        for edge, modes in design["apodizing"].items():
+        apod_designs = [(f"{edge} Hz (44.1 kHz)", modes) for edge, modes in design["apodizing"].items()]
+        apod_designs.append(("20000 Hz (48 kHz)", design["apodizing_48k"]))
+        for label, modes in apod_designs:
             text += (
-                f"| {edge} Hz | {modes['linear']['numtaps']} | {modes['linear']['sb_rejection_db']:.1f} | "
-                f"{modes['minimum']['sb_rejection_db']:.1f} |\n"
+                f"| {label} | {modes['linear']['numtaps']} | {modes['linear']['stopband_hz'] / 1e3:g} kHz | "
+                f"{modes['linear']['sb_rejection_db']:.1f} | {modes['minimum']['sb_rejection_db']:.1f} |\n"
             )
 
         text += f"""
@@ -187,12 +221,13 @@ compared sample by sample with the measured impulse response, after the best int
 response peak; tolerance {DESIGN_IMPULSE_TOL:g}.
 
 | Phase | Apod. | """ + " | ".join(f"K = {k}" for k in IMPULSE_STAGES) + " | Match |\n|---|---|" + "---:|" * len(IMPULSE_STAGES) + ":---:|\n"
-        for phase, apod in combos():
-            devs = [impulse[(phase, apod, k)]["design_dev"] for k in IMPULSE_STAGES]
+        for base_hz, phase, apod, recs in families:
+            devs = [recs[(phase, apod, k)]["design_dev"] for k in IMPULSE_STAGES]
             ok = max(devs) <= DESIGN_IMPULSE_TOL
+            label = _apod_label(apod, base_hz)
             if not ok:
-                failures.append(f"Cascade vs design (every stage): {phase}/{apod}")
-            text += f"| {phase} | {_apod_label(apod)} | " + " | ".join(f"{d:.1e}" for d in devs) + f" | {'yes' if ok else '**NO**'} |\n"
+                failures.append(f"Cascade vs design (every stage): {phase}/{label}")
+            text += f"| {phase} | {label} | " + " | ".join(f"{d:.1e}" for d in devs) + f" | {'yes' if ok else '**NO**'} |\n"
 
     text += """
 ### Stage 0 (K = 1) against the design
@@ -200,29 +235,30 @@ response peak; tolerance {DESIGN_IMPULSE_TOL:g}.
 | Phase | Apod. | Design ripple (dB) | Measured ripple (dB) | Design rejection (dB) | Measured rejection (dB) | Match |
 |---|---|---:|---:|---:|---:|:---:|
 """
-    for phase, apod in combos():
-        m = impulse[(phase, apod, 1)]
+    for base_hz, phase, apod, recs in families:
+        m = recs[(phase, apod, 1)]
+        label = _apod_label(apod, base_hz)
         if design is None:
-            text += f"| {phase} | {_apod_label(apod)} | n/a | {m['design_ripple_db']:.2e} | n/a | {m['design_rejection_db']:.1f} | n/a |\n"
+            text += f"| {phase} | {label} | n/a | {m['design_ripple_db']:.2e} | n/a | {m['design_rejection_db']:.1f} | n/a |\n"
             continue
-        d = stage_design(design, 0, phase, apod)
+        d = stage_design(design, 0, phase, apod, base_hz)
         ok = (
             abs(m["design_rejection_db"] - d["sb_rejection_db"]) <= DESIGN_REJECTION_TOL_DB
             and m["design_ripple_db"] <= d["pb_ripple_db"] + DESIGN_RIPPLE_TOL_DB
         )
         if not ok:
-            failures.append(f"Cascade stage 0 vs design: {phase}/{apod}")
+            failures.append(f"Cascade stage 0 vs design: {phase}/{label}")
         text += (
-            f"| {phase} | {_apod_label(apod)} | {d['pb_ripple_db']:.2e} | {m['design_ripple_db']:.2e} | "
+            f"| {phase} | {label} | {d['pb_ripple_db']:.2e} | {m['design_ripple_db']:.2e} | "
             f"{d['sb_rejection_db']:.1f} | {m['design_rejection_db']:.1f} | {'yes' if ok else '**NO**'} |\n"
         )
     text += (
-        f"\nBands: `off` passband 0-20 kHz, stopband 24.1 kHz-Nyquist; apodizing passband 0-edge, stopband 22.05 kHz-Nyquist "
-        f"(the design's own definition). Match = rejection within {DESIGN_REJECTION_TOL_DB} dB and ripple within "
-        f"{DESIGN_RIPPLE_TOL_DB} dB of the design. The tails of all impulse records are below {TAIL_ENERGY_MAX:g} of the "
-        f"energy, so {IMPULSE_FRAMES} frames capture the full response.\n"
+        f"\nBands: `off` passband 0-20 kHz, stopband 24.1 kHz-Nyquist (x 48/44.1 at 48 kHz); apodizing passband 0-edge, "
+        f"stopband from the source Nyquist (the design's own definition). Match = rejection within {DESIGN_REJECTION_TOL_DB} dB "
+        f"and ripple within {DESIGN_RIPPLE_TOL_DB} dB of the design. The tails of all impulse records are below "
+        f"{TAIL_ENERGY_MAX:g} of the energy, so {IMPULSE_FRAMES} frames capture the full response.\n"
     )
-    worst_tail = max(m["tail_energy_frac"] for m in impulse.values())
+    worst_tail = max(m["tail_energy_frac"] for m in [*impulse.values(), *impulse48.values()])
     if worst_tail > TAIL_ENERGY_MAX:
         failures.append("Cascade impulse record truncated (tail energy)")
         text += f"\n**Impulse record too short: tail energy {worst_tail:.2e}.**\n"
@@ -244,24 +280,24 @@ response peak; tolerance {DESIGN_IMPULSE_TOL:g}.
     text += """
 ### Rate family: 44.1 kHz vs 48 kHz sources (K = 6, DSD64 / DSD64_48)
 
-The cascade uses the same normalised filters for both families, so a 48 kHz source sees every frequency scaled by 48/44.1
-(apodizing pass edge 19 kHz -> 20.7 kHz). The audio band stays 20 kHz, so the 48k family has more passband margin and a wider
-first image gap (28 kHz instead of 24.1 kHz). Image bands: `k*fs +- 20 kHz`.
+The half-band stages are the same normalised filters for both families, so a 48 kHz source sees them scaled by 48/44.1. Every
+apodizing setting runs the 48 kHz stage 0 (pass 20 kHz, stop 24 kHz) there, so the 48k column is the same for all of them.
+The audio band stays 20 kHz, so the 48k family has a wider first image gap (28 kHz instead of 24.1 kHz). Image bands: `k*fs +- 20 kHz`.
 
 | Phase | Apod. | Gain @ 20 kHz, 44.1k / 48k (dB) | Ripple 0-20 kHz, 44.1k / 48k (dB) | Worst image rejection, 44.1k / 48k (dB) | Group delay @ 1 kHz, 44.1k / 48k (ms) |
 |---|---|---:|---:|---:|---:|
 """
     for phase, apod in combos():
         a = impulse[(phase, apod, 6)]
-        b = a["fam48"]
+        b = impulse48[(phase, "off" if apod == "off" else APODS_48K[1], 6)]
         text += (
             f"| {phase} | {_apod_label(apod)} | {a['gain_20k_db']:.3f} / {b['gain_20k_db']:.3f} | {a['ripple_db']:.2e} / {b['ripple_db']:.2e} | "
             f"{a['worst_image_db']:.1f} / {b['worst_image_db']:.1f} | {a['gd_1k_ms']:.3f} / {b['gd_1k_ms']:.3f} |\n"
         )
     text += (
-        f"\nWorst image rejection over all {len(impulse)} combinations, 48k family: "
-        f"**{min(m['fam48']['worst_image_db'] for m in impulse.values()):.1f} dB** "
-        f"(44.1k family: {min(m['worst_image_db'] for m in impulse.values()):.1f} dB).\n"
+        f"\nWorst image rejection over all {len(impulse48)} combinations, 48k family: "
+        f"**{min(m['worst_image_db'] for m in impulse48.values()):.1f} dB** "
+        f"(44.1k family, {len(impulse)} combinations: {min(m['worst_image_db'] for m in impulse.values()):.1f} dB).\n"
     )
 
     text += """

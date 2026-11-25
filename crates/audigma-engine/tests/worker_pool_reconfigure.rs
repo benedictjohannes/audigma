@@ -1,7 +1,9 @@
 //! A persistent `ChannelWorkerPool` reconfigured for a new rate must keep its
 //! worker threads and produce output identical to a freshly built pool.
 
-use audigma_dsp::config::{Apodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy};
+use audigma_dsp::config::{
+    AppliedApodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy,
+};
 use audigma_dsp::rates::DsdBitRateHz;
 use audigma_engine::worker::{ChannelWorkerPool, TargetDsdConfig};
 use std::sync::Arc;
@@ -14,7 +16,7 @@ const FRAMES: usize = 256;
 struct Cfg {
     stages: usize,
     dsd: Option<DsdBitRateHz>,
-    apodization: Apodization,
+    apodization: AppliedApodization,
 }
 
 fn dsd_cfg(rate: DsdBitRateHz) -> TargetDsdConfig {
@@ -102,23 +104,23 @@ fn reconfigure_keeps_threads_and_matches_fresh_pool() {
     let first = Cfg {
         stages: 6,
         dsd: Some(DsdBitRateHz::DSD64),
-        apodization: Apodization::Off,
+        apodization: AppliedApodization::Off,
     };
     let sequence = [
         Cfg {
             stages: 8,
             dsd: Some(DsdBitRateHz::DSD256),
-            apodization: Apodization::PassEdge19000,
+            apodization: AppliedApodization::PassEdge19000,
         },
         Cfg {
             stages: 3,
             dsd: None,
-            apodization: Apodization::Off,
+            apodization: AppliedApodization::Off,
         },
         Cfg {
             stages: 9,
             dsd: Some(DsdBitRateHz::DSD512),
-            apodization: Apodization::Off,
+            apodization: AppliedApodization::Off,
         },
         // Back to a smaller shape: buffers shrink again.
         first.clone(),
@@ -163,7 +165,7 @@ fn each_worker_receives_its_own_placement_and_non_spinning_pool_still_works() {
     let mut pool = ChannelWorkerPool::new(
         CHANNELS,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         6,
         FRAMES,
         None,
@@ -208,7 +210,7 @@ fn build_with(
     ChannelWorkerPool::new(
         CHANNELS,
         FilterPhase::Linear,
-        Apodization::Off,
+        AppliedApodization::Off,
         6,
         FRAMES,
         None,

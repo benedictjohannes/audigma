@@ -305,7 +305,10 @@ fn play_alsa(
                 );
             }
         }
-        eprintln!("  Filter:        {}", plan.dsp_config.filter_description());
+        eprintln!(
+            "  Filter:        {}",
+            pipeline.topology().filter_description(&plan.dsp_config)
+        );
         eprintln!(
             "  Gain:          preamp {:.2} dB + volume {:.2} dB + headroom {:.2} dB = {:.2} dB",
             plan.dsp_config.preamp_db,
@@ -420,7 +423,10 @@ fn play_pipewire(
             target_node.as_deref().unwrap_or("(default sink)")
         );
         eprintln!("  Format:        f32 @ {} Hz", rate.get());
-        eprintln!("  Filter:        {}", plan.dsp_config.filter_description());
+        eprintln!(
+            "  Filter:        {}",
+            pipeline.topology().filter_description(&plan.dsp_config)
+        );
         eprintln!(
             "  Gain:          preamp {:.2} dB + volume {:.2} dB + headroom {:.2} dB = {:.2} dB",
             plan.dsp_config.preamp_db,

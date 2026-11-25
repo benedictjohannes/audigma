@@ -10,7 +10,10 @@ Bare `status` lists all live instances (Design.md §7). Per instance it reports:
 - Output bit/sample/transport rate and active physical device/endpoint.
 - Daemon and device state (`Running`, `WaitingForDevice`, `Paused`, ...) and `disconnect_duration_ms`. While paused only the state, uptime and volume are shown, with `pause_reason` (`Requested` or `DeviceWaitExpired`).
 - Active volume mode (`hardware`, `software`, `none`) and current volume attenuation levels.
-- Active filter (phase and apodization), profile hash, and configured gain breakdown (`preamp_db`, user volume, profile headroom).
+- Active filter (phase and apodization), profile hash, and configured gain breakdown (`preamp_db`, user volume, profile headroom). The filter names what stage 0 runs for the current stream (Design.md §4.2), e.g. `linear, apodization off` or `minimum, apodization 19000 Hz`. When that differs from the configured apodization, the configured edge follows in brackets:
+  - `linear, apodization 20000 Hz (18000 Hz configured; 48 kHz uses 20000 Hz)`: a 48 kHz stage 0 runs its one apodizing design.
+  - `linear, apodization off (19000 Hz not applied at 96 kHz)`: stage 0 runs at 88.2 kHz or above.
+  - `linear, apodization off (19000 Hz not applied: no upsampling)`: the stream has no interpolation stage.
 - Measured true peaks and modulator integrator operating envelope.
 - Latency breakdown (graph + queue + filter group delay + backend buffer).
 - Input queue fill percentage, ASRC mode, applied correction and estimated clock drift ($\delta_{\text{ppm}}$).
