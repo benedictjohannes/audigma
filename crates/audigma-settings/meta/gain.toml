@@ -8,6 +8,7 @@ description = "A fixed preamp, the extra margin kept below the stable input limi
 
 [[field]]
 key = "preamp_db"
+apply = "live"
 summary = "Fixed gain applied before all processing (dB)."
 description = """
 A constant gain applied to the floating-point signal before resampling and modulation.
@@ -21,6 +22,7 @@ range = [-120.0, 12.0]
 
 [[field]]
 key = "dsd_safety_margin_db"
+apply = "live"
 summary = "Extra headroom below the modulator's stable input limit (dB)."
 description = """
 This setting only applies to DSD targets. PCM targets ignore it.
@@ -48,6 +50,7 @@ summary = "Extra guard; 0.25 dB quieter than the default."
 
 [[field]]
 key = "peak_analysis"
+apply = "none"
 summary = "Whether to measure the true peak before converting."
 description = """
 Only `audigma convert` uses this setting. `run` and `play` ignore it.
@@ -71,6 +74,7 @@ caution = "Needs a seekable input file; not available for stdin."
 
 [[field]]
 key = "overload_policy"
+apply = "rebuild"
 summary = "What happens when the modulator is overloaded."
 description = """
 Applies to the 1-bit modulator only.

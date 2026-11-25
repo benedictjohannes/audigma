@@ -1,0 +1,593 @@
+//! The configuration of a running daemon and the apply engine behind `audigma config apply`,
+//! `audigma config save`, `SIGHUP` and live configurators.
+//!
+//! The daemon keeps two documents. *Desired* is the last applied configuration, keys that
+//! need a restart included; `config save` writes it and configurators load it. *Effective* is
+//! what runs: the desired settings with the restart-tier keys kept at their start values, and
+//! the runtime fills applied (the instance's sink name). An apply validates exactly as startup
+//! does, then uses the least disruptive mechanism its changed keys allow
+//! ([`audigma_settings::ApplyTier`]).
+//!
+//! Applies and saves are serialized by `apply_lock` for their whole duration, including the
+//! wait for the supervisor or loop thread; `state` is held only briefly, because the loop
+//! thread reads the effective settings while an apply waits for it.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc};
+use std::time::Duration;
+
+use audigma_configurator::draft::Draft;
+use audigma_configurator::writer::{self, CommentLevel, WriteOptions};
+use audigma_dsp::rates::PcmRateHz;
+use audigma_engine::{ConfigState, ConfigStatus, DaemonControlHandle, DaemonState, LivePipeline};
+use audigma_settings::{ApplyTier, Change, Settings, SettingsError};
+use serde::{Deserialize, Serialize};
+
+use crate::error::CliError;
+use crate::ipc::Instance;
+
+/// How long an apply waits for the supervisor or the loop thread to take a rebuild or session
+/// restart (they normally take it within one drain).
+const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// What to apply.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ApplySource {
+    /// Re-read the daemon's own config file.
+    File,
+    /// A full configuration from an editor that loaded revision `base_revision`.
+    Document {
+        toml: String,
+        base_revision: u64,
+        build_id: String,
+    },
+}
+
+/// Outcome of an apply (or of a dry run).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyReport {
+    pub dry_run: bool,
+    /// Every key the document changes, with its tier.
+    pub changes: Vec<Change>,
+    /// The mechanism used: the highest tier among the applied changes; `None` when nothing
+    /// that runs changed.
+    pub applied: Option<ApplyTier>,
+    /// The daemon is paused: the changes take effect on `resume`.
+    pub deferred: bool,
+    /// Keys whose new value waits for a restart.
+    pub pending_restart: Vec<String>,
+    /// Revision of the desired settings after the apply.
+    pub revision: u64,
+}
+
+/// The desired settings, for an editor to load.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigDocument {
+    pub desired_toml: String,
+    pub revision: u64,
+    pub config_path: PathBuf,
+    pub config_state: ConfigState,
+    pub pending_restart: Vec<String>,
+    pub build_id: String,
+}
+
+/// Outcome of a save.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveOutcome {
+    pub path: PathBuf,
+    /// The file already held the desired settings; nothing was written.
+    pub unchanged: bool,
+    pub backup: Option<PathBuf>,
+    pub revision: u64,
+}
+
+/// Why an apply or save did not happen. Nothing changed in any of these cases.
+#[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConfigError {
+    #[error("invalid configuration{}: {message}", path.as_ref().map(|p| format!(" at `{p}`")).unwrap_or_default())]
+    Invalid {
+        path: Option<String>,
+        message: String,
+    },
+    #[error(
+        "the running configuration changed since it was loaded (now revision {revision}); reload it and retry"
+    )]
+    Conflict { revision: u64, desired_toml: String },
+    #[error("the daemon runs a different audigma build; restart it or use its tray")]
+    BuildMismatch,
+    #[error(
+        "{} changed on disk since the daemon read or wrote it; run `audigma config apply` to load it, or save with --force to overwrite it",
+        path.display()
+    )]
+    FileChanged { path: PathBuf },
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<SettingsError> for ConfigError {
+    fn from(e: SettingsError) -> Self {
+        ConfigError::Invalid {
+            path: e.path().map(str::to_string),
+            message: match e {
+                SettingsError::Validation { message, .. } => message.to_string(),
+                other => other.to_string(),
+            },
+        }
+    }
+}
+
+/// Identity of this executable, so a live editor of another build is refused: a hash of the
+/// binary, which tells apart builds of the same version. `/proc/self/exe` still reads the
+/// running binary after a package upgrade replaced the file on disk.
+pub fn build_id() -> &'static str {
+    static ID: LazyLock<String> = LazyLock::new(|| {
+        use std::hash::{Hash, Hasher};
+        let version = env!("CARGO_PKG_VERSION");
+        match std::fs::read("/proc/self/exe") {
+            Ok(bytes) => {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                bytes.hash(&mut h);
+                format!("{version}-{:016x}", h.finish())
+            }
+            Err(_) => version.to_string(),
+        }
+    });
+    &ID
+}
+
+struct State {
+    desired: Settings,
+    effective: Settings,
+    revision: u64,
+    /// The config file's text as last read or written by the daemon (`None`: missing).
+    file_text: Option<String>,
+}
+
+/// The configuration of a running daemon.
+pub struct DaemonConfig {
+    path: PathBuf,
+    instance: Instance,
+    control: DaemonControlHandle,
+    state: Mutex<State>,
+    apply_lock: Mutex<()>,
+    /// The apply waiting for a rebuild or session restart to be taken.
+    waiter: Mutex<Option<mpsc::Sender<Result<(), String>>>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Parses and validates a configuration document, logging its warnings.
+fn parse(text: &str) -> Result<Settings, SettingsError> {
+    let settings = Settings::from_toml_str(text)?;
+    for warning in settings.warnings() {
+        tracing::warn!(event = "config_warning", "{warning}");
+    }
+    Ok(settings)
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>, std::io::Error> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn keys(changes: &[Change]) -> Vec<String> {
+    changes.iter().map(|c| c.key.clone()).collect()
+}
+
+/// Reads and validates a daemon's config file (`run` start): its text and settings.
+pub fn read_file(path: &Path) -> Result<(String, Settings), CliError> {
+    let Some(text) = read_optional(path)? else {
+        return Err(CliError::ConfigNotFound {
+            path: path.to_path_buf(),
+        });
+    };
+    let settings = parse(&text)?;
+    Ok((text, settings))
+}
+
+impl DaemonConfig {
+    /// The configuration of a daemon started from `path`, whose text was `text` and parsed to
+    /// `desired` ([`read_file`]).
+    pub fn new(
+        path: PathBuf,
+        instance: Instance,
+        control: DaemonControlHandle,
+        text: String,
+        desired: Settings,
+    ) -> Arc<Self> {
+        let effective = runnable(&desired, &instance);
+        let config = Arc::new(Self {
+            path,
+            instance,
+            control,
+            state: Mutex::new(State {
+                desired,
+                effective,
+                revision: 1,
+                file_text: Some(text),
+            }),
+            apply_lock: Mutex::new(()),
+            waiter: Mutex::new(None),
+        });
+        config.publish_status();
+        config
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The settings that run.
+    pub fn effective(&self) -> Settings {
+        lock(&self.state).effective.clone()
+    }
+
+    /// Publishes the live-tier values of `settings` to the running pipeline: the configured
+    /// gains (the streaming loop slews to them) and the log level.
+    pub fn publish_live(&self, settings: &Settings) -> Result<(), String> {
+        let rate = self.current_input_rate();
+        let plan = settings
+            .explain_for_input_rate(rate)
+            .map_err(|e| e.to_string())?;
+        self.control.set_live_gains(
+            plan.dsp_config.preamp_db,
+            plan.dsp_config.profile_headroom_db,
+            settings.input.as_ref().map_or(0.0, |i| i.dsd_gain_db()),
+        );
+        let level = settings.logging.as_ref().and_then(|l| l.level.as_deref());
+        audigma_log::apply_settings_level(level).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The desired settings for an editor.
+    pub fn document(&self) -> Result<ConfigDocument, ConfigError> {
+        let state = lock(&self.state);
+        Ok(ConfigDocument {
+            desired_toml: toml::to_string(&state.desired)
+                .map_err(|e| ConfigError::Failed(e.to_string()))?,
+            revision: state.revision,
+            config_path: self.path.clone(),
+            config_state: self.config_state(&state),
+            pending_restart: self.pending_restart(&state),
+            build_id: build_id().to_string(),
+        })
+    }
+
+    /// Validates `source` and applies it with the least disruptive mechanism its changes allow.
+    /// A failed apply is logged (dry runs are an editor's preview and are not).
+    pub fn apply(&self, source: ApplySource, dry_run: bool) -> Result<ApplyReport, ConfigError> {
+        let result = self.apply_serialized(source, dry_run);
+        if let Err(e) = &result
+            && !dry_run
+        {
+            tracing::warn!(
+                target: "audigma::daemon",
+                event = audigma_log::CONFIG_APPLY_FAILED,
+                error = %e,
+                "configuration apply failed"
+            );
+        }
+        result
+    }
+
+    fn apply_serialized(
+        &self,
+        source: ApplySource,
+        dry_run: bool,
+    ) -> Result<ApplyReport, ConfigError> {
+        let _serial = lock(&self.apply_lock);
+        let (new, file_text) = match source {
+            ApplySource::File => {
+                let text = read_optional(&self.path)
+                    .map_err(|e| ConfigError::Failed(format!("{}: {e}", self.path.display())))?
+                    .ok_or_else(|| {
+                        ConfigError::Failed(format!(
+                            "configuration file not found: {}",
+                            self.path.display()
+                        ))
+                    })?;
+                (parse(&text)?, Some(text))
+            }
+            ApplySource::Document {
+                toml,
+                base_revision,
+                build_id: client_build,
+            } => {
+                if client_build != build_id() {
+                    return Err(ConfigError::BuildMismatch);
+                }
+                self.check_revision(base_revision)?;
+                (parse(&toml)?, None)
+            }
+        };
+
+        let (old_desired, old_effective, revision) = {
+            let state = lock(&self.state);
+            (
+                state.desired.clone(),
+                state.effective.clone(),
+                state.revision,
+            )
+        };
+        let new_runnable = runnable(&new, &self.instance);
+        let new_effective = new_runnable.effective_from(&old_effective)?;
+        // Same planning as a session start or rate switch, at the current input rate, before
+        // anything changes: a failure leaves the running audio untouched.
+        LivePipeline::prepare(new_effective.clone(), self.current_input_rate()).map_err(|e| {
+            ConfigError::Invalid {
+                path: None,
+                message: e.to_string(),
+            }
+        })?;
+
+        let changes = runnable(&old_desired, &self.instance).diff(&new_runnable);
+        let applied = old_effective
+            .diff(&new_effective)
+            .iter()
+            .map(|c| c.tier)
+            .filter(|t| *t != ApplyTier::None)
+            .max();
+        let pending_restart = keys(&new_effective.diff(&new_runnable));
+        let deferred =
+            self.control.state() == DaemonState::Paused || self.control.pause_requested();
+        let mut report = ApplyReport {
+            dry_run,
+            changes,
+            applied,
+            deferred: deferred && applied.is_some(),
+            pending_restart,
+            revision,
+        };
+        if dry_run {
+            return Ok(report);
+        }
+
+        {
+            let mut state = lock(&self.state);
+            if state.desired != new {
+                state.revision += 1;
+            }
+            state.desired = new;
+            state.effective = new_effective.clone();
+            if let Some(text) = file_text {
+                state.file_text = Some(text);
+            }
+            report.revision = state.revision;
+        }
+        self.publish_status();
+        tracing::info!(
+            target: "audigma::daemon",
+            event = audigma_log::CONFIG_APPLY,
+            applied = ?report.applied,
+            deferred = report.deferred,
+            changes = %keys(&report.changes).join(", "),
+            pending_restart = %report.pending_restart.join(", "),
+            revision = report.revision,
+            "configuration applied"
+        );
+        if !report.pending_restart.is_empty() {
+            tracing::warn!(
+                target: "audigma::daemon",
+                event = audigma_log::CONFIG_PENDING_RESTART,
+                keys = %report.pending_restart.join(", "),
+                "changed keys take effect only after a restart"
+            );
+        }
+
+        let Some(tier) = report.applied else {
+            return Ok(report);
+        };
+        self.publish_live(&new_effective)
+            .map_err(ConfigError::Failed)?;
+        if report.deferred {
+            return Ok(report);
+        }
+        let taken = match tier {
+            ApplyTier::Rebuild => self.request_and_wait(|| self.control.request_rebuild()),
+            ApplyTier::Session => self.request_and_wait(|| self.control.request_session_restart()),
+            _ => Ok(()),
+        };
+        taken.map_err(|e| ConfigError::Failed(format!("applied, but not taken: {e}")))?;
+        Ok(report)
+    }
+
+    /// Writes the desired settings to the config file, updating it in place.
+    pub fn save(
+        &self,
+        base_revision: Option<u64>,
+        client_build: Option<&str>,
+        force: bool,
+    ) -> Result<SaveOutcome, ConfigError> {
+        let _serial = lock(&self.apply_lock);
+        if client_build.is_some_and(|b| b != build_id()) {
+            return Err(ConfigError::BuildMismatch);
+        }
+        if let Some(base) = base_revision {
+            self.check_revision(base)?;
+        }
+        let failed = |e: &dyn std::fmt::Display| ConfigError::Failed(e.to_string());
+        let on_disk = read_optional(&self.path).map_err(|e| failed(&e))?;
+        let (desired, revision) = {
+            let state = lock(&self.state);
+            if !force && on_disk != state.file_text {
+                return Err(ConfigError::FileChanged {
+                    path: self.path.clone(),
+                });
+            }
+            (state.desired.clone(), state.revision)
+        };
+        // A file that already resolves to the desired settings is left alone, even when its
+        // text differs (comments, `0` for `0.0`, a default written out).
+        let holds_desired = on_disk
+            .as_deref()
+            .and_then(|t| Settings::from_toml_str(t).ok())
+            .is_some_and(|file| file.diff(&desired).is_empty());
+        if holds_desired {
+            lock(&self.state).file_text = on_disk;
+            self.publish_status();
+            return Ok(SaveOutcome {
+                path: self.path.clone(),
+                unchanged: true,
+                backup: None,
+                revision,
+            });
+        }
+
+        let draft = draft_for(&desired, on_disk.as_deref()).map_err(|e| failed(&e))?;
+        let opts = WriteOptions {
+            only_changed: true,
+            comment_level: on_disk
+                .as_deref()
+                .and_then(writer::detect_comment_level)
+                .unwrap_or(CommentLevel::Brief),
+        };
+        let report = writer::save(&draft, &self.path, &opts).map_err(|e| failed(&e))?;
+        let written = read_optional(&self.path).map_err(|e| failed(&e))?;
+        lock(&self.state).file_text = written;
+        self.publish_status();
+        tracing::info!(
+            target: "audigma::daemon",
+            event = audigma_log::CONFIG_SAVE,
+            path = %report.path.display(),
+            unchanged = report.unchanged,
+            backup = ?report.backup,
+            revision,
+            "configuration saved"
+        );
+        Ok(SaveOutcome {
+            path: report.path,
+            unchanged: report.unchanged,
+            backup: report.backup,
+            revision,
+        })
+    }
+
+    /// Completes the waiting apply, if any: called by the supervisor once it starts a session
+    /// and by the loop thread once it re-prepared the pipeline.
+    pub fn finish_pending(&self, result: Result<(), String>) {
+        if let Some(tx) = lock(&self.waiter).take() {
+            let _ = tx.send(result);
+        }
+    }
+
+    fn request_and_wait(&self, request: impl FnOnce()) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel();
+        *lock(&self.waiter) = Some(tx);
+        request();
+        match rx.recv_timeout(APPLY_TIMEOUT) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                lock(&self.waiter).take();
+                Err("timed out waiting for the pipeline to take the new configuration".into())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("daemon is stopping".into()),
+        }
+    }
+
+    fn check_revision(&self, base: u64) -> Result<(), ConfigError> {
+        let state = lock(&self.state);
+        if base == state.revision {
+            return Ok(());
+        }
+        Err(ConfigError::Conflict {
+            revision: state.revision,
+            desired_toml: toml::to_string(&state.desired)
+                .map_err(|e| ConfigError::Failed(e.to_string()))?,
+        })
+    }
+
+    fn current_input_rate(&self) -> PcmRateHz {
+        PcmRateHz::new(self.control.get_telemetry().input_rate_hz).unwrap_or(PcmRateHz::PCM_48000)
+    }
+
+    fn config_state(&self, state: &State) -> ConfigState {
+        let saved = state
+            .file_text
+            .as_deref()
+            .and_then(|t| Settings::from_toml_str(t).ok())
+            .is_some_and(|file| file.diff(&state.desired).is_empty());
+        if saved {
+            ConfigState::Saved
+        } else {
+            ConfigState::Unsaved
+        }
+    }
+
+    fn pending_restart(&self, state: &State) -> Vec<String> {
+        keys(
+            &state
+                .effective
+                .diff(&runnable(&state.desired, &self.instance)),
+        )
+    }
+
+    fn publish_status(&self) {
+        let state = lock(&self.state);
+        self.control.set_config_status(ConfigStatus {
+            revision: state.revision,
+            state: self.config_state(&state),
+            pending_restart: self.pending_restart(&state),
+        });
+    }
+}
+
+/// `settings` with the runtime fills a daemon applies: an explicit input node name wins;
+/// otherwise one derived from the instance, so concurrent instances never create identically
+/// named virtual sinks. `[input]` is optional (every key defaults).
+pub fn runnable(settings: &Settings, instance: &Instance) -> Settings {
+    let mut settings = settings.clone();
+    let input = settings.input.get_or_insert_with(Default::default);
+    if input
+        .node_name
+        .as_deref()
+        .is_none_or(|n| n.trim().is_empty())
+    {
+        input.node_name = Some(format!("audigma_sink_{}", instance.name()));
+    }
+    settings
+}
+
+/// A writer draft holding `desired`, with every key touched whose value differs from the file
+/// (all keys when there is no readable file), so the writer changes exactly those and keeps
+/// every other line as written.
+fn draft_for(desired: &Settings, on_disk: Option<&str>) -> Result<Draft, toml::ser::Error> {
+    let mut draft = Draft::new(desired.clone());
+    let want = toml::Table::try_from(desired)?;
+    let have = on_disk.and_then(|t| toml::from_str::<toml::Table>(t).ok());
+    for (key, _) in Settings::apply_tiers() {
+        let differs = match &have {
+            Some(have) => !same_value(lookup(have, key), lookup(&want, key)),
+            None => lookup(&want, key).is_some(),
+        };
+        if differs {
+            draft.touch(key);
+        }
+    }
+    Ok(draft)
+}
+
+/// Value equality where an integer equals the same float: a file's `preamp_db = 0` is the
+/// settings' `0.0`.
+fn same_value(a: Option<&toml::Value>, b: Option<&toml::Value>) -> bool {
+    use toml::Value::{Float, Integer};
+    match (a, b) {
+        (Some(Integer(i)), Some(Float(f))) | (Some(Float(f)), Some(Integer(i))) => *i as f64 == *f,
+        (a, b) => a == b,
+    }
+}
+
+fn lookup<'a>(table: &'a toml::Table, path: &str) -> Option<&'a toml::Value> {
+    let (parents, leaf) = path.rsplit_once('.')?;
+    let mut cur = table;
+    for part in parents.split('.') {
+        cur = cur.get(part)?.as_table()?;
+    }
+    cur.get(leaf)
+}

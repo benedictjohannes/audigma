@@ -21,7 +21,7 @@ use audigma_dsp::{
     SampleFormat, TargetRateSpec,
 };
 use audigma_engine::{
-    DsdDecodeConfig, FrameGain, InputDspConfig, InputResampling, InputTileControls,
+    DsdDecodeConfig, FrameGain, GainRamp, InputDspConfig, InputResampling, InputTileControls,
     PipelineTopology, TargetDsdConfig, TileProcessor, WorkerSetup,
 };
 
@@ -253,7 +253,7 @@ fn run(a: &Args) {
                 let baseband = processor.pcm_baseband_frames(block.len()).unwrap();
                 let controls = InputTileControls {
                     frame_gains: &gains[..baseband],
-                    linear_gain: 1.0,
+                    gain: GainRamp::constant(1.0),
                     drift_ppm: 0.0,
                 };
                 processor
@@ -265,7 +265,7 @@ fn run(a: &Args) {
                 let baseband = processor.dsd_baseband_frames(block.len()).unwrap();
                 let controls = InputTileControls {
                     frame_gains: &gains[..baseband],
-                    linear_gain: 1.0,
+                    gain: GainRamp::constant(1.0),
                     drift_ppm: 0.0,
                 };
                 processor

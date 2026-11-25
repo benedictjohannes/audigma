@@ -15,6 +15,7 @@
 //! - Monitored live telemetry exported via shared state.
 
 use crate::asrc::{ClockDriftConfig, ClockDriftController, ClockDriftError, DriftMode};
+use crate::gain_slew::GainSlew;
 use crate::late::{HeadroomSource, LateCounterSource, LateCounters, LateTileMonitor};
 use crate::lifecycle::{
     BlockAction, FrameGain, IdleCarrierFormat, LifecycleController, LifecycleState,
@@ -212,6 +213,22 @@ impl std::fmt::Display for DaemonOutputFormat {
     }
 }
 
+/// Whether the running (desired) configuration matches the daemon's config file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigState {
+    Saved,
+    Unsaved,
+}
+
+/// Configuration status a daemon publishes for `status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigStatus {
+    pub revision: u64,
+    pub state: ConfigState,
+    pub pending_restart: Vec<String>,
+}
+
 /// Live engine runtime telemetry snapshot.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DaemonTelemetry {
@@ -258,6 +275,17 @@ pub struct DaemonTelemetry {
     pub overload_count: u64,
     pub xrun_count: u64,
     pub generation: u64,
+    /// Configuration file of the daemon; `None` until the daemon sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<std::path::PathBuf>,
+    /// Revision of the desired settings; bumped by every change, whatever its source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_state: Option<ConfigState>,
+    /// Keys whose desired value waits for a daemon restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_restart: Vec<String>,
     /// Seconds since the daemon process started (survives rate switches).
     pub daemon_uptime_secs: u64,
     /// Seconds since the current pipeline was built (resets on rate switch,
@@ -314,6 +342,12 @@ struct TelemetryState {
     dsd_gain_db: AtomicU64,
     volume_db: AtomicU64,
     volume_percent: AtomicU64,
+    /// Configured `[input.dsd] gain_db`, published by the daemon (`preamp_db` and
+    /// `profile_headroom_db` above double as the live values of the other configured gains).
+    live_dsd_gain_db: AtomicU64,
+    /// Whether [`DaemonControlHandle::set_live_gains`] was called; until then a streaming run
+    /// seeds the gains from its own plan, so the modulator headroom is never missing.
+    live_gains_published: AtomicBool,
     total_input_frames: AtomicU64,
     total_output_frames: AtomicU64,
     queue_fill_pct: AtomicU64,
@@ -326,6 +360,10 @@ struct TelemetryState {
     xrun_count: AtomicU64,
     stream_uptime_secs: AtomicU64,
     device_target: Mutex<Option<String>>,
+    /// Set once by the daemon at startup.
+    config_path: std::sync::OnceLock<std::path::PathBuf>,
+    /// Written by the daemon's configuration handling, never by the streaming loop.
+    config_status: Mutex<Option<ConfigStatus>>,
     disconnect_duration_ms: AtomicU64,
     empty_polls: AtomicU64,
     idle_entries: AtomicU64,
@@ -368,7 +406,10 @@ struct PauseResume {
     pause_requested: AtomicBool,
     pause_reason: AtomicU8,
     resume_requested: AtomicBool,
-    resume_error: Mutex<Option<String>>,
+    /// The supervisor should end the session and start a new one (a `session`-tier apply).
+    session_restart_requested: AtomicBool,
+    /// The streaming loop should drain and return [`StreamExitReason::Rebuild`].
+    rebuild_requested: AtomicBool,
 }
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -412,6 +453,8 @@ impl DaemonControlHandle {
             dsd_gain_db: AtomicU64::new(f64::NAN.to_bits()),
             volume_db: AtomicU64::new(0.0f64.to_bits()),
             volume_percent: AtomicU64::new(100.0f64.to_bits()),
+            live_dsd_gain_db: AtomicU64::new(0.0f64.to_bits()),
+            live_gains_published: AtomicBool::new(false),
             total_input_frames: AtomicU64::new(0),
             total_output_frames: AtomicU64::new(0),
             queue_fill_pct: AtomicU64::new(0.0f64.to_bits()),
@@ -423,6 +466,8 @@ impl DaemonControlHandle {
             xrun_count: AtomicU64::new(0),
             stream_uptime_secs: AtomicU64::new(0),
             device_target: Mutex::new(None),
+            config_path: std::sync::OnceLock::new(),
+            config_status: Mutex::new(None),
             disconnect_duration_ms: AtomicU64::new(DISCONNECT_NONE),
             empty_polls: AtomicU64::new(0),
             idle_entries: AtomicU64::new(0),
@@ -461,11 +506,53 @@ impl DaemonControlHandle {
         self.running.store(false, Ordering::SeqCst);
     }
 
-    /// True while the audio pipeline should keep running: not stopping and not pausing.
-    /// Pipeline loops use this; the control server and supervisor use [`Self::is_running`].
+    /// True while the audio pipeline should keep running: not stopping, pausing or restarting
+    /// the session. Pipeline loops use this; the control server and supervisor use
+    /// [`Self::is_running`].
     #[inline]
     pub fn is_active(&self) -> bool {
-        self.is_running() && !self.lifecycle.pause_requested.load(Ordering::SeqCst)
+        self.is_running()
+            && !self.lifecycle.pause_requested.load(Ordering::SeqCst)
+            && !self
+                .lifecycle
+                .session_restart_requested
+                .load(Ordering::SeqCst)
+    }
+
+    /// Asks the supervisor to end the current session and start a new one from the effective
+    /// settings. Pipeline loops stop as for a pause.
+    pub fn request_session_restart(&self) {
+        self.lifecycle
+            .session_restart_requested
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Supervisor side: consumes a pending session restart request.
+    pub fn take_session_restart(&self) -> bool {
+        self.lifecycle
+            .session_restart_requested
+            .swap(false, Ordering::SeqCst)
+    }
+
+    /// Asks the streaming loop to drain and return [`StreamExitReason::Rebuild`], so the
+    /// caller re-prepares the pipeline at the current input rate.
+    pub fn request_rebuild(&self) {
+        self.lifecycle
+            .rebuild_requested
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a rebuild is pending (the streaming loop polls this).
+    #[inline]
+    pub fn rebuild_requested(&self) -> bool {
+        self.lifecycle.rebuild_requested.load(Ordering::Relaxed)
+    }
+
+    /// Consumes a pending rebuild request (when the pipeline is re-prepared for any reason).
+    pub fn take_rebuild_request(&self) -> bool {
+        self.lifecycle
+            .rebuild_requested
+            .swap(false, Ordering::SeqCst)
     }
 
     #[inline]
@@ -512,9 +599,8 @@ impl DaemonControlHandle {
         }
     }
 
-    /// Asks a paused supervisor to rebuild the pipeline; returns once it has accepted the
-    /// (re-read) configuration, or with its error (the daemon then stays paused). A no-op when
-    /// not paused.
+    /// Asks a paused supervisor to rebuild the pipeline; returns once it has accepted. A no-op
+    /// when not paused.
     pub fn resume_and_wait(&self, timeout: Duration) -> Result<(), String> {
         if self.state() != DaemonState::Paused {
             return if self.pause_requested() {
@@ -523,15 +609,11 @@ impl DaemonControlHandle {
                 Ok(())
             };
         }
-        lock_unpoisoned(&self.lifecycle.resume_error).take();
         self.lifecycle
             .resume_requested
             .store(true, Ordering::SeqCst);
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(err) = lock_unpoisoned(&self.lifecycle.resume_error).take() {
-                return Err(err);
-            }
             if self.state() != DaemonState::Paused {
                 return Ok(());
             }
@@ -549,14 +631,8 @@ impl DaemonControlHandle {
     }
 
     /// Supervisor side of a pause: marks the daemon `Paused`, then parks until a resume request
-    /// is accepted (`true`) or the daemon is stopped (`false`). `reload` re-reads the
-    /// configuration for each resume request; its error is handed to the requester and the
-    /// daemon stays paused.
-    pub fn park_until_resume(
-        &self,
-        poll: Duration,
-        mut reload: impl FnMut() -> Result<(), String>,
-    ) -> bool {
+    /// arrives (`true`) or the daemon is stopped (`false`).
+    pub fn park_until_resume(&self, poll: Duration) -> bool {
         // A resume that arrived before the pause completed referred to an earlier pause.
         self.lifecycle
             .resume_requested
@@ -571,31 +647,46 @@ impl DaemonControlHandle {
                 .resume_requested
                 .swap(false, Ordering::SeqCst)
             {
-                match reload() {
-                    Ok(()) => {
-                        self.lifecycle.pause_reason.store(0, Ordering::SeqCst);
-                        self.set_state(DaemonState::Preparing);
-                        return true;
-                    }
-                    Err(e) => *lock_unpoisoned(&self.lifecycle.resume_error) = Some(e),
-                }
+                self.lifecycle.pause_reason.store(0, Ordering::SeqCst);
+                self.set_state(DaemonState::Preparing);
+                return true;
             }
             std::thread::sleep(poll);
         }
         false
     }
 
-    /// Replaces the configuration-derived telemetry after a resume re-read the config.
+    /// Replaces the configuration-derived telemetry after the settings changed.
     pub fn reconfigure(
         &self,
         input_rate_hz: u32,
         output_format: DaemonOutputFormat,
         output_rate_hz: u32,
         filter: &str,
-        preamp_db: f64,
     ) {
         self.set_stream_config(input_rate_hz, output_format, output_rate_hz, filter);
+    }
+
+    /// Publishes the configured gains: `[gain] preamp_db`, the modulator profile headroom
+    /// (`L - M`; 0 for PCM targets) and `[input.dsd] gain_db`. The streaming loop reads them
+    /// every tile and slews toward them (`gain_slew`).
+    pub fn set_live_gains(&self, preamp_db: f64, profile_headroom_db: f64, dsd_gain_db: f64) {
         store_f64(&self.telemetry.preamp_db, preamp_db);
+        store_f64(&self.telemetry.profile_headroom_db, profile_headroom_db);
+        store_f64(&self.telemetry.live_dsd_gain_db, dsd_gain_db);
+        self.telemetry
+            .live_gains_published
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// `(preamp_db, profile_headroom_db, dsd_gain_db)` as last published.
+    #[inline]
+    pub fn live_gains(&self) -> (f64, f64, f64) {
+        (
+            load_f64(&self.telemetry.preamp_db),
+            load_f64(&self.telemetry.profile_headroom_db),
+            load_f64(&self.telemetry.live_dsd_gain_db),
+        )
     }
 
     #[inline]
@@ -682,6 +773,7 @@ impl DaemonControlHandle {
     #[inline]
     pub fn get_telemetry(&self) -> DaemonTelemetry {
         let device_target = self.telemetry.device_target.lock().unwrap().clone();
+        let config_status = lock_unpoisoned(&self.telemetry.config_status).clone();
         let preamp_db = load_f64(&self.telemetry.preamp_db);
         let profile_headroom_db = load_f64(&self.telemetry.profile_headroom_db);
         let dsd_gain_db = Some(load_f64(&self.telemetry.dsd_gain_db)).filter(|g| !g.is_nan());
@@ -733,6 +825,10 @@ impl DaemonControlHandle {
             xrun_count: self.telemetry.xrun_count.load(Ordering::Relaxed),
             generation: self.generation.load(Ordering::Relaxed),
             daemon_uptime_secs: self.daemon_start.elapsed().as_secs(),
+            config_path: self.telemetry.config_path.get().cloned(),
+            revision: config_status.as_ref().map(|s| s.revision),
+            config_state: config_status.as_ref().map(|s| s.state),
+            pending_restart: config_status.map(|s| s.pending_restart).unwrap_or_default(),
             stream_uptime_secs: self.telemetry.stream_uptime_secs.load(Ordering::Relaxed),
             device_target,
             disconnect_duration_ms,
@@ -760,6 +856,16 @@ impl DaemonControlHandle {
             .store(duration_ms.unwrap_or(DISCONNECT_NONE), Ordering::Relaxed);
     }
 
+    /// Records the daemon's configuration file for `status`; only the first call takes effect.
+    pub fn set_config_path(&self, path: std::path::PathBuf) {
+        let _ = self.telemetry.config_path.set(path);
+    }
+
+    /// Publishes the configuration status for `status`.
+    pub fn set_config_status(&self, status: ConfigStatus) {
+        *lock_unpoisoned(&self.telemetry.config_status) = Some(status);
+    }
+
     /// Returns a cumulative backend counter snapshot for late-tile deltas.
     #[inline]
     pub fn late_counters(&self) -> LateCounters {
@@ -785,12 +891,6 @@ impl DaemonControlHandle {
     #[inline]
     pub fn set_input_dsd_gain_db(&self, gain_db: Option<f64>) {
         store_f64(&self.telemetry.dsd_gain_db, gain_db.unwrap_or(f64::NAN));
-    }
-
-    /// Records the modulator profile headroom (`L - M`; 0 for PCM targets).
-    #[inline]
-    pub fn set_profile_headroom_db(&self, headroom_db: f64) {
-        store_f64(&self.telemetry.profile_headroom_db, headroom_db);
     }
 
     /// Updates the stream rates, target format and active filter after a reconfiguration
@@ -930,6 +1030,9 @@ pub enum StreamExitReason {
     Stopped,
     /// An upstream sample rate transition was detected and filter tails have been smoothly drained.
     RateChanged { new_rate: PcmRateHz, channels: u8 },
+    /// A rebuild was requested ([`DaemonControlHandle::request_rebuild`]) and filter tails have
+    /// been drained; the caller re-prepares the pipeline at the current input rate.
+    Rebuild,
 }
 
 /// Long-lived DSP worker pool shared by successive streaming sessions (Design §3.4).
@@ -1304,8 +1407,9 @@ impl LivePipeline {
                     });
                     let b_ms = input.buffer_fill_secs().map(|s| s * 1000.0);
                     control.set_input_dsd_bit_rate(input.info().dsd_bit_rate.map(|r| r.get()));
-                    control.set_input_dsd_gain_db(input.dsd_decode_config().map(|c| c.gain_db));
-                    control.set_profile_headroom_db(self.plan.dsp_config.profile_headroom_db);
+                    control.set_input_dsd_gain_db(
+                        input.dsd_decode_config().map(|_| control.live_gains().2),
+                    );
                     control.update_runtime_stats(
                         total_input_frames,
                         total_output_frames,
@@ -1333,8 +1437,25 @@ impl LivePipeline {
             };
         }
 
-        let base_preamp = self.plan.dsp_config.preamp_db;
-        let profile_headroom = self.plan.dsp_config.profile_headroom_db;
+        // The decimator was built with the DSD gain of this input; a different configured
+        // gain is applied as the difference in the software gain.
+        let built_dsd_gain_db = raw_dsd_input.map(|c| c.gain_db);
+        let mut gain_slew = GainSlew::new();
+        let mut pending_rebuild = false;
+        if !control
+            .telemetry
+            .live_gains_published
+            .load(Ordering::SeqCst)
+        {
+            control.set_live_gains(
+                self.plan.dsp_config.preamp_db,
+                self.plan.dsp_config.profile_headroom_db,
+                self.settings
+                    .input
+                    .as_ref()
+                    .map_or(0.0, |i| i.dsd_gain_db()),
+            );
+        }
 
         let mut last_hw_vol: Option<f64> = None;
         // Audigma is authoritative at connect: every streaming run starts with a handshake,
@@ -1351,6 +1472,11 @@ impl LivePipeline {
                 pending_rate_switch = Some(new_rate);
                 lifecycle.request_stop();
             }
+            if !pending_rebuild && control.rebuild_requested() {
+                pending_rebuild = true;
+                lifecycle.request_stop();
+            }
+            let switching = pending_rate_switch.is_some() || pending_rebuild;
 
             // Two-way volume / mute sync with the input driver (handshake, push, echo filter)
             volume_sync.step(Instant::now(), &control, input);
@@ -1410,26 +1536,28 @@ impl LivePipeline {
                 DaemonVolumeMode::Software => target_db,
             };
             let is_digital_muted = is_muted && vol_mode != DaemonVolumeMode::Hardware;
-            let total_gain_db = base_preamp + profile_headroom + user_vol;
-            let linear_gain =
-                DspConfiguration::compute_linear_gain(total_gain_db, is_digital_muted);
+            let (preamp_db, profile_headroom_db, dsd_gain_db) = control.live_gains();
+            let dsd_gain_delta_db = built_dsd_gain_db.map_or(0.0, |built| dsd_gain_db - built);
+            let total_gain_db = preamp_db + profile_headroom_db + dsd_gain_delta_db + user_vol;
 
-            // Automatic Opportunistic Bit-Exact DSD Passthrough (Design.md §1.6)
+            // Automatic Opportunistic Bit-Exact DSD Passthrough (Design.md §1.6). Not while
+            // a gain change is still ramping: the processed path finishes it first.
             let dsp_cfg_for_passthrough = DspConfiguration {
                 user_volume_db: user_vol,
-                preamp_db: base_preamp,
-                profile_headroom_db: profile_headroom,
+                preamp_db,
+                profile_headroom_db,
                 ..self.plan.dsp_config.clone()
             };
             let can_passthrough = is_dsd
                 && !is_muted
+                && gain_slew.is_settled()
                 && is_dsd_passthrough_eligible(
                     input.info(),
                     &target_spec,
                     &dsp_cfg_for_passthrough,
                 );
 
-            if can_passthrough && pending_rate_switch.is_none() && !lifecycle.is_draining() {
+            if can_passthrough && !switching && !lifecycle.is_draining() {
                 // Passthrough fuses read and write; it is not instrumented, and the
                 // baseline must not carry across it.
                 loop_probe.reset_baseline();
@@ -1460,7 +1588,7 @@ impl LivePipeline {
             // Read/split only: channel DSP begins in the workers, not the input driver.
             // Planned drains inject PCM zeros after DSD decoding, preserving the
             // input decoder history while clearing the downstream filter tails.
-            let draining_input = pending_rate_switch.is_some() && lifecycle.is_draining();
+            let draining_input = switching && lifecycle.is_draining();
             let read_raw_dsd = raw_dsd_input.is_some() && !draining_input;
             let t_read0 = Instant::now();
             let input_units = if draining_input {
@@ -1481,7 +1609,7 @@ impl LivePipeline {
             };
 
             let t_read1 = Instant::now();
-            if input_units == 0 && pending_rate_switch.is_none() {
+            if input_units == 0 && !switching {
                 let empty_for = empty_since.get_or_insert_with(Instant::now).elapsed();
                 empty_polls_total = empty_polls_total.saturating_add(1);
                 // During active streaming, allow a grace window (up to ~100 ms) for the next
@@ -1588,6 +1716,9 @@ impl LivePipeline {
                         channels: self.plan.stream_spec.channels,
                     });
                 }
+                if pending_rebuild {
+                    return Ok(StreamExitReason::Rebuild);
+                }
                 if !control.is_active() {
                     return Ok(StreamExitReason::Stopped);
                 }
@@ -1638,7 +1769,12 @@ impl LivePipeline {
 
             let controls = InputTileControls {
                 frame_gains: &frame_gains[..baseband_frames],
-                linear_gain,
+                gain: gain_slew.next(
+                    total_gain_db,
+                    is_digital_muted,
+                    baseband_frames,
+                    f64::from(asrc_in_rate.get()),
+                ),
                 drift_ppm: current_drift_ppm,
             };
             let t_dsp0 = Instant::now();

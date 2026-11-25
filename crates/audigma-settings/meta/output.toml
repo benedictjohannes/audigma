@@ -8,6 +8,7 @@ description = "Chooses the backend, the DAC, the DSD transport (native or DoP), 
 
 [[field]]
 key = "backend"
+apply = "session"
 summary = "Where processed audio goes."
 description = """
 Live output used by `audigma run` and `audigma play`. Required for `run`. `audigma convert` ignores this setting (it writes to the `-o` file or stdout).
@@ -38,6 +39,7 @@ Make sure the PipeWire graph does not route audigma's output back into its own v
 
 [[field]]
 key = "target_node"
+apply = "session"
 summary = "PipeWire sink to play into."
 description = """
 The `node.name` of an existing PipeWire sink, for example `alsa_output.usb-FiiO_K17-00.analog-stereo`. `audigma probe --backend pipewire` lists the names that exist now.
@@ -52,6 +54,7 @@ applies_to = ["run", "play"]
 
 [[field]]
 key = "device"
+apply = "session"
 summary = "ALSA device to open."
 description = """
 Required. An ALSA device string such as `hw:CARD=K17,DEV=0`.
@@ -65,6 +68,7 @@ assist = ["alsa-detect"]
 
 [[field]]
 key = "transport"
+apply = "session"
 summary = "How DSD is carried to the device."
 description = """
 The DSD bits are sent either as native DSD or inside PCM words. PCM targets always use plain PCM.
@@ -95,6 +99,7 @@ summary = "Plain PCM; used for PCM targets."
 
 [[field]]
 key = "dop_sample_format"
+apply = "session"
 summary = "PCM word layout carrying DoP."
 description = """
 This setting only applies with `transport = "dop"`. It is the PCM word format that carries the DSD bits and markers.
@@ -130,6 +135,7 @@ summary = "DoP in a 24-bit word packed into 3 bytes (ALSA `S24_3LE`)."
 
 [[field]]
 key = "reserve_device"
+apply = "session"
 summary = "Take the DAC from the desktop sound server while running."
 description = """
 Acquires the DAC through the freedesktop `ReserveDevice1` D-Bus protocol, so PipeWire/WirePlumber releases it (no `Device or resource busy`) and gets it back when audigma stops.
@@ -143,6 +149,7 @@ recommended.headless-appliance = { value = false, why = "no desktop sound server
 
 [[field]]
 key = "buffer_ms"
+apply = "session"
 summary = "Output buffer length in milliseconds."
 description = """
 For `alsa`, the device buffer length (minimum 5). For `pipewire`, it sizes the output queue.
@@ -158,6 +165,7 @@ applies_to = ["run", "play"]
 
 [[field]]
 key = "period_ms"
+apply = "session"
 summary = "ALSA period length in milliseconds."
 description = """
 How often the device asks for more data (minimum 1).
@@ -171,6 +179,7 @@ applies_to = ["run", "play"]
 
 [[field]]
 key = "quantum_frames"
+apply = "session"
 summary = "Graph quantum the PipeWire output stream requests."
 description = """
 The output stream requests this quantum (`node.latency`) from PipeWire. The values are frames at 44.1/48 kHz; higher rates scale them by the same power of two, so each choice is a fixed duration.
@@ -193,6 +202,7 @@ summary = "Lower latency; shorter cycles for every app on the DAC."
 
 [[field]]
 key = "volume_control"
+apply = "session"
 summary = "Where volume changes are applied."
 description = """
 Hardware control is unavailable for pipewire and file output.
@@ -224,6 +234,7 @@ summary = "Fixed unity gain; volume changes are ignored."
 
 [[field]]
 key = "mixer_control"
+apply = "session"
 summary = "ALSA mixer element used for hardware volume."
 description = """
 The name of the mixer element on the DAC (for example `PCM` or `Master`).
@@ -240,6 +251,7 @@ assist = ["alsa-detect"]
 
 [[field]]
 key = "device_wait_ms"
+apply = "live"
 summary = "How long the daemon waits for a missing output device."
 description = """
 How long the daemon keeps waiting when the output is absent at start or disappears (power-cycle, unplug). The process never crashes on device loss. With an exclusive ALSA output the output is the DAC. With a PipeWire output it is the sink named by `target_node`; a PipeWire output without `target_node` plays into the default sink and has nothing to wait for.
@@ -257,6 +269,7 @@ recommended.headless-appliance = { value = -1, why = "the daemon self-heals when
 
 [[field]]
 key = "device_wait_expiry"
+apply = "live"
 summary = "What the daemon does when the device wait runs out."
 description = """
 Applies when `device_wait_ms` is `0` (device absent at start, or at a resume) or a positive number that has elapsed.
@@ -279,6 +292,7 @@ description = "Tears the pipeline down and keeps the process, control socket and
 
 [[field]]
 key = "keep_audio_sink_ms"
+apply = "live"
 summary = "How long the virtual sink stays alive while the device is missing."
 description = """
 While the output is gone, audigma keeps its PipeWire sink and silently drains audio so apps do not stall. After this many milliseconds the sink is removed, letting desktop audio fall back to other outputs such as speakers.

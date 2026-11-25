@@ -13,6 +13,7 @@ import {
 const base: Field = {
   also_integer: null,
   applies_to: [],
+  apply: "live",
   assist: [],
   default: null,
   default_text: null,

@@ -7,6 +7,7 @@ use audigma_dsp::PcmRateHz;
 use audigma_dsp::{
     AppliedApodization, DitherType, DsdBitRateHz, FilterPhase, ModulatorNtf, OverloadPolicy,
 };
+use audigma_engine::GainRamp;
 use audigma_engine::lifecycle::FrameGain;
 use audigma_engine::traits::DsdDecodeConfig;
 use audigma_engine::worker::{ChannelWorkerPool, TargetDsdConfig};
@@ -131,7 +132,7 @@ fn check_input_dsp_allocations() {
                 &[&dsd, &dsd],
                 InputTileControls {
                     frame_gains: &gains[..frames],
-                    linear_gain: 1.0,
+                    gain: GainRamp::constant(1.0),
                     drift_ppm: 0.0,
                 },
             )
@@ -145,7 +146,7 @@ fn check_input_dsp_allocations() {
                 &[&dsd[..bytes], &dsd[..bytes]],
                 InputTileControls {
                     frame_gains: &gains[..frames],
-                    linear_gain: 1.0,
+                    gain: GainRamp::constant(1.0),
                     drift_ppm: -500.0,
                 },
             )
@@ -157,7 +158,7 @@ fn check_input_dsp_allocations() {
                 &[&pcm[..input_frames], &pcm[..input_frames]],
                 InputTileControls {
                     frame_gains: &gains[..frames],
-                    linear_gain: 1.0,
+                    gain: GainRamp::constant(1.0),
                     drift_ppm: 500.0,
                 },
             )
@@ -168,7 +169,7 @@ fn check_input_dsp_allocations() {
             &[&overload, &overload],
             InputTileControls {
                 frame_gains: &gains[..frames],
-                linear_gain: 1.0,
+                gain: GainRamp::constant(1.0),
                 drift_ppm: 0.0,
             },
         )

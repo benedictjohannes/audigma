@@ -20,6 +20,16 @@
     "assists"
   ],
   "$defs": {
+    "ApplyTier": {
+      "type": "string",
+      "enum": [
+        "none",
+        "live",
+        "rebuild",
+        "session",
+        "restart"
+      ]
+    },
     "Assist": {
       "type": "object",
       "properties": {
@@ -228,6 +238,17 @@
             "$ref": "#/$defs/Command"
           }
         },
+        "apply": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApplyTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "assist": {
           "type": "array",
           "default": [],
@@ -344,6 +365,7 @@
         "path",
         "kind",
         "summary",
+        "apply",
         "description",
         "default",
         "default_text",

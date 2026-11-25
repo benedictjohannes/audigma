@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use audigma_configurator::draft::Draft;
-use audigma_configurator::writer::{CommentLevel, WriteOptions, render, save, verify};
+use audigma_configurator::writer::{
+    CommentLevel, WriteOptions, detect_comment_level, render, save, verify,
+};
 use serde_json::json;
 
 const BASE: &str = "schema_version = 1\n[target]\nformat = \"pcm\"\npcm_rate_hz = 192000\n";
@@ -312,4 +314,18 @@ fn save_rejects_a_draft_that_disagrees_with_the_file() {
     assert!(err.to_string().contains("resolve differently"), "{err}");
     // The file was not touched.
     assert!(std::fs::read_to_string(&path).unwrap().contains("96000"));
+}
+
+/// A daemon saving into an existing file keeps the comment level the file was written with.
+#[test]
+fn detects_the_comment_level_a_file_was_written_with() {
+    for level in [CommentLevel::None, CommentLevel::Brief, CommentLevel::Full] {
+        let text = out(&sample(), None, &opts(level, true));
+        assert_eq!(detect_comment_level(&text), Some(level), "{level:?}");
+    }
+    // A hand-written file without generated comments.
+    assert_eq!(detect_comment_level(BASE), Some(CommentLevel::None));
+    // Generated comments edited by hand match no level.
+    let edited = out(&sample(), None, &opts(CommentLevel::Brief, true)).replacen("## ", "## x ", 1);
+    assert_eq!(detect_comment_level(&edited), None);
 }

@@ -2,6 +2,7 @@
 //! FIR history, and SRC phase; the coordinator supplies shared frame controls.
 
 use crate::decimator::ChannelDecimatorPool;
+use crate::gain_slew::GainRamp;
 use crate::lifecycle::FrameGain;
 use crate::traits::{DsdDecodeConfig, EngineError};
 use audigma_dsp::fir::{HalfBandDecimationCascade, PolyphaseResampler};
@@ -34,7 +35,8 @@ pub struct InputDspConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct InputTileControls<'a> {
     pub frame_gains: &'a [FrameGain],
-    pub linear_gain: f64,
+    /// Software gain, applied after the lifecycle envelope.
+    pub gain: GainRamp,
     pub drift_ppm: f64,
 }
 
@@ -296,11 +298,10 @@ impl InputProcessor {
             ));
         }
         for (sample, gain) in self.baseband[..frames].iter_mut().zip(controls.frame_gains) {
-            // Keep these as separate operations, in the original order. In
-            // particular, lifecycle silence must discard nonfinite input first.
+            // Lifecycle silence must discard nonfinite input before the software gain.
             *sample = gain.apply(*sample);
-            *sample *= controls.linear_gain;
         }
+        controls.gain.apply(&mut self.baseband[..frames]);
         if frames == 0 {
             return Ok(&self.baseband[..0]);
         }

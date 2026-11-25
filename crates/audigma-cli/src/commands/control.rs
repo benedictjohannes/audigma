@@ -61,7 +61,7 @@ pub enum SetCommands {
 /// Picks the instance a control command targets.
 /// Explicit name wins; otherwise the sole live instance; with none live, `default` (so errors
 /// read "not running"); with several live, an error listing them.
-fn resolve_target(explicit: Option<&str>) -> Result<Instance, CliError> {
+pub(crate) fn resolve_target(explicit: Option<&str>) -> Result<Instance, CliError> {
     if let Some(name) = explicit {
         return Ok(Instance::new(name)?);
     }
@@ -76,6 +76,26 @@ fn resolve_target(explicit: Option<&str>) -> Result<Instance, CliError> {
     }
 }
 
+fn print_config_path(telem: &audigma_engine::DaemonTelemetry) {
+    if let Some(path) = &telem.config_path {
+        let state = match telem.config_state {
+            Some(audigma_engine::ConfigState::Unsaved) => " [UNSAVED]",
+            _ => "",
+        };
+        let revision = telem
+            .revision
+            .map(|r| format!(" (revision {r})"))
+            .unwrap_or_default();
+        println!("  Config:              {}{revision}{state}", path.display());
+    }
+    if !telem.pending_restart.is_empty() {
+        println!(
+            "  Pending Restart:     {}",
+            telem.pending_restart.join(", ")
+        );
+    }
+}
+
 fn print_telemetry(telem: &audigma_engine::DaemonTelemetry) {
     if telem.state == audigma_engine::DaemonState::Paused {
         let why = match telem.pause_reason {
@@ -83,6 +103,7 @@ fn print_telemetry(telem: &audigma_engine::DaemonTelemetry) {
             _ => "",
         };
         println!("  State:               {}{why}", telem.state);
+        print_config_path(telem);
         // No pipeline exists while paused; only process-level facts are meaningful.
         println!("  Uptime:              {}s", telem.daemon_uptime_secs);
         let mute_str = if telem.is_muted { " [MUTED]" } else { "" };
@@ -93,6 +114,7 @@ fn print_telemetry(telem: &audigma_engine::DaemonTelemetry) {
         return;
     }
     println!("  State:               {}", telem.state);
+    print_config_path(telem);
     if let Some(ref target) = telem.device_target {
         println!("  Device Target:       {}", target);
     }

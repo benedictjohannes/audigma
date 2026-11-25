@@ -1,0 +1,378 @@
+//! Live configuration apply and save over the control socket, with a fake supervisor and loop
+//! that mirror `run_run` / `run_session` (no devices involved): sessions end on a session
+//! restart request, a rebuild request is answered like `prepare_current` does.
+
+use audigma_cli::ipc::{ControlClient, ControlServer, Instance, IpcRequest, IpcResponse};
+use audigma_cli::live_config::{
+    ApplyReport, ApplySource, ConfigDocument, ConfigError, DaemonConfig, build_id,
+};
+use audigma_engine::{ConfigState, DaemonControlHandle, DaemonOutputFormat, DaemonState};
+use audigma_settings::{ApplyTier, Settings};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+const BASE: &str = "schema_version = 1\n\n[output]\nbackend = \"alsa\"\ndevice = \"hw:0\"\n\n\
+                    [target]\nformat = \"pcm\"\npcm_rate_hz = 192000\n";
+
+struct Fixture {
+    control: DaemonControlHandle,
+    inst: Instance,
+    path: PathBuf,
+    _server: ControlServer,
+    supervisor: Option<JoinHandle<()>>,
+    sessions: Arc<AtomicUsize>,
+}
+
+fn fixture(tag: &str) -> Fixture {
+    let dir: PathBuf =
+        std::env::temp_dir().join(format!("audigma-cfg-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, BASE).unwrap();
+
+    let control = DaemonControlHandle::new(48000, DaemonOutputFormat::Pcm, 192000, "linear", 0.0);
+    let inst = Instance::with_base_dir("default", dir.clone()).unwrap();
+    let lock = inst.acquire_lock().unwrap();
+    let config = DaemonConfig::new(
+        path.clone(),
+        inst.clone(),
+        control.clone(),
+        BASE.to_string(),
+        Settings::from_toml_str(BASE).unwrap(),
+    );
+    let server =
+        ControlServer::start(inst.clone(), lock, control.clone(), Arc::clone(&config)).unwrap();
+
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let supervisor = {
+        let control = control.clone();
+        let sessions = sessions.clone();
+        std::thread::spawn(move || {
+            loop {
+                sessions.fetch_add(1, Ordering::SeqCst);
+                control.take_rebuild_request();
+                config.finish_pending(Ok(()));
+                control.set_state(DaemonState::Running);
+                while control.is_active() {
+                    if control.take_rebuild_request() {
+                        config.finish_pending(Ok(()));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if !control.is_running() {
+                    break;
+                }
+                if !control.pause_requested() {
+                    if control.take_session_restart() {
+                        continue;
+                    }
+                    break;
+                }
+                control.take_session_restart();
+                config.finish_pending(Ok(()));
+                if !control.park_until_resume(Duration::from_millis(5)) {
+                    break;
+                }
+            }
+        })
+    };
+    Fixture {
+        control,
+        inst,
+        path,
+        _server: server,
+        supervisor: Some(supervisor),
+        sessions,
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.control.stop();
+        if let Some(h) = self.supervisor.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn send(f: &Fixture, req: IpcRequest) -> IpcResponse {
+    ControlClient::send(&f.inst, req).unwrap()
+}
+
+/// Writes `extra` below the base config and applies the file.
+fn apply_file(f: &Fixture, extra: &str, dry_run: bool) -> Result<ApplyReport, ConfigError> {
+    std::fs::write(&f.path, format!("{BASE}{extra}")).unwrap();
+    let source = ApplySource::File;
+    match send(f, IpcRequest::ConfigApply { source, dry_run }) {
+        IpcResponse::ConfigApplied(r) => Ok(*r),
+        IpcResponse::ConfigError(e) => Err(e),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn get(f: &Fixture) -> ConfigDocument {
+    match send(f, IpcRequest::ConfigGet) {
+        IpcResponse::ConfigDocument(d) => *d,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn apply_doc(f: &Fixture, toml: &str, base_revision: u64) -> Result<ApplyReport, ConfigError> {
+    let source = ApplySource::Document {
+        toml: toml.to_string(),
+        base_revision,
+        build_id: build_id().to_string(),
+    };
+    match send(
+        f,
+        IpcRequest::ConfigApply {
+            source,
+            dry_run: false,
+        },
+    ) {
+        IpcResponse::ConfigApplied(r) => Ok(*r),
+        IpcResponse::ConfigError(e) => Err(e),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn save(f: &Fixture, force: bool) -> Result<(), ConfigError> {
+    let req = IpcRequest::ConfigSave {
+        base_revision: None,
+        build_id: None,
+        force,
+    };
+    match send(f, req) {
+        IpcResponse::ConfigSaved(_) => Ok(()),
+        IpcResponse::ConfigError(e) => Err(e),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn status(f: &Fixture) -> Box<audigma_engine::DaemonTelemetry> {
+    match send(f, IpcRequest::GetStatus) {
+        IpcResponse::Telemetry(t) => t,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn wait_running(f: &Fixture) {
+    for _ in 0..200 {
+        if f.control.state() == DaemonState::Running {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("supervisor did not start a session");
+}
+
+#[test]
+fn each_tier_uses_its_mechanism() {
+    let f = fixture("tiers");
+    wait_running(&f);
+
+    let live = apply_file(&f, "\n[gain]\npreamp_db = -3.0\n", false).unwrap();
+    assert_eq!(live.applied, Some(ApplyTier::Live));
+    assert_eq!(f.control.live_gains().0, -3.0);
+    assert_eq!(f.sessions.load(Ordering::SeqCst), 1, "live: no new session");
+
+    let rebuild = apply_file(&f, "\n[resampler]\napodization = \"gentle\"\n", false).unwrap();
+    assert_eq!(rebuild.applied, Some(ApplyTier::Rebuild));
+    // The preamp left the file again: a live change back to 0 dB, below the rebuild.
+    assert_eq!(rebuild.changes.len(), 2);
+    assert_eq!(f.control.live_gains().0, 0.0);
+    assert_eq!(
+        f.sessions.load(Ordering::SeqCst),
+        1,
+        "rebuild: same session"
+    );
+
+    let session = apply_file(
+        &f,
+        "\n[resampler]\napodization = \"gentle\"\n[output]\n",
+        false,
+    );
+    // `[output]` twice is a TOML error: nothing changes.
+    assert!(
+        matches!(session, Err(ConfigError::Invalid { .. })),
+        "{session:?}"
+    );
+    let session = apply_file(&f, "[resampler]\napodization = \"gentle\"\n", false);
+    let session = session.unwrap();
+    assert_eq!(session.applied, None, "same document, nothing to do");
+
+    std::fs::write(
+        &f.path,
+        BASE.replace("device = \"hw:0\"", "device = \"hw:0\"\nbuffer_ms = 40"),
+    )
+    .unwrap();
+    let r = match send(
+        &f,
+        IpcRequest::ConfigApply {
+            source: ApplySource::File,
+            dry_run: false,
+        },
+    ) {
+        IpcResponse::ConfigApplied(r) => r,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(r.applied, Some(ApplyTier::Session));
+    assert_eq!(
+        f.sessions.load(Ordering::SeqCst),
+        2,
+        "session: a new session"
+    );
+
+    let restart = apply_file(&f, "\n[runtime]\nsystray = \"auto\"\n", false).unwrap();
+    assert_eq!(restart.pending_restart, ["runtime.systray"]);
+    let t = status(&f);
+    assert_eq!(t.pending_restart, ["runtime.systray"]);
+    assert_eq!(t.revision, Some(restart.revision));
+}
+
+#[test]
+fn dry_runs_and_invalid_documents_change_nothing() {
+    let f = fixture("dry");
+    wait_running(&f);
+    let before = get(&f);
+
+    let dry = apply_file(&f, "\n[gain]\npreamp_db = -6.0\n", true).unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.applied, Some(ApplyTier::Live));
+    assert_eq!(f.control.live_gains().0, 0.0);
+
+    let invalid = apply_file(&f, "\n[gain]\npreamp_db = 40.0\n", false);
+    assert!(
+        matches!(invalid, Err(ConfigError::Invalid { .. })),
+        "{invalid:?}"
+    );
+    assert_eq!(get(&f).revision, before.revision);
+    assert_eq!(get(&f).desired_toml, before.desired_toml);
+}
+
+#[test]
+fn editors_are_refused_on_a_stale_revision_or_another_build() {
+    let f = fixture("conflict");
+    wait_running(&f);
+    let doc = get(&f);
+    let edited = format!("{BASE}\n[gain]\npreamp_db = -2.0\n");
+
+    let first = apply_doc(&f, &edited, doc.revision).unwrap();
+    assert_eq!(first.revision, doc.revision + 1);
+    match apply_doc(&f, &edited, doc.revision) {
+        Err(ConfigError::Conflict { revision, .. }) => assert_eq!(revision, first.revision),
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+
+    let source = ApplySource::Document {
+        toml: edited,
+        base_revision: first.revision,
+        build_id: "other".into(),
+    };
+    let resp = send(
+        &f,
+        IpcRequest::ConfigApply {
+            source,
+            dry_run: false,
+        },
+    );
+    assert!(
+        matches!(resp, IpcResponse::ConfigError(ConfigError::BuildMismatch)),
+        "{resp:?}"
+    );
+}
+
+#[test]
+fn save_writes_the_running_settings_unless_the_file_changed() {
+    let f = fixture("save");
+    wait_running(&f);
+    assert_eq!(status(&f).config_state, Some(ConfigState::Saved));
+
+    let doc = get(&f);
+    apply_doc(
+        &f,
+        &format!("{BASE}\n[gain]\npreamp_db = -2.5\n"),
+        doc.revision,
+    )
+    .unwrap();
+    assert_eq!(status(&f).config_state, Some(ConfigState::Unsaved));
+
+    save(&f, false).unwrap();
+    let text = std::fs::read_to_string(&f.path).unwrap();
+    assert!(text.contains("preamp_db = -2.5"), "{text}");
+    assert!(text.contains("device = \"hw:0\""), "{text}");
+    assert_eq!(status(&f).config_state, Some(ConfigState::Saved));
+
+    // A hand edit after the save: the next save is refused, unless forced.
+    std::fs::write(&f.path, format!("{text}# my note\n")).unwrap();
+    let doc = get(&f);
+    apply_doc(
+        &f,
+        &format!("{BASE}\n[gain]\npreamp_db = -1.0\n"),
+        doc.revision,
+    )
+    .unwrap();
+    assert!(matches!(
+        save(&f, false),
+        Err(ConfigError::FileChanged { .. })
+    ));
+    save(&f, true).unwrap();
+    let text = std::fs::read_to_string(&f.path).unwrap();
+    assert!(
+        text.contains("preamp_db = -1.0") && text.contains("# my note"),
+        "{text}"
+    );
+}
+
+#[test]
+fn applies_while_paused_wait_for_resume() {
+    let f = fixture("paused");
+    wait_running(&f);
+    assert!(matches!(send(&f, IpcRequest::Pause), IpcResponse::Ok));
+
+    let r = apply_file(&f, "\n[resampler]\nphase = \"minimum\"\n", false).unwrap();
+    assert_eq!(r.applied, Some(ApplyTier::Rebuild));
+    assert!(r.deferred);
+    assert_eq!(f.sessions.load(Ordering::SeqCst), 1);
+
+    assert!(matches!(send(&f, IpcRequest::Resume), IpcResponse::Ok));
+    wait_running(&f);
+    assert_eq!(f.sessions.load(Ordering::SeqCst), 2);
+}
+
+/// A hand-written file says `0` where the settings hold `0.0`, and writes defaults out. Saving
+/// it as applied writes nothing; saving a change rewrites only the changed key.
+#[test]
+fn save_keeps_lines_that_did_not_change() {
+    let f = fixture("save-ints");
+    wait_running(&f);
+    let hand = "\n[input.dsd]\ngain_db = 0\n\n[gain]\npreamp_db = 0\n";
+    apply_file(&f, hand, false).unwrap();
+    let before = std::fs::read_to_string(&f.path).unwrap();
+    save(&f, false).unwrap();
+    assert_eq!(std::fs::read_to_string(&f.path).unwrap(), before);
+    let backups = || {
+        std::fs::read_dir(f.path.parent().unwrap())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".bak-")
+            })
+            .count()
+    };
+    assert_eq!(backups(), 0);
+
+    let edited = before.replace("preamp_db = 0", "preamp_db = -4.5");
+    apply_doc(&f, &edited, get(&f).revision).unwrap();
+    save(&f, false).unwrap();
+    let text = std::fs::read_to_string(&f.path).unwrap();
+    assert!(text.contains("preamp_db = -4.5"), "{text}");
+    assert!(text.contains("[input.dsd]\ngain_db = 0\n"), "{text}");
+}

@@ -12,6 +12,7 @@ advanced = true
 
 [[field]]
 key = "dsp_threads"
+apply = "restart"
 summary = "How many threads run the DSP."
 description = """
 Channels are spread over the worker threads; a worker handles its channels one after the other. One worker, or `inline`, needs about twice the time of a stereo pair of workers. On the reference machine that is enough up to about DSD256. Use it on small CPUs or for light targets only.
@@ -36,6 +37,7 @@ description = "All channels are processed one after the other on the audio loop 
 
 [[field]]
 key = "realtime"
+apply = "restart"
 summary = "Whether to request real-time scheduling."
 description = """
 Real-time scheduling lets the audio threads preempt ordinary work, which keeps deadlines under load.
@@ -63,6 +65,7 @@ summary = "Never request real-time scheduling."
 
 [[field]]
 key = "realtime_priority"
+apply = "restart"
 summary = "Real-time priority of the audio loop thread."
 description = """
 The audio loop thread gets this priority, the PipeWire input and output threads get one less, and the DSP workers two less. All other threads stay at normal priority.
@@ -76,6 +79,7 @@ applies_to = ["run"]
 
 [[field]]
 key = "core_selection"
+apply = "restart"
 summary = "Which CPU cores the DSP workers are placed on."
 description = """
 Each DSP worker is pinned to its own core. Cores are ranked by the first speed measure that all allowed cores expose (`highest_perf`, `cpuinfo_max_freq` or `cpu_capacity`). If none exists, workers are left unpinned.
@@ -103,6 +107,7 @@ description = "No automatic pinning; the operating system decides. Workers also 
 
 [[field]]
 key = "smt_siblings"
+apply = "restart"
 summary = "Whether two DSP workers may share a physical core."
 description = """
 With simultaneous multithreading, one physical core appears as two logical CPUs (siblings) that share execution units.
@@ -124,6 +129,7 @@ caution = "Startup fails if workers outnumber the allowed physical cores."
 
 [[field]]
 key = "loop_cpu"
+apply = "restart"
 summary = "CPU number to pin the audio loop thread to."
 description = """
 Overrides the automatic choice. By default the loop runs on the cores left over after the DSP workers (and their SMT siblings) are placed.
@@ -136,6 +142,7 @@ applies_to = ["run"]
 
 [[field]]
 key = "dsp_cpus"
+apply = "restart"
 summary = "Explicit CPU numbers for the DSP workers."
 description = """
 One CPU per worker. Overrides `core_selection` and `smt_siblings`.
@@ -152,11 +159,12 @@ applies_to = ["run", "play", "convert"]
 
 [[field]]
 key = "systray"
+apply = "restart"
 summary = "Whether the daemon shows a system tray icon."
 description = """
 The tray icon shows the daemon state and offers Pause/Resume and Stop. Each running instance has its own icon.
 
-Needs a desktop with a StatusNotifierItem tray host (KDE Plasma, or GNOME with an AppIndicator extension). Fixed at process start: changing it requires a restart.
+Needs a desktop with a StatusNotifierItem tray host (KDE Plasma, or GNOME with an AppIndicator extension).
 """
 default = "off"
 applies_to = ["run"]
@@ -179,11 +187,12 @@ caution = "Startup fails when no tray host is available, for example on a headle
 
 [[field]]
 key = "persist_volume"
+apply = "restart"
 summary = "Whether the daemon remembers volume and mute across restarts."
 description = """
 The daemon saves the volume and mute state of each instance to a small state file under `$XDG_STATE_HOME/audigma` (default `~/.local/state/audigma`) and restores it at the next start. Volume set with `play -v` is not saved.
 
-Turn it off to start every time at the level given by `[gain]` alone. Fixed at process start: changing it requires a restart.
+Turn it off to start every time at the level given by `[gain]` alone.
 """
 default = true
 applies_to = ["run"]

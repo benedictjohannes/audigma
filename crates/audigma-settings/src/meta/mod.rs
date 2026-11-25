@@ -20,6 +20,8 @@
 //!
 //! [[field]]
 //! key = "dsd.gain_db"                # a leaf; its parent group must exist
+//! apply = "live"                     # how a running daemon takes a change: live | rebuild |
+//!                                    # session | restart | none (equals `Settings::apply_tiers`)
 //! summary = "Level alignment applied after DSD decimation."
 //! description = "Paragraphs of prose."
 //! default = 0.0                      # or `default_text` when the default is computed
@@ -48,6 +50,7 @@ mod consistency;
 
 pub use condition::{Condition, Resolver};
 
+use crate::ApplyTier;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -182,6 +185,10 @@ pub struct Field {
     pub kind: FieldKind,
     /// One line: TUI label, web heading.
     pub summary: String,
+    /// How a running daemon takes a change of this key. Every leaf of the shipped catalog has
+    /// one, equal to [`crate::Settings::apply_tiers`] (catalog test); groups have none.
+    #[serde(default)]
+    pub apply: Option<ApplyTier>,
     #[serde(default)]
     pub description: String,
     /// Default value when it is a plain value.
@@ -602,6 +609,7 @@ impl Catalog {
             if f.kind == FieldKind::Group
                 && (f.default.is_some()
                     || f.default_text.is_some()
+                    || f.apply.is_some()
                     || f.range.is_some()
                     || !f.options.is_empty()
                     || !f.recommended.is_empty()
@@ -1132,6 +1140,38 @@ mod tests {
         );
         // group with a value
         assert!(e("[[field]]\nkey='g'\nkind='group'\nsummary='s.'\ndefault=1").contains("group"));
+        assert!(
+            e("[[field]]\nkey='g'\nkind='group'\nsummary='s.'\napply='live'").contains("group")
+        );
+    }
+
+    /// The daemon decides with [`crate::Settings::apply_tiers`]; the configurator shows the
+    /// catalog's `apply`. Every leaf needs one and both must agree.
+    #[test]
+    fn apply_tiers_match_the_rust_classification() {
+        let rust: BTreeMap<&str, ApplyTier> = crate::Settings::apply_tiers().into_iter().collect();
+        let c = catalog();
+        let leaves: BTreeMap<&str, Option<ApplyTier>> = c
+            .fields()
+            .iter()
+            .filter(|f| f.kind != FieldKind::Group)
+            .map(|f| (f.path.as_str(), f.apply))
+            .collect();
+        let mut problems = Vec::new();
+        for (key, tier) in &rust {
+            match leaves.get(key) {
+                None => problems.push(format!("{key}: tier {tier:?} in Rust, no catalog entry")),
+                Some(None) => problems.push(format!("{key}: no `apply` (Rust: {tier:?})")),
+                Some(Some(t)) if t != tier => {
+                    problems.push(format!("{key}: catalog {t:?}, Rust {tier:?}"))
+                }
+                Some(Some(_)) => {}
+            }
+        }
+        for key in leaves.keys().filter(|k| !rust.contains_key(*k)) {
+            problems.push(format!("{key}: catalog entry without a Rust tier"));
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 
     #[test]

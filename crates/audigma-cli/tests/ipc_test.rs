@@ -1,7 +1,9 @@
 use audigma_cli::ipc::{
     ControlClient, ControlServer, Instance, IpcError, IpcRequest, IpcResponse, list_live_instances,
 };
+use audigma_cli::live_config::DaemonConfig;
 use audigma_engine::{DaemonControlHandle, DaemonOutputFormat};
+use audigma_settings::Settings;
 use std::path::{Path, PathBuf};
 
 /// Fresh, private runtime dir per test so tests never touch the real `$XDG_RUNTIME_DIR`.
@@ -24,7 +26,16 @@ fn handle(input_rate: u32) -> DaemonControlHandle {
 fn start(name: &str, dir: &Path, control: &DaemonControlHandle) -> ControlServer {
     let inst = Instance::with_base_dir(name, dir.to_path_buf()).unwrap();
     let lock = inst.acquire_lock().expect("acquire lock");
-    ControlServer::start(inst, lock, control.clone()).expect("start server")
+    let text = "schema_version = 1\n[output]\nbackend = \"alsa\"\ndevice = \"hw:0\"\n\
+                [target]\nformat = \"pcm\"\npcm_rate_hz = 192000\n";
+    let config = DaemonConfig::new(
+        dir.join(format!("{name}.toml")),
+        inst.clone(),
+        control.clone(),
+        text.to_string(),
+        Settings::from_toml_str(text).unwrap(),
+    );
+    ControlServer::start(inst, lock, control.clone(), config).expect("start server")
 }
 
 #[test]

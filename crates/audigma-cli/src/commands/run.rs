@@ -29,9 +29,13 @@ use clap::Args;
 use super::resolve_config_path;
 use crate::error::CliError;
 use crate::ipc::{ControlServer, Instance};
+use crate::live_config::{self, ApplySource, DaemonConfig};
 
 /// Atomic pointer to the daemon running flag for signal handler shutdown.
 static DAEMON_RUNNING_PTR: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Set by `SIGHUP`; the `audigma-sighup` thread applies the config file.
+static SIGHUP_PENDING: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn sigint_sigterm_handler(_: libc::c_int) {
     let ptr = DAEMON_RUNNING_PTR.load(Ordering::SeqCst);
@@ -39,6 +43,30 @@ extern "C" fn sigint_sigterm_handler(_: libc::c_int) {
         unsafe {
             (*ptr).store(false, Ordering::SeqCst);
         }
+    }
+}
+
+extern "C" fn sighup_handler(_: libc::c_int) {
+    SIGHUP_PENDING.store(true, Ordering::SeqCst);
+}
+
+/// Applies the config file on `SIGHUP` (`systemctl --user reload`), like `audigma config
+/// apply`; the apply logs its outcome. Polls the flag the signal handler sets, since nothing
+/// else may run in a handler.
+fn spawn_sighup_applier(config: Arc<DaemonConfig>, running: Arc<AtomicBool>) {
+    let spawned = std::thread::Builder::new()
+        .name("audigma-sighup".to_string())
+        .spawn(move || {
+            while running.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(200));
+                if !SIGHUP_PENDING.swap(false, Ordering::SeqCst) {
+                    continue;
+                }
+                let _ = config.apply(ApplySource::File, false);
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(target: "audigma::daemon", "could not start the SIGHUP handler: {e}");
     }
 }
 
@@ -50,34 +78,6 @@ pub struct RunArgs {
 
     #[command(flatten)]
     pub instance: super::InstanceArgs,
-}
-
-/// Loads, validates and instance-names the configuration (`run` start and every `resume`).
-fn load_settings(config_path: &std::path::Path, instance: &Instance) -> Result<Settings, CliError> {
-    if !config_path.exists() {
-        return Err(CliError::ConfigNotFound {
-            path: config_path.to_path_buf(),
-        });
-    }
-    let content = std::fs::read_to_string(config_path)?;
-    let mut settings = Settings::from_toml_str(&content)?;
-    settings.validate()?;
-    for warning in settings.warnings() {
-        tracing::warn!(event = "config_warning", "{warning}");
-    }
-
-    // An explicit input node name wins; otherwise derive one from the instance so that
-    // concurrent instances never create identically named virtual sinks.
-    // `[input]` is optional (every key defaults), so a config without it still runs.
-    let input = settings.input.get_or_insert_with(Default::default);
-    if input
-        .node_name
-        .as_deref()
-        .is_none_or(|n| n.trim().is_empty())
-    {
-        input.node_name = Some(format!("audigma_sink_{}", instance.name()));
-    }
-    Ok(settings)
 }
 
 /// Daemon-level telemetry values derived from a configuration.
@@ -249,16 +249,20 @@ pub fn run_run(args: RunArgs) -> Result<(), CliError> {
         None => Instance::default_instance(),
     };
     let daemon_start_time = Instant::now();
+    // Absolute, so `status` names the file unambiguously for a client in another directory.
     let config_path = resolve_config_path(args.config.as_deref());
-    let mut settings = load_settings(&config_path, &instance)?;
+    let config_path = std::path::absolute(&config_path).unwrap_or(config_path);
+    let (config_text, desired) = live_config::read_file(&config_path)?;
+    // What runs at start; later sessions take the effective settings from `config`.
+    let initial = live_config::runnable(&desired, &instance);
 
     // Take the single-instance lock before touching any device or PipeWire node, so a duplicate
     // instance fails fast without disturbing the running one.
     let instance_lock = instance.acquire_lock()?;
 
     #[cfg(feature = "pipewire")]
-    if settings.output_backend() == Some(OutputBackend::Pipewire)
-        && settings
+    if initial.output_backend() == Some(OutputBackend::Pipewire)
+        && initial
             .output
             .as_ref()
             .is_none_or(|o| o.target_node.as_deref().is_none_or(|n| n.trim().is_empty()))
@@ -270,17 +274,13 @@ pub fn run_run(args: RunArgs) -> Result<(), CliError> {
         );
     }
 
-    let summary = summarize(&settings)?;
-    let channels = settings
-        .input
-        .as_ref()
-        .and_then(|i| i.channels)
-        .unwrap_or(2);
+    let summary = summarize(&initial)?;
+    let channels = initial.input_channels();
 
     // Resolve placement once, before any thread is spawned or affinity narrowed, then restrict
     // the supervisor to the housekeeping set so helper threads inherit it. Placement is fixed
-    // for the process lifetime: a `[runtime]` change needs a restart, not a resume.
-    let placement = crate::runtime::resolve(&settings, usize::from(channels), false)?;
+    // for the process lifetime: a `[runtime]` change needs a restart.
+    let placement = crate::runtime::resolve(&initial, usize::from(channels), false)?;
     crate::runtime::apply_housekeeping(&placement);
 
     let control = DaemonControlHandle::new(
@@ -290,6 +290,15 @@ pub fn run_run(args: RunArgs) -> Result<(), CliError> {
         &summary.filter,
         summary.preamp_db,
     );
+    control.set_config_path(config_path.clone());
+    let config = DaemonConfig::new(
+        config_path,
+        instance.clone(),
+        control.clone(),
+        config_text,
+        desired,
+    );
+    config.publish_live(&initial).map_err(CliError::Config)?;
 
     // Install SIGINT / SIGTERM handler to stop daemon cleanly
     DAEMON_RUNNING_PTR.store(Arc::as_ptr(&control.running) as *mut _, Ordering::SeqCst);
@@ -302,27 +311,37 @@ pub fn run_run(args: RunArgs) -> Result<(), CliError> {
             libc::SIGTERM,
             sigint_sigterm_handler as *const () as libc::sighandler_t,
         );
+        libc::signal(
+            libc::SIGHUP,
+            sighup_handler as *const () as libc::sighandler_t,
+        );
     }
+    spawn_sighup_applier(Arc::clone(&config), control.running.clone());
 
     // Restore the saved volume and mute state, then keep saving changes until the daemon exits.
     // Done before the control socket is bound so the restored level is never raced by a client.
     // Read once at process start; skipped when `volume_control = "none"`, where volume is ignored.
-    let volume_controlled = settings
+    let volume_controlled = initial
         .output
         .as_ref()
         .is_none_or(|o| o.volume_control() != audigma_settings::VolumeControlMode::None);
-    let _persister = (settings.runtime_config().persist_volume && volume_controlled)
+    let _persister = (initial.runtime_config().persist_volume && volume_controlled)
         .then(|| crate::persist::start(&instance, &control))
         .flatten();
 
     // System tray (`[runtime] systray`); read once at process start. The guard removes the icon
     // when the daemon exits. A `required` failure aborts before the control socket is bound.
-    let _tray = crate::tray::start(settings.runtime_config().systray, &instance, &control)?;
+    let _tray = crate::tray::start(initial.runtime_config().systray, &instance, &control)?;
 
     // Start Unix Control Socket. It outlives every pipeline session so `resume`/`stop` stay
     // reachable while paused.
-    let _server = ControlServer::start(instance.clone(), instance_lock, control.clone())
-        .map_err(CliError::Ipc)?;
+    let _server = ControlServer::start(
+        instance.clone(),
+        instance_lock,
+        control.clone(),
+        Arc::clone(&config),
+    )
+    .map_err(CliError::Ipc)?;
     tracing::info!(
         target: "audigma::ipc",
         event = audigma_log::CONTROL_SOCKET_BOUND,
@@ -333,49 +352,57 @@ pub fn run_run(args: RunArgs) -> Result<(), CliError> {
 
     // With a PipeWire output, watch for the output stream being linked into audigma's own sink.
     #[cfg(feature = "pipewire")]
-    if settings.output_backend() == Some(OutputBackend::Pipewire) {
-        spawn_output_loop_guard(&settings, &instance, control.running.clone());
+    if initial.output_backend() == Some(OutputBackend::Pipewire) {
+        spawn_output_loop_guard(&initial, &instance, control.running.clone());
     }
 
-    // Supervisor loop: one pipeline session per iteration; a pause parks here until resume.
+    // Supervisor loop: one pipeline session per iteration, each from the effective settings;
+    // a pause parks here until resume, an applied `session`-tier change starts the next one.
     let session_result: Result<(), CliError> = loop {
-        let result = run_session(&settings, &placement, &control, &instance, &config_path);
-        if result.is_err() || !control.is_running() || !control.pause_requested() {
+        let settings = config.effective();
+        match summarize(&settings) {
+            Ok(s) => control.reconfigure(
+                s.input_rate_hz,
+                s.output_format,
+                s.output_rate_hz,
+                &s.filter,
+            ),
+            Err(e) => break Err(e),
+        }
+        // This session starts from the current settings: it answers a waiting apply, and a
+        // rebuild requested before it is already covered.
+        control.take_rebuild_request();
+        config.finish_pending(Ok(()));
+        let result = run_session(&settings, &config, &placement, &control, &instance);
+        if result.is_err() || !control.is_running() {
+            break result;
+        }
+        if !control.pause_requested() {
+            if control.take_session_restart() {
+                tracing::info!(
+                    target: "audigma::daemon",
+                    event = audigma_log::SESSION_RESTART,
+                    instance = instance.name(),
+                    "session released; starting it again with the applied configuration"
+                );
+                continue;
+            }
             break result;
         }
 
+        // A session restart requested together with the pause is covered by the resume.
+        control.take_session_restart();
+        config.finish_pending(Ok(()));
         tracing::info!(
             target: "audigma::daemon",
             event = audigma_log::DAEMON_PAUSE,
             instance = instance.name(),
             "pipeline released; daemon paused"
         );
-        let mut reloaded: Option<Settings> = None;
-        let resumed = control.park_until_resume(Duration::from_millis(100), || {
-            let new = load_settings(&config_path, &instance).map_err(|e| e.to_string())?;
-            let new_summary = summarize(&new).map_err(|e| e.to_string())?;
-            if new.runtime != settings.runtime {
-                tracing::warn!(
-                    target: "audigma::daemon",
-                    event = "config_warning",
-                    "[runtime] changed while paused; threading and placement apply only after a restart"
-                );
-            }
-            control.reconfigure(
-                new_summary.input_rate_hz,
-                new_summary.output_format,
-                new_summary.output_rate_hz,
-                &new_summary.filter,
-                new_summary.preamp_db,
-            );
-            reloaded = Some(new);
-            Ok(())
-        });
-        if !resumed {
+        // The resume starts from the effective settings (applies while paused update them);
+        // it does not re-read the file, which is `audigma config apply`'s job.
+        if !control.park_until_resume(Duration::from_millis(100)) {
             break Ok(());
-        }
-        if let Some(new) = reloaded {
-            settings = new;
         }
         tracing::info!(
             target: "audigma::daemon",
@@ -405,14 +432,34 @@ pub fn run_run(args: RunArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Prepares the pipeline from the current effective settings at `rate`. Every re-prepare
+/// (rate switch, rebuild, device return) goes through here, so it also completes a pending
+/// rebuild request.
+fn prepare_current(
+    config: &DaemonConfig,
+    control: &DaemonControlHandle,
+    rate: PcmRateHz,
+    worker_setup: &audigma_engine::WorkerSetup,
+) -> Result<(Settings, LivePipeline), CliError> {
+    let rebuild = control.take_rebuild_request();
+    let settings = config.effective();
+    let prepared =
+        LivePipeline::prepare_with_workers(settings.clone(), rate, Some(worker_setup.clone()));
+    if rebuild {
+        config.finish_pending(prepared.as_ref().map(|_| ()).map_err(ToString::to_string));
+    }
+    Ok((settings, prepared?))
+}
+
 /// Runs one pipeline session (devices, PipeWire sink, DSP workers, feed loop) until the daemon
-/// is stopped or paused, then releases all of it.
+/// is stopped or paused, then releases all of it. `settings` holds the session-tier values
+/// for the whole session; re-prepares take the then-current effective settings from `config`.
 fn run_session(
     settings: &Settings,
+    config: &DaemonConfig,
     placement: &audigma_engine::Placement,
     control: &DaemonControlHandle,
     instance: &Instance,
-    config_path: &std::path::Path,
 ) -> Result<(), CliError> {
     let in_cfg = settings
         .input
@@ -437,7 +484,7 @@ fn run_session(
         target: "audigma::daemon",
         event = audigma_log::DAEMON_START,
         instance = instance.name(),
-        config = %config_path.display(),
+        config = %config.path().display(),
         input_backend = ?in_cfg.backend,
         input_rate_hz = input_rate.get(),
         channels,
@@ -479,8 +526,10 @@ fn run_session(
 
     let mut input_driver: Option<Box<dyn AudioInput>> = Some(create_input_driver(in_cfg)?);
 
-    // Helper closure to create/open output backend driver
-    let create_output_driver = |out_cfg: &audigma_settings::OutputConfig,
+    // Helper closure to create/open output backend driver. `settings` are the current
+    // effective settings: the target keys may have changed since the session started.
+    let create_output_driver = |settings: &Settings,
+                                out_cfg: &audigma_settings::OutputConfig,
                                 target: &TargetRateSpec,
                                 target_presence: Option<Arc<AtomicBool>>|
      -> Result<Box<dyn AudioOutput>, EngineError> {
@@ -633,6 +682,8 @@ fn run_session(
                     // Prepare and Run Live Pipeline
                     let mut pipeline =
                         LivePipeline::prepare_with_workers(settings.clone(), input_rate, Some(worker_setup.clone()))?;
+                    // The settings `pipeline` was prepared from.
+                    let mut current_settings = settings.clone();
                     // Worker pool persists across rate switches and device reconnects.
                     let mut dsp_session = DspSession::new();
                     let mut current_input_rate = input_rate;
@@ -653,9 +704,8 @@ fn run_session(
                     let presence = OutputPresence::new(out_cfg, &target_device);
                     let custom_mixer_control = out_cfg.mixer_control();
                     let vol_control_mode = out_cfg.volume_control();
-                    let device_wait_ms = out_cfg.device_wait_ms();
-                    let expiry = out_cfg.device_wait_expiry();
-                    let keep_audio_sink_ms = out_cfg.keep_audio_sink_ms();
+                    // `device_wait_*` and `keep_audio_sink_ms` are read when a wait starts,
+                    // so an applied change takes effect at the next wait.
 
                     let mut hw_mixer: Option<AlsaHardwareMixer> = if out_cfg.backend == Some(OutputBackend::Alsa) {
                         match AlsaHardwareMixer::open(&target_device, custom_mixer_control) {
@@ -721,6 +771,10 @@ fn run_session(
                         // Step 1: Ensure output device is connected and opened
                         if current_output.is_none() {
                             if !presence.is_present() {
+                                let wait_cfg = config.effective().output.unwrap_or_default();
+                                let device_wait_ms = wait_cfg.device_wait_ms();
+                                let expiry = wait_cfg.device_wait_expiry();
+                                let keep_audio_sink_ms = wait_cfg.keep_audio_sink_ms();
                                 if device_wait_ms == 0 {
                                     if expiry == DeviceWaitExpiry::Pause {
                                         tracing::warn!(
@@ -756,6 +810,14 @@ fn run_session(
                                 let mut last_log_secs = 0u64;
 
                                 while control.is_active() {
+                                    // An applied rebuild needs no device: re-prepare now, so
+                                    // the apply is answered and the device returns to it.
+                                    if control.rebuild_requested() {
+                                        let (s, p) = prepare_current(config, control, current_input_rate, &worker_setup)?;
+                                        current_target_spec = p.plan().stream_spec.target;
+                                        current_settings = s;
+                                        pipeline = p;
+                                    }
                                     let elapsed_ms = wait_start.elapsed().as_millis() as u64;
                                     let elapsed_secs = elapsed_ms / 1000;
                                     control.set_disconnect_info(Some(target_device.clone()), Some(elapsed_ms));
@@ -886,7 +948,7 @@ fn run_session(
                             }
 
                             // Open output device
-                            match create_output_driver(out_cfg, &current_target_spec, presence.pipewire_flag()) {
+                            match create_output_driver(&current_settings, out_cfg, &current_target_spec, presence.pipewire_flag()) {
                                 Ok(out) => {
                                     tracing::info!(
                                         target: "audigma::alsa",
@@ -952,24 +1014,18 @@ fn run_session(
                                 .map(|m| m as &mut dyn audigma_engine::HardwareVolumeBridge),
                         ) {
                             Ok(StreamExitReason::Stopped) => break,
-                            Ok(StreamExitReason::RateChanged {
-                                new_rate,
-                                channels: _,
-                            }) => {
-                                let new_plan = settings.explain_for_input_rate(new_rate)?;
-                                let new_target_spec = new_plan.stream_spec.target;
-
-                                let need_reopen_output = match (current_target_spec, new_target_spec) {
-                                    (
-                                        TargetRateSpec::Dsd { bit_rate: old_br },
-                                        TargetRateSpec::Dsd { bit_rate: new_br },
-                                    ) => old_br != new_br,
-                                    (
-                                        TargetRateSpec::Pcm { rate: old_r, .. },
-                                        TargetRateSpec::Pcm { rate: new_r, .. },
-                                    ) => old_r != new_r,
-                                    _ => true,
+                            Ok(exit @ (StreamExitReason::RateChanged { .. } | StreamExitReason::Rebuild)) => {
+                                let rate_switch = match exit {
+                                    StreamExitReason::RateChanged { new_rate, .. } => Some(new_rate),
+                                    _ => None,
                                 };
+                                let new_rate = rate_switch.unwrap_or(current_input_rate);
+                                // Takes the current effective settings: a rate switch also
+                                // picks up a pending rebuild, a rebuild the same input rate.
+                                let (new_settings, new_pipeline) =
+                                    prepare_current(config, control, new_rate, &worker_setup)?;
+                                let new_target_spec = new_pipeline.plan().stream_spec.target;
+                                let need_reopen_output = new_target_spec != current_target_spec;
 
                                 let (output_format, output_rate_hz) = match new_target_spec {
                                     TargetRateSpec::Dsd { bit_rate } => (DaemonOutputFormat::Dsd, bit_rate.get()),
@@ -985,39 +1041,46 @@ fn run_session(
                                         target: "audigma::output",
                                         event = audigma_log::OUTPUT_REOPENED,
                                         device = %target_device,
-                                        reason = "rate_switch",
-                                        "re-opening output stream for new target rate"
+                                        reason = if rate_switch.is_some() { "rate_switch" } else { "config_apply" },
+                                        "re-opening output stream for new target"
                                     );
                                     current_output = None;
                                 }
 
-                                // Re-prepare the LivePipeline for the new input rate
-                                pipeline = LivePipeline::prepare_with_workers(
-                                    settings.clone(),
-                                    new_rate,
-                                    Some(worker_setup.clone()),
-                                )?;
+                                pipeline = new_pipeline;
+                                current_settings = new_settings;
                                 current_target_spec = new_target_spec;
 
-                                // Bump generation and update active rate on virtual sink
-                                generation += 1;
-                                control.generation.store(generation, Ordering::SeqCst);
-                                control.inc_rate_switch();
-                                input.set_generation(generation);
-                                input.set_active_rate(new_rate);
+                                if rate_switch.is_some() {
+                                    // Bump generation and update active rate on virtual sink
+                                    generation += 1;
+                                    control.generation.store(generation, Ordering::SeqCst);
+                                    control.inc_rate_switch();
+                                    input.set_generation(generation);
+                                    input.set_active_rate(new_rate);
 
-                                tracing::info!(
-                                    target: "audigma::clock",
-                                    event = audigma_log::RATE_SWITCH,
-                                    from_hz,
-                                    to_hz = new_rate.get(),
-                                    from_dsd_bit_rate_hz,
-                                    to_dsd_bit_rate_hz = input.info().dsd_bit_rate.map(|r| r.get()),
-                                    generation,
-                                    reopened_output = need_reopen_output,
-                                    target_format = ?output_format,
-                                    "dynamic input format switch detected"
-                                );
+                                    tracing::info!(
+                                        target: "audigma::clock",
+                                        event = audigma_log::RATE_SWITCH,
+                                        from_hz,
+                                        to_hz = new_rate.get(),
+                                        from_dsd_bit_rate_hz,
+                                        to_dsd_bit_rate_hz = input.info().dsd_bit_rate.map(|r| r.get()),
+                                        generation,
+                                        reopened_output = need_reopen_output,
+                                        target_format = ?output_format,
+                                        "dynamic input format switch detected"
+                                    );
+                                } else {
+                                    tracing::info!(
+                                        target: "audigma::daemon",
+                                        event = audigma_log::PIPELINE_REBUILT,
+                                        input_rate_hz = new_rate.get(),
+                                        reopened_output = need_reopen_output,
+                                        target_format = ?output_format,
+                                        "pipeline rebuilt with the applied configuration"
+                                    );
+                                }
 
                                 // Update telemetry; the active filter follows the new stage-0 rate.
                                 control.set_stream_config(

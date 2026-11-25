@@ -12,6 +12,7 @@
 pub mod asrc;
 pub mod cpu;
 pub mod decimator;
+pub mod gain_slew;
 pub mod late;
 pub mod lifecycle;
 pub mod live_pipeline;
@@ -34,6 +35,7 @@ pub use cpu::{
     CpuInfo, CpuTopology, Placement, PlacementError, ThreadPlacement, resolve as resolve_placement,
 };
 pub use decimator::ChannelDecimatorPool;
+pub use gain_slew::{GAIN_SLEW_DB_PER_SEC, GainRamp, GainSlew, MUTE_FADE_SECS};
 pub use late::{
     HeadroomSource, HeadroomWindow, LateCounterSource, LateCounters, LateEpisodeAggregator,
     LateRecord, LateTileMonitor, LateTileTelemetry,
@@ -42,8 +44,8 @@ pub use lifecycle::{
     BlockAction, FrameGain, IdleCarrierFormat, LifecycleController, LifecycleState,
 };
 pub use live_pipeline::{
-    DaemonControlHandle, DaemonOutputFormat, DaemonState, DaemonTelemetry, DaemonVolumeMode,
-    DspSession, LivePipeline, PauseReason, StreamExitReason,
+    ConfigState, ConfigStatus, DaemonControlHandle, DaemonOutputFormat, DaemonState,
+    DaemonTelemetry, DaemonVolumeMode, DspSession, LivePipeline, PauseReason, StreamExitReason,
 };
 pub use offline_pipeline::{OfflinePipeline, OfflineReport};
 pub use peak::{Pass1PeakResult, measure_true_peak_pass1};

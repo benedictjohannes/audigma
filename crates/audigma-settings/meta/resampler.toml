@@ -8,6 +8,7 @@ description = "Filter phase, how the first upsampling stage rolls off near 20 kH
 
 [[field]]
 key = "phase"
+apply = "rebuild"
 summary = "Filter phase response."
 description = """
 Selects the phase behaviour of the interpolation filters. Both settings are equally flat in level across the audio band.
@@ -29,6 +30,7 @@ description = "Asymmetric impulse response. No pre-ringing from this stage; all 
 
 [[field]]
 key = "apodization"
+apply = "rebuild"
 summary = "Trade top-of-band level for less ringing."
 description = """
 Applies to the first upsampling stage only. It decides where that stage rolls off.
@@ -76,6 +78,7 @@ description = "Pass edge 20 kHz. The stage is flat at 20 kHz (its -3 dB point is
 
 [[field]]
 key = "modulator_order"
+apply = "rebuild"
 summary = "Order of the 1-bit delta-sigma modulator."
 description = """
 This setting only applies to DSD targets; PCM targets ignore it. Keep `5` unless you have verified a gain from `7` on your own setup.
@@ -97,6 +100,7 @@ description = "In our measurements it costs about 10 percent more CPU and shows 
 
 [[field]]
 key = "modulator_ntf"
+apply = "rebuild"
 summary = "Noise-shaping design of the modulator: trades in-band noise for output level."
 description = """
 This setting only applies to DSD targets; PCM targets ignore it. A lower out-of-band gain lets the modulator accept a louder input, so the DSD stream needs less attenuation, at the cost of in-band noise shaping. Each preset is a separate design for every modulator order and DSD rate.
@@ -133,6 +137,7 @@ caution = "Quieter than the other presets."
 
 [[field]]
 key = "drift_correction"
+apply = "rebuild"
 summary = "Whether the input is resampled to follow the output clock."
 description = """
 Only `audigma run` uses this setting.
@@ -163,6 +168,7 @@ summary = "Never correct or measure drift."
 
 [[field]]
 key = "max_clock_drift_ppm"
+apply = "rebuild"
 summary = "Largest drift correction applied to the input (parts per million)."
 description = """
 Limits how far the drift controller may stretch or squeeze the input rate. 500 ppm is a 0.05 % change of rate. Real clocks normally differ by tens of ppm.

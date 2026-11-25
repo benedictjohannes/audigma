@@ -10,6 +10,7 @@ advanced = true
 
 [[field]]
 key = "tail_policy"
+apply = "none"
 summary = "What to do with the filter delay at the start and end of a file."
 description = """
 Only `audigma convert` uses this setting.
@@ -34,6 +35,7 @@ description = "Keeps the filter ringing after the last input sample until it has
 
 [[field]]
 key = "write_report"
+apply = "none"
 summary = "Print the conversion report as JSON."
 description = """
 Only `audigma convert` uses this setting.
@@ -55,6 +57,7 @@ summary = "Machine-readable JSON on stderr."
 
 [[field]]
 key = "dsf_pad_mode"
+apply = "none"
 summary = "How to fill the unused end of the last DSF block."
 description = """
 DSF files store audio in 4096-byte blocks per channel, so the last block is usually only partly used. The header records the exact sample count, and this setting decides what fills the rest.

@@ -4,12 +4,15 @@ use std::path::PathBuf;
 
 use audigma_dsp::rates::PcmRateHz;
 use audigma_engine::PipelineTopology;
-use audigma_settings::Settings;
+use audigma_settings::{ApplyTier, Settings};
 use clap::{Args, Subcommand};
 use serde_json::json;
 
-use super::resolve_config_path;
+use super::control::resolve_target;
+use super::{InstanceArgs, resolve_config_path};
 use crate::error::CliError;
+use crate::ipc::{ControlClient, Instance, IpcError, IpcRequest, IpcResponse};
+use crate::live_config::{ApplyReport, ApplySource};
 
 #[derive(Args, Debug)]
 pub struct ConfigArgs {
@@ -39,6 +42,32 @@ pub enum ConfigCommands {
         /// Output explanation in JSON format
         #[arg(long = "json")]
         json: bool,
+    },
+
+    /// Re-read the running daemon's config file and apply it with the least disruptive
+    /// mechanism each change allows (live, short gap, devices reopened; `[runtime]` waits for a
+    /// restart). Same as sending the daemon SIGHUP
+    Apply {
+        /// Only report what would change and how
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// Output the report in JSON format
+        #[arg(long = "json")]
+        json: bool,
+
+        #[command(flatten)]
+        instance: InstanceArgs,
+    },
+
+    /// Write the running daemon's configuration (as last applied) to its config file
+    Save {
+        /// Overwrite the file even if it changed on disk since the daemon read it
+        #[arg(long = "force")]
+        force: bool,
+
+        #[command(flatten)]
+        instance: InstanceArgs,
     },
 }
 
@@ -128,5 +157,129 @@ pub fn run_config(args: ConfigArgs) -> Result<(), CliError> {
             }
             Ok(())
         }
+        ConfigCommands::Apply {
+            dry_run,
+            json,
+            instance,
+        } => {
+            let target = resolve_target(instance.instance.as_deref())?;
+            let request = IpcRequest::ConfigApply {
+                source: ApplySource::File,
+                dry_run,
+            };
+            let report = match send(&target, request)? {
+                IpcResponse::ConfigApplied(report) => report,
+                other => return Err(unexpected(other)),
+            };
+            if json {
+                let value = serde_json::to_value(&*report)
+                    .map_err(|e| CliError::Serialization(e.to_string()))?;
+                println!("{}", serde_json::to_string_pretty(&value).unwrap());
+            } else {
+                print_report(target.name(), &report);
+            }
+            Ok(())
+        }
+        ConfigCommands::Save { force, instance } => {
+            let target = resolve_target(instance.instance.as_deref())?;
+            let request = IpcRequest::ConfigSave {
+                base_revision: None,
+                build_id: None,
+                force,
+            };
+            match send(&target, request)? {
+                IpcResponse::ConfigSaved(outcome) if outcome.unchanged => {
+                    println!(
+                        "{} already holds the running configuration.",
+                        outcome.path.display()
+                    );
+                }
+                IpcResponse::ConfigSaved(outcome) => {
+                    println!(
+                        "Saved the running configuration to {}.",
+                        outcome.path.display()
+                    );
+                    if let Some(backup) = outcome.backup {
+                        println!("Backup: {}", backup.display());
+                    }
+                }
+                other => return Err(unexpected(other)),
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Sends a config request to a running daemon; a refused request is an error.
+fn send(target: &Instance, request: IpcRequest) -> Result<IpcResponse, CliError> {
+    match ControlClient::send(target, request) {
+        Ok(IpcResponse::ConfigError(e)) => Err(CliError::Daemon(e.to_string())),
+        Ok(IpcResponse::Error(msg)) => Err(CliError::Daemon(msg)),
+        Ok(resp) => Ok(resp),
+        Err(IpcError::DaemonNotRunning(name)) => Err(CliError::Daemon(format!(
+            "instance '{name}' is not running"
+        ))),
+        Err(e) => Err(CliError::Ipc(e)),
+    }
+}
+
+fn unexpected(resp: IpcResponse) -> CliError {
+    CliError::Daemon(format!("unexpected answer from the daemon: {resp:?}"))
+}
+
+/// What a tier costs, in the words the configurators use.
+fn tier_effect(tier: ApplyTier) -> &'static str {
+    match tier {
+        ApplyTier::Live => "applies live",
+        ApplyTier::Rebuild => "short gap, devices kept",
+        ApplyTier::Session => "devices reopened",
+        ApplyTier::Restart => "saved only: needs restart",
+        ApplyTier::None => "not used by the daemon",
+    }
+}
+
+fn show(v: &Option<toml::Value>) -> String {
+    v.as_ref()
+        .map_or_else(|| "(unset)".to_string(), ToString::to_string)
+}
+
+fn print_report(instance: &str, report: &ApplyReport) {
+    if report.changes.is_empty() {
+        println!("No changes: instance '{instance}' already runs this configuration.");
+        return;
+    }
+    let width = report
+        .changes
+        .iter()
+        .map(|c| c.key.len())
+        .max()
+        .unwrap_or(0);
+    for c in &report.changes {
+        println!(
+            "  {:width$}  {} -> {}  ({})",
+            c.key,
+            show(&c.old),
+            show(&c.new),
+            tier_effect(c.tier)
+        );
+    }
+    let how = match report.applied {
+        Some(tier) if report.deferred => format!("{}, on resume", tier_effect(tier)),
+        Some(tier) => tier_effect(tier).to_string(),
+        None => "nothing that runs changed".to_string(),
+    };
+    if report.dry_run {
+        println!("Dry run: would apply to instance '{instance}' ({how}).");
+    } else {
+        println!(
+            "Applied to instance '{instance}' ({how}); revision {}.",
+            report.revision
+        );
+    }
+    if !report.pending_restart.is_empty() {
+        println!(
+            "Pending until restart: {}",
+            report.pending_restart.join(", ")
+        );
     }
 }

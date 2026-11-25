@@ -9,6 +9,7 @@ advanced = true
 
 [[field]]
 key = "format"
+apply = "restart"
 summary = "How log lines are written to stderr."
 description = """
 Precedence, highest first: `--log-format`, the `AUDIGMA_LOG_FORMAT` environment variable, this setting.
@@ -34,6 +35,7 @@ description = "`text` when stderr is a terminal, otherwise `json`."
 
 [[field]]
 key = "level"
+apply = "live"
 summary = "Minimum severity that is logged."
 description = """
 Precedence, highest first: `--log-level`, the `AUDIGMA_LOG` or `RUST_LOG` environment variables, this setting.
@@ -69,6 +71,7 @@ summary = "Everything, including per-event detail. Very verbose."
 
 [[field]]
 key = "rt_report_interval_ms"
+apply = "rebuild"
 summary = "How often real-time health and missed-deadline reports are written (ms)."
 description = """
 The real-time loop never logs from the audio path. Instead audigma writes a periodic health record, and when the DSP does not finish a block before its deadline it aggregates the misses into one `late_slice` record per interval, with timing statistics per worker. This interval sets the cadence of both.

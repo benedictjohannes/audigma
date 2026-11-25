@@ -18,6 +18,7 @@ pub use input::{InputDspConfig, InputResampling, InputTileControls};
 pub use waiter::{WaitFn, Waiter, WakeFn};
 
 use crate::cpu::ThreadPlacement;
+use crate::gain_slew::GainRamp;
 use crate::lifecycle::FrameGain;
 use crate::timing::PoolTimings;
 use crate::traits::EngineError;
@@ -182,7 +183,7 @@ unsafe impl Sync for WorkerBuffers {}
 struct InputControlBuffer {
     frame_gains: UnsafeCell<Vec<FrameGain>>,
     frames: AtomicUsize,
-    linear_gain: AtomicU64,
+    gain: UnsafeCell<GainRamp>,
     drift_ppm: AtomicU64,
 }
 
@@ -196,7 +197,7 @@ impl InputControlBuffer {
         Self {
             frame_gains: UnsafeCell::new(vec![FrameGain::Preserve; frames]),
             frames: AtomicUsize::new(0),
-            linear_gain: AtomicU64::new(1.0f64.to_bits()),
+            gain: UnsafeCell::new(GainRamp::constant(1.0)),
             drift_ppm: AtomicU64::new(0.0f64.to_bits()),
         }
     }
@@ -207,8 +208,7 @@ impl InputControlBuffer {
         gains[..controls.frame_gains.len()].copy_from_slice(controls.frame_gains);
         self.frames
             .store(controls.frame_gains.len(), Ordering::Relaxed);
-        self.linear_gain
-            .store(controls.linear_gain.to_bits(), Ordering::Relaxed);
+        unsafe { *self.gain.get() = controls.gain };
         self.drift_ppm
             .store(controls.drift_ppm.to_bits(), Ordering::Relaxed);
     }
@@ -218,7 +218,7 @@ impl InputControlBuffer {
         let gains = unsafe { &*self.frame_gains.get() };
         InputTileControls {
             frame_gains: &gains[..self.frames.load(Ordering::Relaxed)],
-            linear_gain: f64::from_bits(self.linear_gain.load(Ordering::Relaxed)),
+            gain: unsafe { *self.gain.get() },
             drift_ppm: f64::from_bits(self.drift_ppm.load(Ordering::Relaxed)),
         }
     }

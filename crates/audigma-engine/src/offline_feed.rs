@@ -6,6 +6,7 @@
 //! blocks from the input and dispatches them with a constant [`FrameGain::Preserve`]
 //! envelope (no lifecycle ramps offline).
 
+use crate::gain_slew::GainRamp;
 use crate::lifecycle::FrameGain;
 use crate::processor::TileProcessor;
 use crate::traits::{AudioInput, EngineError};
@@ -137,7 +138,7 @@ impl InputFeeder {
     fn controls(&self, baseband: usize, linear_gain: f64) -> InputTileControls<'_> {
         InputTileControls {
             frame_gains: &self.gains[..baseband],
-            linear_gain,
+            gain: GainRamp::constant(linear_gain),
             drift_ppm: 0.0,
         }
     }

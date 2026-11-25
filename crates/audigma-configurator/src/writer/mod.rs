@@ -138,6 +138,22 @@ pub fn render(
     Ok(doc.to_string())
 }
 
+/// The comment level `existing` was written with: the one whose re-render of the file's own
+/// settings leaves the text unchanged. `None` when no level does (generated comments edited by
+/// hand) or the text is not a valid config. A file without `##` lines is [`CommentLevel::None`].
+pub fn detect_comment_level(existing: &str) -> Option<CommentLevel> {
+    let draft = Draft::from_toml_str(existing).ok()?;
+    [CommentLevel::Brief, CommentLevel::Full, CommentLevel::None]
+        .into_iter()
+        .find(|&comment_level| {
+            let opts = WriteOptions {
+                only_changed: true,
+                comment_level,
+            };
+            render(&draft, Some(existing), &opts).is_ok_and(|text| text == existing)
+        })
+}
+
 /// Checks that `text` is a valid config that resolves like the draft.
 pub fn verify(draft: &Draft, text: &str) -> Result<Settings, WriteError> {
     let written = Settings::from_toml_str(text).map_err(WriteError::PostCondition)?;

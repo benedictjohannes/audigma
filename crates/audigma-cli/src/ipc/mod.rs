@@ -7,9 +7,14 @@
 //! Wire protocol: newline-delimited JSON.
 //! - `GetStatus` -> `Telemetry`
 //! - `SetVolume` / `SetVolumePercent` /  `SetMute` / `Stop` -> `Ok`
+//! - `ConfigGet` -> `ConfigDocument`; `ConfigApply` -> `ConfigApplied`; `ConfigSave` ->
+//!   `ConfigSaved`; any of them may answer `ConfigError`
 //!
 //! The server runs on an independent I/O thread and talks to audio threads via atomics and mutexes.
 
+use crate::live_config::{
+    ApplyReport, ApplySource, ConfigDocument, ConfigError, DaemonConfig, SaveOutcome,
+};
 use audigma_engine::DaemonControlHandle;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -46,9 +51,23 @@ pub enum IpcRequest {
     },
     /// Tear the pipeline down and release the device; the daemon stays up.
     Pause,
-    /// Rebuild the pipeline from the (re-read) configuration.
+    /// Rebuild the pipeline from the effective configuration.
     Resume,
     Stop,
+    /// The desired configuration, for an editor to load.
+    ConfigGet,
+    /// Validate and apply a configuration (`dry_run`: report only).
+    ConfigApply {
+        source: ApplySource,
+        dry_run: bool,
+    },
+    /// Write the desired configuration to the daemon's config file. `base_revision` and
+    /// `build_id` come from an editor's `ConfigGet`; the CLI sends neither.
+    ConfigSave {
+        base_revision: Option<u64>,
+        build_id: Option<String>,
+        force: bool,
+    },
 }
 
 /// IPC response sent back over the Unix control socket.
@@ -58,6 +77,10 @@ pub enum IpcResponse {
     Ok,
     Telemetry(Box<audigma_engine::DaemonTelemetry>),
     Error(String),
+    ConfigDocument(Box<ConfigDocument>),
+    ConfigApplied(Box<ApplyReport>),
+    ConfigSaved(SaveOutcome),
+    ConfigError(ConfigError),
 }
 
 /// Errors arising from daemon IPC operations.
@@ -161,12 +184,13 @@ pub struct ControlServer {
 }
 
 impl ControlServer {
-    /// Binds the instance socket and starts serving `control`. `lock` must come from
-    /// [`Instance::acquire_lock`] for the same instance.
+    /// Binds the instance socket and starts serving `control` and `config`. `lock` must come
+    /// from [`Instance::acquire_lock`] for the same instance.
     pub fn start(
         instance: Instance,
         lock: InstanceLock,
         control: DaemonControlHandle,
+        config: Arc<DaemonConfig>,
     ) -> Result<Self, IpcError> {
         let listener = platform::bind(&instance, &lock)?;
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -179,7 +203,7 @@ impl ControlServer {
                     match platform::accept(&listener) {
                         Ok(stream) => {
                             if let Ok(reader) = platform::clone_stream(&stream) {
-                                handle_client(reader, stream, &control);
+                                handle_client(reader, stream, &control, &config);
                             }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -214,7 +238,12 @@ impl Drop for ControlServer {
     }
 }
 
-fn handle_client(reader: impl Read, mut writer: impl Write, control: &DaemonControlHandle) {
+fn handle_client(
+    reader: impl Read,
+    mut writer: impl Write,
+    control: &DaemonControlHandle,
+    config: &DaemonConfig,
+) {
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
 
@@ -259,6 +288,24 @@ fn handle_client(reader: impl Read, mut writer: impl Write, control: &DaemonCont
                 control.stop();
                 IpcResponse::Ok
             }
+            Ok(IpcRequest::ConfigGet) => match config.document() {
+                Ok(doc) => IpcResponse::ConfigDocument(Box::new(doc)),
+                Err(e) => IpcResponse::ConfigError(e),
+            },
+            Ok(IpcRequest::ConfigApply { source, dry_run }) => {
+                match config.apply(source, dry_run) {
+                    Ok(report) => IpcResponse::ConfigApplied(Box::new(report)),
+                    Err(e) => IpcResponse::ConfigError(e),
+                }
+            }
+            Ok(IpcRequest::ConfigSave {
+                base_revision,
+                build_id,
+                force,
+            }) => match config.save(base_revision, build_id.as_deref(), force) {
+                Ok(outcome) => IpcResponse::ConfigSaved(outcome),
+                Err(e) => IpcResponse::ConfigError(e),
+            },
             Err(e) => IpcResponse::Error(format!("invalid request JSON: {e}")),
         };
 

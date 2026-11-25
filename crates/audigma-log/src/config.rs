@@ -104,6 +104,10 @@ pub enum LogConfigError {
 pub struct LogConfig {
     pub format: LogFormat,
     pub filter: String,
+    /// The command default when the level comes from the settings (or that default), so a
+    /// changed `[logging] level` may replace the filter at runtime; `None` when a CLI flag or
+    /// environment variable set it.
+    pub settings_default: Option<LogLevel>,
 }
 
 impl LogConfig {
@@ -131,21 +135,22 @@ impl LogConfig {
         let effective_format = format_choice.resolve_effective();
 
         // 2. Resolve level / filter directive
-        let filter = if let Some(lvl) = cli_level {
-            lvl.as_str().to_string()
+        let (filter, settings_default) = if let Some(lvl) = cli_level {
+            (lvl.as_str().to_string(), None)
         } else if let Ok(env_filter) = std::env::var("AUDIGMA_LOG") {
-            env_filter
+            (env_filter, None)
         } else if let Ok(env_filter) = std::env::var("RUST_LOG") {
-            env_filter
+            (env_filter, None)
         } else if let Some(sl) = settings_level {
-            sl.to_string()
+            (sl.to_string(), Some(default_level))
         } else {
-            default_level.as_str().to_string()
+            (default_level.as_str().to_string(), Some(default_level))
         };
 
         Self {
             format: effective_format,
             filter,
+            settings_default,
         }
     }
 }

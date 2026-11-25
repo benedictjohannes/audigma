@@ -8,6 +8,7 @@ description = "The virtual PipeWire sink that applications play into, plus how f
 
 [[field]]
 key = "backend"
+apply = "session"
 summary = "Live audio input backend."
 description = """
 Creates a virtual audio device (a sink) that your music players, browsers and desktop apps can play into.
@@ -24,6 +25,7 @@ summary = "Virtual sink that applications play into."
 
 [[field]]
 key = "node_name"
+apply = "session"
 summary = "Name of the virtual sink in PipeWire."
 description = """
 The name that apps and tools such as `wpctl` show for audigma's sink.
@@ -35,6 +37,7 @@ applies_to = ["run"]
 
 [[field]]
 key = "sample_format"
+apply = "session"
 summary = "Sample encoding of raw stdin input."
 description = """
 Only `audigma convert -i -` and `audigma play -i -` use this setting, because a headerless stream cannot describe itself.
@@ -71,6 +74,7 @@ summary = "32-bit floating point."
 
 [[field]]
 key = "rate_hz"
+apply = "session"
 summary = "Input sample rate."
 description = """
 For raw stdin (`-i -`) this is the true rate of the stream.
@@ -81,6 +85,7 @@ default_text = "48000 for the live PipeWire sink; 44100 for raw stdin"
 
 [[field]]
 key = "channels"
+apply = "restart"
 summary = "Number of input channels."
 description = """
 Fixed for the lifetime of the daemon, because the DSP worker pool is sized from it. Combine it with `channel_positions` for non-standard layouts.
@@ -91,6 +96,7 @@ default = 2
 
 [[field]]
 key = "channel_positions"
+apply = "session"
 summary = "Channel order and meaning."
 description = """
 The list length must match `channels`. Recognized tokens: `FL FR FC LFE RL RR SL SR MONO RC FLC FRC UNKNOWN[_n]`.
@@ -101,6 +107,7 @@ default_text = "synthesized from channels: 1 MONO; 2 FL FR; 4 FL FR RL RR; 6 FL 
 
 [[field]]
 key = "rate_mode"
+apply = "session"
 summary = "Whether the virtual sink follows the application's sample rate."
 description = """
 This is a property of the PipeWire virtual sink: it decides which sample rates applications may use when they play into it. Only `audigma run` uses this setting.
@@ -122,6 +129,7 @@ description = "Advertises only `rate_hz`, so PipeWire resamples everything to th
 
 [[field]]
 key = "allowed_rates"
+apply = "session"
 summary = "Sample rates the virtual sink accepts from applications."
 description = """
 Rates left out are resampled by PipeWire to an allowed rate before audigma sees them.
@@ -134,6 +142,7 @@ applies_to = ["run"]
 
 [[field]]
 key = "allow_dsd"
+apply = "session"
 summary = "Accept DSD streams from applications."
 description = """
 When enabled, the PipeWire sink also advertises DSD input capability. An incoming DSD stream then makes the sink operate exclusively, which disables mixing of multiple app sources.
@@ -149,6 +158,7 @@ recommended.interactive-desktop = { value = false, why = "keeps PipeWire's mixer
 
 [[field]]
 key = "buffer_ms"
+apply = "session"
 summary = "Input cushion of the PipeWire sink in milliseconds."
 description = """
 The sink pulls the next graph cycle from the playing application only when less than this much audio is queued, so this is the input share of the end-to-end latency (plus up to one `quantum_frames` cycle).
@@ -161,6 +171,7 @@ applies_to = ["run"]
 
 [[field]]
 key = "quantum_frames"
+apply = "session"
 summary = "Audio pulled from the playing application per sink cycle."
 description = """
 The sink requests this graph quantum (`node.latency`) from PipeWire. The values are frames at 44.1/48 kHz; higher rates and DSD scale them by the same power of two, so each choice is a fixed duration.
@@ -189,6 +200,7 @@ show_if = { key = "input.allow_dsd", eq = true }
 
 [[field]]
 key = "dsd.max_intermediate_rate_hz"
+apply = "session"
 summary = "Upper limit for the PCM rate DSD is decimated to."
 description = """
 The intermediate rate is min(useful input rate, useful output rate, this cap).
@@ -199,6 +211,7 @@ default_text = "unset (no cap)"
 
 [[field]]
 key = "dsd.gain_db"
+apply = "live"
 summary = "Level alignment applied after DSD decimation."
 description = """
 Raw 1-bit DSD decodes to PCM at unity gain (a 100% modulation stream is 0 dBFS), the same level direct DSD playback and PCM playback use. The default 0 dB keeps that level; DSD material at the SACD reference level (50% modulation) therefore peaks around -6 dBFS.

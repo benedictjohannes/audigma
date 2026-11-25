@@ -2,10 +2,12 @@
 //! `run_run` loop (no devices involved).
 
 use audigma_cli::ipc::{ControlClient, ControlServer, Instance, IpcRequest, IpcResponse};
+use audigma_cli::live_config::DaemonConfig;
 use audigma_engine::{DaemonControlHandle, DaemonOutputFormat, DaemonState, PauseReason};
+use audigma_settings::Settings;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -15,7 +17,6 @@ struct Fixture {
     _server: ControlServer,
     supervisor: Option<JoinHandle<()>>,
     sessions: Arc<AtomicUsize>,
-    reload_result: Arc<Mutex<Result<(), String>>>,
 }
 
 fn fixture(tag: &str) -> Fixture {
@@ -23,16 +24,23 @@ fn fixture(tag: &str) -> Fixture {
         std::env::temp_dir().join(format!("audigma-pr-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let control = DaemonControlHandle::new(48000, DaemonOutputFormat::Pcm, 192000, "linear", 0.0);
-    let inst = Instance::with_base_dir("default", dir).unwrap();
+    let inst = Instance::with_base_dir("default", dir.clone()).unwrap();
     let lock = inst.acquire_lock().unwrap();
-    let server = ControlServer::start(inst.clone(), lock, control.clone()).unwrap();
+    let text = "schema_version = 1\n[output]\nbackend = \"alsa\"\ndevice = \"hw:0\"\n\
+                [target]\nformat = \"pcm\"\npcm_rate_hz = 192000\n";
+    let config = DaemonConfig::new(
+        dir.join("config.toml"),
+        inst.clone(),
+        control.clone(),
+        text.to_string(),
+        Settings::from_toml_str(text).unwrap(),
+    );
+    let server = ControlServer::start(inst.clone(), lock, control.clone(), config).unwrap();
 
     let sessions = Arc::new(AtomicUsize::new(0));
-    let reload_result = Arc::new(Mutex::new(Ok(())));
     let supervisor = {
         let control = control.clone();
         let sessions = sessions.clone();
-        let reload_result = reload_result.clone();
         std::thread::spawn(move || {
             loop {
                 // One "session": runs until stop or pause.
@@ -44,9 +52,7 @@ fn fixture(tag: &str) -> Fixture {
                 if !control.is_running() || !control.pause_requested() {
                     break;
                 }
-                let resumed = control.park_until_resume(Duration::from_millis(5), || {
-                    reload_result.lock().unwrap().clone()
-                });
+                let resumed = control.park_until_resume(Duration::from_millis(5));
                 if !resumed {
                     break;
                 }
@@ -59,7 +65,6 @@ fn fixture(tag: &str) -> Fixture {
         _server: server,
         supervisor: Some(supervisor),
         sessions,
-        reload_result,
     }
 }
 
@@ -107,26 +112,6 @@ fn pause_and_resume_are_idempotent() {
     assert!(matches!(send(&f, IpcRequest::Pause), IpcResponse::Ok));
     assert_eq!(f.sessions.load(Ordering::SeqCst), 1);
     assert_eq!(state(&f), DaemonState::Paused);
-}
-
-#[test]
-fn failed_reload_keeps_the_daemon_paused() {
-    let f = fixture("fail");
-    assert!(matches!(send(&f, IpcRequest::Pause), IpcResponse::Ok));
-
-    *f.reload_result.lock().unwrap() = Err("bad config".to_string());
-    match send(&f, IpcRequest::Resume) {
-        IpcResponse::Error(msg) => assert_eq!(msg, "bad config"),
-        other => panic!("expected error, got {other:?}"),
-    }
-    assert_eq!(state(&f), DaemonState::Paused);
-    assert_eq!(f.sessions.load(Ordering::SeqCst), 1);
-
-    // Fixing the config lets the next resume succeed.
-    *f.reload_result.lock().unwrap() = Ok(());
-    assert!(matches!(send(&f, IpcRequest::Resume), IpcResponse::Ok));
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(f.sessions.load(Ordering::SeqCst), 2);
 }
 
 #[test]

@@ -22,6 +22,12 @@ pub const OUTPUT_REOPENED: &str = "output_reopened";
 pub const STREAMING_ERROR: &str = "streaming_error";
 pub const DECIMATION_ERROR_SUMMARY: &str = "decimation_error_summary";
 pub const RT_EVENTS_DROPPED: &str = "rt_events_dropped";
+pub const CONFIG_APPLY: &str = "config_apply";
+pub const CONFIG_APPLY_FAILED: &str = "config_apply_failed";
+pub const CONFIG_SAVE: &str = "config_save";
+pub const CONFIG_PENDING_RESTART: &str = "config_pending_restart";
+pub const SESSION_RESTART: &str = "session_restart";
+pub const PIPELINE_REBUILT: &str = "pipeline_rebuilt";
 
 /// Stable target for DSP deadline-miss telemetry.
 pub const LATE_TARGET: &str = "audigma::late";

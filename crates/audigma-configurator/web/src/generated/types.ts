@@ -111,6 +111,7 @@ export type AssistKind = ("probe" | "benchmark" | "check" | "preset")
 export type ConfigValue = (ConfigScalar | ConfigScalar[])
 export type ConfigScalar = (boolean | number | string)
 export type Command = ("run" | "play" | "convert")
+export type ApplyTier = ("none" | "live" | "rebuild" | "session" | "restart")
 export type Condition = ({
 eq: ConfigValue
 key: string
@@ -157,6 +158,7 @@ title: string
 export interface Field {
 also_integer: (IntegerOption | null)
 applies_to: Command[]
+apply: (ApplyTier | null)
 assist: string[]
 default: (ConfigValue | null)
 default_text: (string | null)

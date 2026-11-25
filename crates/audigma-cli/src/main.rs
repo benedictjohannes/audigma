@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod error;
 pub mod ipc;
+pub mod live_config;
 pub mod overrides;
 pub mod persist;
 pub mod runtime;
@@ -49,6 +50,7 @@ fn main() -> ExitCode {
         Commands::Config(args) => match &args.command {
             commands::ConfigCommands::Explain { config, .. } => config.as_deref(),
             commands::ConfigCommands::Check { config } => config.as_deref(),
+            commands::ConfigCommands::Apply { .. } | commands::ConfigCommands::Save { .. } => None,
         },
         _ => None,
     };

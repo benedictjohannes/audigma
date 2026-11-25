@@ -9,8 +9,11 @@ use audigma_format::{DopContainerFormat, DsfPadMode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod apply;
 #[cfg(feature = "meta")]
 pub mod meta;
+
+pub use apply::{ApplyTier, Change};
 
 /// Supported schema version (`schema_version = 1`).
 pub const SCHEMA_VERSION_V1: u32 = 1;
@@ -20,6 +23,10 @@ pub const SCHEMA_VERSION_V1: u32 = 1;
 pub enum SettingsError {
     #[error("TOML parse error: {0}")]
     TomlParse(#[from] toml::de::Error),
+
+    /// Settings that cannot be written as TOML (e.g. an integer beyond the TOML range).
+    #[error("TOML serialize error: {0}")]
+    TomlSerialize(#[from] toml::ser::Error),
 
     #[error("unsupported schema_version {got} (expected {SCHEMA_VERSION_V1})")]
     UnsupportedSchemaVersion { got: u32 },
@@ -478,13 +485,18 @@ impl InputConfig {
         self.backend.unwrap_or(InputBackend::Pipewire)
     }
 
+    /// Returns the channel count (defaults to 2).
+    pub fn channels(&self) -> u8 {
+        self.channels.unwrap_or(2)
+    }
+
     /// Returns the resolved channel positions for this input, strictly preserving
     /// user-declared order if specified, or synthesizing standard defaults from `channels`.
     pub fn resolved_channel_positions(&self) -> Vec<String> {
         if let Some(pos) = &self.channel_positions {
             return pos.clone();
         }
-        let ch = self.channels.unwrap_or(2);
+        let ch = self.channels();
         match ch {
             1 => vec!["MONO".to_string()],
             2 => vec!["FL".to_string(), "FR".to_string()],
@@ -571,7 +583,7 @@ impl InputConfig {
 
 /// `[output]` section (`Design.md §6`).
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutputConfig {
     pub backend: Option<OutputBackend>,
@@ -735,7 +747,7 @@ impl Default for ResamplerConfig {
 
 /// `[offline]` section (`Design.md §6`).
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OfflineConfig {
     pub tail_policy: Option<TailPolicy>,
@@ -1468,7 +1480,7 @@ impl Settings {
 
     /// Returns `[input].channels` (default 2).
     pub fn input_channels(&self) -> u8 {
-        self.input.as_ref().and_then(|i| i.channels).unwrap_or(2)
+        self.input.as_ref().map_or(2, InputConfig::channels)
     }
 
     /// Returns the `[runtime]` section, or defaults when absent.

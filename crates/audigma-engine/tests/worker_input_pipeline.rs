@@ -8,6 +8,7 @@ use audigma_dsp::{
     Apodization, AppliedApodization, DitherType, DsdBitRateHz, FilterPhase, ModulatorNtf,
     OverloadPolicy, PcmRateHz,
 };
+use audigma_engine::GainRamp;
 use audigma_engine::decimator::ChannelDecimatorPool;
 use audigma_engine::lifecycle::FrameGain;
 use audigma_engine::pipeline_topology::PipelineTopology;
@@ -145,8 +146,8 @@ impl SerialChannel {
         assert_eq!(baseband.len(), controls.frame_gains.len());
         for (sample, gain) in baseband.iter_mut().zip(controls.frame_gains) {
             *sample = gain.apply(*sample);
-            *sample *= controls.linear_gain;
         }
+        controls.gain.apply(&mut baseband);
         if !baseband.is_empty()
             && let Some(resampler) = self.resampler.as_mut()
         {
@@ -291,7 +292,7 @@ fn pcm_input_workers_match_serial_decimation_gain_and_src() {
                             frame_operations(pool.pcm_baseband_frames(input_frames).unwrap());
                         let controls = InputTileControls {
                             frame_gains: &gains,
-                            linear_gain: 0.5,
+                            gain: GainRamp::constant(0.5),
                             drift_ppm: [-500.0, 0.0, 500.0][block % 3],
                         };
                         let frames = pool
@@ -391,7 +392,7 @@ fn dsd64_to_dsd512_workers_match_serial_pipeline_bit_exactly() {
                         let gains = frame_operations(pool.dsd_baseband_frames(bytes).unwrap());
                         let controls = InputTileControls {
                             frame_gains: &gains,
-                            linear_gain: 0.5,
+                            gain: GainRamp::constant(0.5),
                             drift_ppm: [-500.0, 0.0, 500.0][block % 3],
                         };
                         let frames = pool
@@ -479,7 +480,7 @@ fn raw_dsd_pcm_downsampling_and_synthetic_drains_preserve_both_residues() {
         let gains = frame_operations(pool.dsd_baseband_frames(bytes).unwrap());
         let controls = InputTileControls {
             frame_gains: &gains,
-            linear_gain: 0.75,
+            gain: GainRamp::constant(0.75),
             drift_ppm: 500.0,
         };
         let frames = pool
@@ -499,7 +500,7 @@ fn raw_dsd_pcm_downsampling_and_synthetic_drains_preserve_both_residues() {
         let gains = frame_operations(pool.pcm_baseband_frames(FRAMES).unwrap());
         let controls = InputTileControls {
             frame_gains: &gains,
-            linear_gain: 0.75,
+            gain: GainRamp::constant(0.75),
             drift_ppm: 500.0,
         };
         let frames = pool.process_input_pcm(&[&zeros, &zeros], controls).unwrap();
@@ -536,7 +537,7 @@ fn input_job_validation_does_not_consume_residue_or_change_phase() {
     .unwrap();
     let controls = InputTileControls {
         frame_gains: &[],
-        linear_gain: 1.0,
+        gain: GainRamp::constant(1.0),
         drift_ppm: 0.0,
     };
     assert!(pool.process_input_dsd(&[&[0x69]], controls).is_err());
@@ -688,7 +689,7 @@ fn modulation_errors_still_account_for_consumed_input_residue() {
             &[&pcm, &pcm],
             InputTileControls {
                 frame_gains: &gains[..frames],
-                linear_gain: f64::INFINITY,
+                gain: GainRamp::constant(f64::INFINITY),
                 drift_ppm: 0.0,
             },
         ),
@@ -704,7 +705,7 @@ fn modulation_errors_still_account_for_consumed_input_residue() {
             &[&dsd, &dsd],
             InputTileControls {
                 frame_gains: &gains[..frames],
-                linear_gain: f64::INFINITY,
+                gain: GainRamp::constant(f64::INFINITY),
                 drift_ppm: 0.0,
             },
         ),
@@ -755,7 +756,7 @@ fn early_dispatch_reuses_exactly_one_thread_per_channel() {
         &[&input, &input],
         InputTileControls {
             frame_gains: &gains,
-            linear_gain: 1.0,
+            gain: GainRamp::constant(1.0),
             drift_ppm: 0.0,
         },
     )
@@ -796,7 +797,7 @@ fn worker_termination_completes_surviving_jobs_and_rejects_reuse() {
     let gains = [FrameGain::Preserve; FRAMES];
     let controls = InputTileControls {
         frame_gains: &gains,
-        linear_gain: 1.0,
+        gain: GainRamp::constant(1.0),
         drift_ppm: 0.0,
     };
     assert!(matches!(
@@ -858,7 +859,7 @@ fn input_dsp_timing_counts_one_job_and_uses_pre_src_duration() {
             &[&input, &input],
             InputTileControls {
                 frame_gains: &gains,
-                linear_gain: 1.0,
+                gain: GainRamp::constant(1.0),
                 drift_ppm: 0.0,
             },
         )

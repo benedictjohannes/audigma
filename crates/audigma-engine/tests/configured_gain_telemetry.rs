@@ -9,7 +9,7 @@ fn configured_gain_sums_preamp_headroom_and_decimator_only_for_dsd_input() {
         "linear, apodization off",
         1.0,
     );
-    control.set_profile_headroom_db(-4.5);
+    control.set_live_gains(1.0, -4.5, 2.0);
 
     let pcm = control.get_telemetry();
     assert_eq!(pcm.dsd_gain_db, None);

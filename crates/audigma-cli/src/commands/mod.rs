@@ -71,7 +71,8 @@ pub enum Commands {
     /// Release the output device and idle the daemon (undo with `resume`)
     Pause(PauseArgs),
 
-    /// Rebuild the pipeline of a paused daemon from its re-read configuration
+    /// Rebuild the pipeline of a paused daemon from its running configuration (`config apply`
+    /// re-reads the file)
     Resume(ResumeArgs),
 
     /// Query live daemon runtime status and telemetry
