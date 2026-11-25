@@ -358,6 +358,7 @@ pub fn run_run(args: RunArgs) -> Result<(), CliError> {
 
     // Supervisor loop: one pipeline session per iteration, each from the effective settings;
     // a pause parks here until resume, an applied `session`-tier change starts the next one.
+    let mut held_input: Option<HeldInput> = None;
     let session_result: Result<(), CliError> = loop {
         let settings = config.effective();
         match summarize(&settings) {
@@ -373,7 +374,10 @@ pub fn run_run(args: RunArgs) -> Result<(), CliError> {
         // rebuild requested before it is already covered.
         control.take_rebuild_request();
         config.finish_pending(Ok(()));
-        let result = run_session(&settings, &config, &placement, &control, &instance);
+        let result = run_session(&settings, &config, &placement, &control, &instance, &mut held_input);
+        if result.is_err() {
+            held_input = None;
+        }
         if result.is_err() || !control.is_running() {
             break result;
         }
@@ -391,7 +395,9 @@ pub fn run_run(args: RunArgs) -> Result<(), CliError> {
         }
 
         // A session restart requested together with the pause is covered by the resume.
+        // Pause releases the sink as before.
         control.take_session_restart();
+        held_input = None;
         config.finish_pending(Ok(()));
         tracing::info!(
             target: "audigma::daemon",
@@ -451,15 +457,39 @@ fn prepare_current(
     Ok((settings, prepared?))
 }
 
+/// The input sink (and its real-time log drainer) kept alive between two sessions.
+///
+/// A session-tier apply that changes no `[input]` key restarts only the output side. Dropping
+/// the PipeWire sink anyway would unregister it, and WirePlumber does not bring the apps'
+/// streams back to it: they stay on the default sink (observed in live playback tests).
+/// While no session runs, the sink's ring fills and PipeWire leaves the buffers queued, so the
+/// apps wait instead of losing audio.
+struct HeldInput {
+    driver: Box<dyn AudioInput>,
+    drainer: audigma_log::RtLogDrainerHandle,
+    /// The settings the sink was registered with.
+    settings: Settings,
+}
+
+/// Whether a sink registered with `held` can serve a session of `new`: only a session-tier
+/// `[input]` change (backend, node name, rates, buffers, DSD limit) needs a new registration.
+fn sink_reusable(held: &Settings, new: &Settings) -> bool {
+    !held.diff(new).iter().any(|c| {
+        c.tier == audigma_settings::ApplyTier::Session && c.key.starts_with("input.")
+    })
+}
+
 /// Runs one pipeline session (devices, PipeWire sink, DSP workers, feed loop) until the daemon
-/// is stopped or paused, then releases all of it. `settings` holds the session-tier values
-/// for the whole session; re-prepares take the then-current effective settings from `config`.
+/// is stopped or paused, then releases all of it but a sink handed back in `held_input`.
+/// `settings` holds the session-tier values for the whole session; re-prepares take the
+/// then-current effective settings from `config`.
 fn run_session(
     settings: &Settings,
     config: &DaemonConfig,
     placement: &audigma_engine::Placement,
     control: &DaemonControlHandle,
     instance: &Instance,
+    held_input: &mut Option<HeldInput>,
 ) -> Result<(), CliError> {
     let in_cfg = settings
         .input
@@ -470,7 +500,17 @@ fn run_session(
         .as_ref()
         .ok_or_else(|| CliError::Config("missing [output] section in config".to_string()))?;
 
-    let input_rate = in_cfg.rate_hz.unwrap_or(PcmRateHz::PCM_48000);
+    // A sink held over from the previous session is reused when no `[input]` key it was
+    // registered with changed. The pipeline then starts at the rate the sink last acknowledged,
+    // not the configured one: a dynamic rate switch may have moved it, and the sink's queued
+    // audio and format state stay valid only for that rate.
+    let held = held_input
+        .take()
+        .filter(|h| sink_reusable(&h.settings, settings));
+    let input_rate = match &held {
+        Some(h) => h.driver.info().sample_rate,
+        None => in_cfg.rate_hz.unwrap_or(PcmRateHz::PCM_48000),
+    };
     let channels = in_cfg.channels.unwrap_or(2);
 
     let worker_setup = crate::runtime::worker_setup(placement);
@@ -479,6 +519,21 @@ fn run_session(
 
     let plan = settings.explain_for_input_rate(input_rate)?;
     let target_spec = plan.stream_spec.target;
+
+    // The supervisor published the configured input rate. A kept sink may run at another one
+    // (a dynamic rate switch moved it), and nothing switches rate to correct the telemetry.
+    {
+        let (output_format, output_rate_hz) = match target_spec {
+            TargetRateSpec::Dsd { bit_rate } => (DaemonOutputFormat::Dsd, bit_rate.get()),
+            TargetRateSpec::Pcm { rate, .. } => (DaemonOutputFormat::Pcm, rate.get()),
+        };
+        control.set_stream_config(
+            input_rate.get(),
+            output_format,
+            output_rate_hz,
+            &PipelineTopology::resolve(input_rate, target_spec)?.filter_description(&plan.dsp_config),
+        );
+    }
 
     tracing::info!(
         target: "audigma::daemon",
@@ -524,7 +579,32 @@ fn run_session(
             }
         };
 
-    let mut input_driver: Option<Box<dyn AudioInput>> = Some(create_input_driver(in_cfg)?);
+    let (mut input_driver, rt_drainer_handle, sink_settings) = match held {
+        Some(h) => {
+            tracing::info!(
+                target: "audigma::daemon",
+                event = "input_sink_kept",
+                input_rate_hz = input_rate.get(),
+                "kept the registered input sink across the session restart"
+            );
+            (Some(h.driver), Some(h.drainer), h.settings)
+        }
+        None => {
+            let mut driver = create_input_driver(in_cfg)?;
+            // Drain the sink's real-time log events on their own thread.
+            let mut rt_drainer = audigma_log::RtLogDrainer::new();
+            if let Some(consumer) = driver.take_rt_consumer() {
+                let dropped = driver
+                    .dropped_rt_events()
+                    .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
+                rt_drainer.add_channel(consumer, dropped);
+            }
+            if let Some(recorder) = driver.decimation_recorder() {
+                rt_drainer.add_decimation_recorder(recorder);
+            }
+            (Some(driver), Some(rt_drainer.spawn()), settings.clone())
+        }
+    };
 
     // Helper closure to create/open output backend driver. `settings` are the current
     // effective settings: the target keys may have changed since the session started.
@@ -603,20 +683,6 @@ fn run_session(
         }
     };
 
-    // Set up and spawn audigma-rt-log drainer thread
-    let mut rt_drainer = audigma_log::RtLogDrainer::new();
-    if let Some(ref mut input) = input_driver {
-        if let Some(consumer) = input.take_rt_consumer() {
-            let dropped = input
-                .dropped_rt_events()
-                .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
-            rt_drainer.add_channel(consumer, dropped);
-        }
-        if let Some(recorder) = input.decimation_recorder() {
-            rt_drainer.add_decimation_recorder(recorder);
-        }
-    }
-    let mut _rt_drainer_handle = rt_drainer.spawn();
 
     // Daemon loop runs on its own `audigma-loop` thread; this thread stays SCHED_OTHER as supervisor.
     let (startup_tx, startup_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -1157,5 +1223,55 @@ fn run_session(
         }
     });
 
+    // Hand the sink to the next session; the supervisor drops it unless that session starts
+    // from a restart request (`pause`, `stop` and errors release the sink).
+    if let (Some(driver), Some(drainer)) = (input_driver, rt_drainer_handle) {
+        *held_input = Some(HeldInput {
+            driver,
+            drainer,
+            settings: sink_settings,
+        });
+    }
     loop_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(input_quantum: u32, output_buffer_ms: u32, dsd_gain_db: i32) -> Settings {
+        Settings::from_toml_str(&format!(
+            r#"
+schema_version = 1
+
+[input]
+backend = "pipewire"
+channels = 2
+rate_hz = 44100
+quantum_frames = {input_quantum}
+
+[input.dsd]
+gain_db = {dsd_gain_db}
+
+[output]
+backend = "alsa"
+device = "hw:CARD=K17,DEV=0"
+buffer_ms = {output_buffer_ms}
+period_ms = 5
+
+[target]
+format = "dsd"
+dsd_rate = "dsd256"
+"#
+        ))
+        .expect("valid settings")
+    }
+
+    #[test]
+    fn sink_survives_output_and_live_changes_only() {
+        let held = settings(512, 20, 0);
+        assert!(sink_reusable(&held, &settings(512, 30, 0)), "output key");
+        assert!(sink_reusable(&held, &settings(512, 20, 3)), "live input key");
+        assert!(!sink_reusable(&held, &settings(1024, 20, 0)), "session input key");
+    }
 }
