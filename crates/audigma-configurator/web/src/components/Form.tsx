@@ -16,7 +16,6 @@ import {
   inputText,
   isBoolField,
   labelOfUseCase,
-  type Mode,
   matchesSearch,
   optionValue,
   parseInput,
@@ -27,15 +26,14 @@ import {
 import { api } from "../lib/client";
 import { keyed } from "../lib/keys";
 import { TIER_CHIP, TIER_EFFECT, TIER_TONE } from "../lib/live";
+import type { ViewControls } from "../lib/view";
 import { Markdown } from "./Markdown";
 import { Btn } from "./Navbar";
 import { Alert, Switch, Tag } from "./ui";
 
 export interface FormProps {
   catalog: Catalog;
-  mode: Mode;
-  showHidden: boolean;
-  search: string;
+  controls: ViewControls;
   useCase: UseCase | null;
   set: Values;
   touched: Set<string>;
@@ -53,8 +51,6 @@ export interface FormProps {
   onSave: () => void;
   /** Attached to a running daemon: each key shows how it takes effect, and Apply replaces Save. */
   live: boolean;
-  /** A section to open (guided setup ends on `[offline]`). */
-  reveal?: string | null;
 }
 
 const optionLabel = (key: string, label: string) =>
@@ -714,23 +710,26 @@ function FieldRow(p: {
 export function Form(fp: FormProps) {
   const { catalog } = fp;
   const resolved = useMemo(() => catalog.resolved(fp.set), [catalog, fp.set]);
-  const searching = fp.search.trim() !== "";
+  const searching = fp.controls.search.trim() !== "";
   const [open, setOpen] = useState<Record<string, boolean>>(() =>
     Object.fromEntries(catalog.sections.map((s) => [s.name, !s.advanced])),
   );
   const [expanded, setExpanded] = useState<string | null>(null);
   useEffect(() => {
-    const r = fp.reveal;
+    const r = fp.controls.reveal;
     if (!r) return;
     setOpen((o) => ({ ...o, [r]: true }));
     setTimeout(() => document.getElementById(`sec-${r}`)?.scrollIntoView({ block: "start" }), 50);
-  }, [fp.reveal]);
+  }, [fp.controls.reveal]);
 
   // Per section: the rows to show.
   const view = catalog.sections.map((s) => {
     const rows = s.fields
-      .map((f) => ({ f, hidden: catalog.hiddenReason(f, fp.mode, resolved) }))
-      .filter((r) => (fp.showHidden || r.hidden === null) && matchesSearch(r.f, fp.search));
+      .map((f) => ({ f, hidden: catalog.hiddenReason(f, fp.controls.mode, resolved) }))
+      .filter(
+        (r) =>
+          (fp.controls.showHidden || r.hidden === null) && matchesSearch(r.f, fp.controls.search),
+      );
     const secIssues = fp.issues.filter((i) => sectionOf(i.path) === s.name);
     const errors = secIssues.filter((i) => i.error).length;
     const changed = [...fp.touched].filter((t) => sectionOf(t) === s.name).length;
@@ -757,7 +756,7 @@ export function Form(fp: FormProps) {
         {searching ? (
           <>
             <SearchIcon size={14} className="mr-1 inline" aria-hidden />
-            No key matches “{fp.search}”.
+            No key matches “{fp.controls.search}”.
           </>
         ) : (
           "No keys to show in this mode."
@@ -823,7 +822,7 @@ export function Form(fp: FormProps) {
                           f={f}
                           depth={depth}
                           hidden={hidden}
-                          required={catalog.isRequired(f, fp.mode, resolved)}
+                          required={catalog.isRequired(f, fp.controls.mode, resolved)}
                           expanded={expanded === f.path}
                           onExpand={(o) => setExpanded(o ? f.path : null)}
                           fp={fp}

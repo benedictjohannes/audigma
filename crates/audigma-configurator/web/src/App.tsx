@@ -3,7 +3,7 @@ import { ApplyPage } from "./components/Apply";
 import { AutoApply } from "./components/AutoApply";
 import { Form } from "./components/Form";
 import { GuidedStep } from "./components/Guided";
-import { LiveStrip } from "./components/LiveStrip";
+import { HeaderNotice } from "./components/HeaderNotice";
 import { FormNavbar, GuidedNavbar, WelcomeHeader } from "./components/Navbar";
 import { Review } from "./components/Review";
 import { Commands, downloadCommands, type SaveOptions, SavePage } from "./components/Save";
@@ -19,12 +19,14 @@ import type {
   UseCase,
 } from "./generated/types";
 import { useBenchmark } from "./lib/bench";
-import { Catalog, flatten, type Mode, modeForUseCase, type Values } from "./lib/catalog";
+import { Catalog, flatten, modeForUseCase, type Values } from "./lib/catalog";
 import { ApiFailure, api, followJob } from "./lib/client";
 import { downloadText } from "./lib/download";
-import { unsavedTitle } from "./lib/live";
+import { savedTitle, unsavedTitle } from "./lib/live";
+import { headerNotice, type StopReason } from "./lib/notice";
 import { usePage } from "./lib/route";
 import { applyTheme, currentTheme, storeTheme, type Theme } from "./lib/theme";
+import { useViewControls } from "./lib/view";
 
 function Notice({ title, children }: { title: string; children?: React.ReactNode }) {
   return (
@@ -39,14 +41,16 @@ export function App() {
   const [theme, setTheme] = useState<Theme>(currentTheme);
   const [draft, setDraft] = useState<DraftView | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [stopped, setStopped] = useState(false);
+  // Why the server is gone; the first reason stays (a Quit also makes later calls fail).
+  const [stop, setStop] = useState<StopReason | null>(null);
+  const stopped = stop !== null;
+  const stopWith = useCallback((r: StopReason) => setStop((s) => s ?? r), []);
   const [hashPage, goto] = usePage();
   // Attached to a running daemon: Apply replaces Save, and `#/save` leads to it.
   const live = draft?.live ?? null;
   const page = live && hashPage === "save" ? "apply" : hashPage;
-  const [mode, setMode] = useState<Mode>("all");
-  const [showHidden, setShowHidden] = useState(false);
-  const [search, setSearch] = useState("");
+  const controls = useViewControls();
+  const { setMode, setSearch, setReveal } = controls;
   const [meta, setMeta] = useState<MetaBundle | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   // guided setup
@@ -56,7 +60,6 @@ export function App() {
   const [discoveryJob, setDiscoveryJob] = useState<number | null>(null);
   const closeDiscovery = useRef<(() => void) | null>(null);
   const [banner, setBanner] = useState(false);
-  const [reveal, setReveal] = useState<string | null>(null);
   // save, download, dialogs
   const [saveOpts, setSaveOpts] = useState<SaveOptions>({
     path: null,
@@ -79,10 +82,13 @@ export function App() {
     setTheme(next);
   };
 
-  const fail = useCallback((e: unknown) => {
-    if (e instanceof ApiFailure && e.status === 0) setStopped(true);
-    setError(e instanceof Error ? e.message : String(e));
-  }, []);
+  const fail = useCallback(
+    (e: unknown) => {
+      if (e instanceof ApiFailure && e.status === 0) stopWith("gone");
+      setError(e instanceof Error ? e.message : String(e));
+    },
+    [stopWith],
+  );
 
   useEffect(() => {
     api.draft().then((d) => {
@@ -99,7 +105,7 @@ export function App() {
       }
     }, fail);
     api.meta().then(setMeta, fail);
-  }, [fail, goto]);
+  }, [fail, goto, setMode]);
   useEffect(() => () => closeDiscovery.current?.(), []);
 
   const catalog = useMemo(() => (meta ? new Catalog(meta) : null), [meta]);
@@ -174,7 +180,7 @@ export function App() {
     } catch (e) {
       if (!(e instanceof ApiFailure && e.status === 0)) return fail(e);
     }
-    setStopped(true);
+    stopWith("quit");
   };
 
   /** The answer to an apply or a resolution: the page now shows what runs. */
@@ -184,7 +190,7 @@ export function App() {
     setFieldErrors({});
     setCleanSig(JSON.stringify(r.draft.values));
     setError(null);
-    if (r.saved) setStopped(true);
+    if (r.saved) stopWith("saved");
   };
 
   /** Live: sends an explicit apply (or apply and save); a refusal shows as a conflict or error. */
@@ -262,7 +268,7 @@ export function App() {
       goto("form");
       return null;
     } catch (e) {
-      if (e instanceof ApiFailure && e.status === 0) setStopped(true);
+      if (e instanceof ApiFailure && e.status === 0) stopWith("gone");
       return e instanceof Error ? e.message : String(e);
     }
   };
@@ -386,12 +392,7 @@ export function App() {
         showView={page !== "review" && page !== "save" && page !== "apply"}
         useCase={draft?.use_case ?? null}
         onUseCase={setUseCase}
-        mode={mode}
-        onMode={setMode}
-        showHidden={showHidden}
-        onShowHidden={setShowHidden}
-        search={search}
-        onSearch={setSearch}
+        controls={controls}
         errors={errors}
         warnings={warnings}
         onSummary={jumpToFirst}
@@ -410,18 +411,6 @@ export function App() {
             />
           )
         }
-        strip={
-          live && (
-            <LiveStrip
-              live={live}
-              onApplyPage={page === "apply"}
-              disabled={stopped || applying || locked !== null}
-              onApplyHeld={() => runApply(api.apply)}
-              onResolve={() => goto("apply")}
-              onDetails={() => goto("apply")}
-            />
-          )
-        }
         onDownload={() => void download()}
         onLoad={() => setLoadDialog(true)}
         canDownload={errors === 0}
@@ -430,16 +419,26 @@ export function App() {
     );
   }
 
+  const notice = headerNotice({
+    stopped: stop,
+    savedTitle: savedTitle(applied, saved),
+    live,
+    onApplyPage: page === "apply",
+  });
   const width = page === "guided" ? "max-w-3xl" : "max-w-4xl";
   return (
     <div className="min-h-screen">
-      {nav}
-      {stopped && !saved && (
-        <div role="alert" className="border-b border-warning bg-warning-bg px-4 py-2 text-center">
-          The configurator has stopped. Nothing more can be changed here; close this tab.
-        </div>
-      )}
-      {error && (
+      <div className="sticky top-0 z-10">
+        {nav}
+        <HeaderNotice
+          notice={notice}
+          disabled={stopped || applying || locked !== null}
+          onApplyHeld={() => runApply(api.apply)}
+          onResolve={() => goto("apply")}
+          onDetails={() => goto("apply")}
+        />
+      </div>
+      {error && !stopped && (
         <div className={`mx-auto p-4 pb-0 ${width}`}>
           <Alert kind="error">{error}</Alert>
         </div>
@@ -521,7 +520,7 @@ export function App() {
                 onSaved={(r) => {
                   setSaved(r);
                   setCleanSig(sig);
-                  setStopped(true);
+                  stopWith("saved");
                 }}
                 onDownload={downloadFrom}
                 downloaded={downloaded}
@@ -534,19 +533,18 @@ export function App() {
                   {live ? (
                     <>
                       the running configuration (file{" "}
-                      <code className="font-mono">{draft.path}</code>, revision {live.revision})
+                      <code className="font-mono select-all">{draft.path}</code>, revision{" "}
+                      {live.revision})
                     </>
                   ) : (
-                    <code className="font-mono">{draft.path}</code>
+                    <code className="font-mono select-all">{draft.path}</code>
                   )}
                   {draft.is_new ? " (new file)" : ""}
                   {draft.loaded_from ? ` (loaded from ${draft.loaded_from})` : ""}
                 </p>
                 <Form
                   catalog={catalog}
-                  mode={mode}
-                  showHidden={showHidden}
-                  search={search}
+                  controls={controls}
                   useCase={draft.use_case}
                   set={set}
                   touched={touched}
@@ -559,7 +557,6 @@ export function App() {
                   onReview={() => goto("review")}
                   onSave={save}
                   live={live !== null}
-                  reveal={reveal}
                 />
               </>
             )

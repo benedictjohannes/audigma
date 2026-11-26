@@ -5,7 +5,7 @@ import { ApiFailure, api } from "../lib/client";
 import { diffLines, diffStats } from "../lib/diff";
 import { keyed } from "../lib/keys";
 import { Btn } from "./Navbar";
-import { Alert, Card, Tag } from "./ui";
+import { Alert, Card, SavedFiles, Tag } from "./ui";
 
 export interface SaveOptions {
   path: string | null;
@@ -22,7 +22,13 @@ const LEVELS: { id: CommentLevel; label: string }[] = [
 /** The commands to try next. After a download the path is for the user to fill in. */
 export function Commands({ commands }: { commands: string[] }) {
   return (
-    <pre className="overflow-auto rounded-ant bg-code p-3 font-mono">{commands.join("\n")}</pre>
+    <pre className="overflow-auto rounded-ant bg-code p-3 font-mono">
+      {commands.map((c) => (
+        <div key={c} className="select-all">
+          {c}
+        </div>
+      ))}
+    </pre>
   );
 }
 
@@ -124,22 +130,10 @@ export function SavePage(p: {
     const s = p.saved;
     return (
       <div className="space-y-3">
-        <Alert
-          kind="success"
-          label={s.unchanged ? "Nothing to write." : s.created ? "Created the file." : "Saved."}
-        >
-          <code className="font-mono">{s.path}</code>
-          {s.backup && (
-            <>
-              {" "}
-              The previous file was kept as <code className="font-mono">{s.backup}</code>.
-            </>
-          )}
-        </Alert>
+        <SavedFiles path={s.path} backup={s.backup} />
         <Card className="space-y-2 p-4">
           <h2 className="text-base font-semibold">Try it</h2>
           <Commands commands={s.next} />
-          <p className="text-muted">The configurator has closed; you can close this tab.</p>
         </Card>
       </div>
     );

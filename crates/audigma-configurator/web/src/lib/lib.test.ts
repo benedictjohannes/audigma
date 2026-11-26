@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
 import vectors from "../../../../audigma-settings/meta/condition-vectors.json";
-import type { Condition, ConfigValue } from "../generated/types";
+import type { Condition, ConfigValue, LiveApplied, SaveResponse } from "../generated/types";
 import { evalCondition } from "./condition";
 import { diffLines, diffStats } from "./diff";
-import { keyList, unsavedTitle } from "./live";
+import { keyList, savedTitle, unsavedTitle } from "./live";
 import { parseInline, parseMarkdown } from "./markdown";
+import { headerNotice, type StopReason } from "./notice";
 import { pageFromHash } from "./route";
 
 test("condition evaluator passes the shared vectors", () => {
@@ -94,4 +95,57 @@ test("route: hash names a page", () => {
   expect(pageFromHash("#form")).toBe("form");
   expect(pageFromHash("")).toBeNull();
   expect(pageFromHash("#/nope")).toBeNull();
+});
+
+test("the header shows one message: stopped beats a conflict beats a refusal beats held beats applied", () => {
+  const applied = {
+    state: "applied",
+    report: { changes: [{ key: "gain.preamp_db" }], revision: 2, applied: "live", deferred: false },
+  };
+  const live = (over: Record<string, unknown>) =>
+    ({
+      conflict: null,
+      held: [],
+      auto: { enabled: true, last: applied },
+      ...over,
+    }) as unknown as Parameters<typeof headerNotice>[0]["live"];
+  const kind = (stopped: StopReason | null, l: ReturnType<typeof live>, onApplyPage = false) =>
+    headerNotice({ stopped, savedTitle: "Saved.", live: l, onApplyPage })?.kind ?? null;
+  const held = [{ key: "output.buffer_ms" }];
+  const skipped = { state: "skipped", error: { error: "bad." } };
+
+  expect(kind(null, live({}))).toBe("applied");
+  expect(kind(null, live({ held }))).toBe("held");
+  expect(kind(null, live({ held, auto: { enabled: true, last: skipped } }))).toBe("skipped");
+  expect(kind(null, live({ conflict: {}, held, auto: { enabled: true, last: skipped } }))).toBe(
+    "conflict",
+  );
+  expect(kind("gone", live({ conflict: {}, held }))).toBe("stopped");
+  expect(kind("gone", null)).toBe("stopped");
+  // The Apply page lists held changes and the conflict itself.
+  expect(kind(null, live({ held }), true)).toBeNull();
+  expect(kind(null, live({ conflict: {} }), true)).toBeNull();
+  // Not live, or auto-apply off: nothing to say.
+  expect(kind(null, null)).toBeNull();
+  expect(kind(null, live({ auto: { enabled: false, last: applied } }))).toBeNull();
+});
+
+test("the stopped notice says why; a save names itself", () => {
+  const notice = (r: StopReason) =>
+    headerNotice({ stopped: r, savedTitle: "Applied and saved.", live: null, onApplyPage: false });
+  expect(notice("quit")).toEqual({ kind: "stopped", reason: "quit" });
+  expect(notice("gone")).toEqual({ kind: "stopped", reason: "gone" });
+  expect(notice("saved")).toEqual({ kind: "saved", title: "Applied and saved." });
+});
+
+test("a finished save is titled by what it did", () => {
+  const applied = (unchanged: boolean) =>
+    ({ saved: { unchanged, path: "p", backup: null } }) as unknown as LiveApplied;
+  const file = (unchanged: boolean, created: boolean) =>
+    ({ unchanged, created, path: "p", backup: null, next: [] }) as SaveResponse;
+  expect(savedTitle(applied(false), null)).toBe("Applied and saved.");
+  expect(savedTitle(applied(true), null)).toBe("Applied; the file was current.");
+  expect(savedTitle(null, file(false, true))).toBe("Created the file.");
+  expect(savedTitle(null, file(true, false))).toBe("Nothing to write.");
+  expect(savedTitle(null, file(false, false))).toBe("Saved.");
 });

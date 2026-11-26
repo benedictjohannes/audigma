@@ -145,3 +145,21 @@ export function Modal({
     </dialog>
   );
 }
+
+/** Where a save went: the file, and the copy of the previous one when a backup was made. */
+export function SavedFiles({ path, backup }: { path: string; backup: string | null }) {
+  return (
+    <Card className="p-4">
+      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+        <dt className="text-muted">Saved file:</dt>
+        <dd className="min-w-0 break-all font-mono select-all">{path}</dd>
+        {backup && (
+          <>
+            <dt className="text-muted">Backup of previous version:</dt>
+            <dd className="min-w-0 break-all font-mono select-all">{backup}</dd>
+          </>
+        )}
+      </dl>
+    </Card>
+  );
+}

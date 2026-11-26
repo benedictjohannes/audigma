@@ -1,4 +1,10 @@
-import type { ApplyReportView, ApplyTier, LiveView } from "../generated/types";
+import type {
+  ApplyReportView,
+  ApplyTier,
+  LiveApplied,
+  LiveView,
+  SaveResponse,
+} from "../generated/types";
 
 /** What a change of a key costs a running daemon, in the words `audigma config apply` uses. */
 export const TIER_EFFECT: Record<ApplyTier, string> = {
@@ -47,4 +53,14 @@ export function unsavedTitle(live: LiveView): string {
   if (live.file_issue !== null) return live.file_issue;
   if (live.unsaved_keys.length === 0) return "The running configuration is not saved";
   return `Not saved: ${keyList(live.unsaved_keys.map((c) => c.key))}`;
+}
+
+/** The headline of a finished save: from an Apply & Save, or from the file Save page. */
+export function savedTitle(applied: LiveApplied | null, saved: SaveResponse | null): string {
+  if (applied?.saved) {
+    return applied.saved.unchanged ? "Applied; the file was current." : "Applied and saved.";
+  }
+  if (saved)
+    return saved.unchanged ? "Nothing to write." : saved.created ? "Created the file." : "Saved.";
+  return "Saved.";
 }

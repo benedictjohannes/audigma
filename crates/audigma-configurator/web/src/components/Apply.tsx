@@ -14,7 +14,7 @@ import { showValue } from "../lib/catalog";
 import { ApiFailure, api } from "../lib/client";
 import { reportEffect, TIER_EFFECT, TIER_TONE } from "../lib/live";
 import { Btn } from "./Navbar";
-import { Alert, Card, Tag } from "./ui";
+import { Alert, Card, SavedFiles, Tag } from "./ui";
 
 const show = (v: ConfigValue | null) => (v === null ? "(unset)" : showValue(v));
 
@@ -244,23 +244,7 @@ export function ApplyPage(p: {
   };
 
   const saved = p.last?.saved ?? null;
-  if (saved) {
-    return (
-      <Alert
-        kind="success"
-        label={saved.unchanged ? "Applied; the file was current." : "Applied and saved."}
-      >
-        <code className="font-mono">{saved.path}</code>
-        {saved.backup && (
-          <>
-            {" "}
-            The previous file was kept as <code className="font-mono">{saved.backup}</code>.
-          </>
-        )}{" "}
-        The configurator has closed; you can close this tab.
-      </Alert>
-    );
-  }
+  if (saved) return <SavedFiles path={saved.path} backup={saved.backup} />;
 
   const off = busy || p.stopped || p.locked;
   const last = p.last?.report && !p.last.report.dry_run ? p.last.report : null;

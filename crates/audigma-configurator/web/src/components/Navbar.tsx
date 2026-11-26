@@ -2,6 +2,7 @@ import { Download, FolderOpen, Menu, Moon, Power, Search, Sun } from "lucide-rea
 import { type ReactNode, useState } from "react";
 import type { UseCase } from "../generated/types";
 import { type Mode, USE_CASES } from "../lib/catalog";
+import type { ViewControls } from "../lib/view";
 
 export type { Mode };
 
@@ -49,7 +50,7 @@ function Shell({
   sub?: ReactNode;
 }) {
   return (
-    <header className="sticky top-0 z-10 border-b border-line-soft bg-card">
+    <header className="border-b border-line-soft bg-card">
       <div className={`mx-auto flex flex-wrap items-center gap-2 px-4 py-2 ${width}`}>
         {children}
       </div>
@@ -124,12 +125,7 @@ export interface FormNavbarProps {
   showView: boolean;
   useCase: UseCase | null;
   onUseCase: (u: UseCase | null) => void;
-  mode: Mode;
-  onMode: (m: Mode) => void;
-  showHidden: boolean;
-  onShowHidden: (v: boolean) => void;
-  search: string;
-  onSearch: (s: string) => void;
+  controls: ViewControls;
   errors: number;
   warnings: number;
   onSummary: () => void;
@@ -142,8 +138,6 @@ export interface FormNavbarProps {
   liveControls?: ReactNode;
   /** Why the running configuration differs from the config file; null when it matches (live only). */
   unsaved: string | null;
-  /** The live status strip, under the navbar rows. */
-  strip?: ReactNode;
   onDownload: () => void;
   onLoad: () => void;
   canDownload: boolean;
@@ -179,8 +173,8 @@ export function FormNavbar(p: FormNavbarProps) {
         <select
           aria-label="Mode"
           className={field}
-          value={p.mode}
-          onChange={(e) => p.onMode(e.target.value as Mode)}
+          value={p.controls.mode}
+          onChange={(e) => p.controls.setMode(e.target.value as Mode)}
         >
           <option value="all">All keys</option>
           <option value="live">Live</option>
@@ -189,8 +183,8 @@ export function FormNavbar(p: FormNavbarProps) {
         <label className="inline-flex items-center gap-1.5 text-xs text-muted whitespace-nowrap">
           <input
             type="checkbox"
-            checked={p.showHidden}
-            onChange={(e) => p.onShowHidden(e.target.checked)}
+            checked={p.controls.showHidden}
+            onChange={(e) => p.controls.setShowHidden(e.target.checked)}
           />
           Show hidden keys
         </label>
@@ -201,23 +195,15 @@ export function FormNavbar(p: FormNavbarProps) {
             type="search"
             placeholder="Search"
             className={`${field} w-full pl-7`}
-            value={p.search}
-            onChange={(e) => p.onSearch(e.target.value)}
+            value={p.controls.search}
+            onChange={(e) => p.controls.setSearch(e.target.value)}
           />
         </label>
       </div>
     </div>
   );
   return (
-    <Shell
-      width="max-w-6xl"
-      sub={
-        <>
-          {p.showView && view}
-          {p.strip}
-        </>
-      }
-    >
+    <Shell width="max-w-6xl" sub={p.showView && view}>
       <h1 className="mr-2 text-base font-semibold">Audigma</h1>
       {p.showView && (
         <button
