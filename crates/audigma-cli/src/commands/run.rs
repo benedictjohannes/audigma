@@ -331,7 +331,12 @@ pub fn run_run(args: RunArgs) -> Result<(), CliError> {
 
     // System tray (`[runtime] systray`); read once at process start. The guard removes the icon
     // when the daemon exits. A `required` failure aborts before the control socket is bound.
-    let _tray = crate::tray::start(initial.runtime_config().systray, &instance, &control)?;
+    let _tray = crate::tray::start(
+        initial.runtime_config().systray,
+        &instance,
+        &control,
+        &config,
+    )?;
 
     // Start Unix Control Socket. It outlives every pipeline session so `resume`/`stop` stay
     // reachable while paused.

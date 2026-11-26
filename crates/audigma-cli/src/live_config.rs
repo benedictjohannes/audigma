@@ -327,6 +327,16 @@ impl DaemonConfig {
         Ok(report)
     }
 
+    /// Whether the config file on disk differs from the text the daemon last read or wrote,
+    /// i.e. whether a `save` would be refused with `FileChanged`. An unreadable file counts as
+    /// unchanged: the save reports that error itself.
+    pub fn file_changed_on_disk(&self) -> bool {
+        match read_optional(&self.path) {
+            Ok(on_disk) => on_disk != lock(&self.state).file_text,
+            Err(_) => false,
+        }
+    }
+
     /// Writes the desired settings to the config file, updating it in place.
     pub fn save(
         &self,

@@ -270,7 +270,7 @@ fn run_web(path: PathBuf, args: &WebArgs) -> Result<(), CliError> {
 /// Opens `url` in the default browser when there is a graphical session; failures are ignored
 /// (the URL is printed anyway).
 #[cfg(feature = "web")]
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     let graphical =
         std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
     if !graphical {

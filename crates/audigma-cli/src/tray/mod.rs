@@ -5,9 +5,12 @@
 
 pub mod model;
 
+#[cfg(all(target_os = "linux", feature = "web"))]
+mod configurator;
 #[cfg(target_os = "linux")]
 mod linux;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use audigma_engine::DaemonControlHandle;
@@ -15,6 +18,7 @@ use audigma_settings::SystrayMode;
 
 use crate::error::CliError;
 use crate::ipc::Instance;
+use crate::live_config::DaemonConfig;
 
 pub use model::{MenuEntry, TrayAction, TrayModel};
 
@@ -24,8 +28,18 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(15);
 /// Minimum spacing between tray refreshes.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Runs a menu action against the daemon. Called on a worker thread, never on the tray's own.
-pub(crate) fn perform(control: &DaemonControlHandle, action: TrayAction) {
+/// What menu actions act on.
+#[derive(Clone)]
+pub(crate) struct TrayContext {
+    pub control: DaemonControlHandle,
+    pub config: Arc<DaemonConfig>,
+    #[cfg(all(target_os = "linux", feature = "web"))]
+    pub configurator: Arc<configurator::Configurator>,
+}
+
+/// Runs a menu action. Called on a worker thread, never on the tray's own.
+pub(crate) fn perform(ctx: &TrayContext, action: TrayAction) {
+    let control = &ctx.control;
     let result = match action {
         TrayAction::Pause => control.pause_and_wait(ACTION_TIMEOUT),
         TrayAction::Resume => control.resume_and_wait(ACTION_TIMEOUT),
@@ -41,6 +55,19 @@ pub(crate) fn perform(control: &DaemonControlHandle, action: TrayAction) {
             control.stop();
             Ok(())
         }
+        // The editor logs its own failure.
+        TrayAction::Configure => {
+            #[cfg(all(target_os = "linux", feature = "web"))]
+            ctx.configurator.open();
+            Ok(())
+        }
+        TrayAction::SaveConfig => save(ctx, false),
+        TrayAction::OverwriteConfig => save(ctx, true),
+        TrayAction::ReloadConfig => ctx
+            .config
+            .apply(crate::live_config::ApplySource::File, false)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
     };
     if let Err(e) = result {
         tracing::warn!(
@@ -51,6 +78,13 @@ pub(crate) fn perform(control: &DaemonControlHandle, action: TrayAction) {
             "tray action failed"
         );
     }
+}
+
+fn save(ctx: &TrayContext, force: bool) -> Result<(), String> {
+    ctx.config
+        .save(None, None, force)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Keeps the tray alive; dropping it removes the icon.
@@ -69,11 +103,12 @@ pub fn start(
     mode: SystrayMode,
     instance: &Instance,
     control: &DaemonControlHandle,
+    config: &Arc<DaemonConfig>,
 ) -> Result<Option<TrayGuard>, CliError> {
     if mode == SystrayMode::Off {
         return Ok(None);
     }
-    start_platform(mode, instance, control)
+    start_platform(mode, instance, control, config)
 }
 
 #[cfg(target_os = "linux")]
@@ -81,8 +116,9 @@ fn start_platform(
     mode: SystrayMode,
     instance: &Instance,
     control: &DaemonControlHandle,
+    config: &Arc<DaemonConfig>,
 ) -> Result<Option<TrayGuard>, CliError> {
-    match linux::LinuxTray::start(mode, instance.name(), control) {
+    match linux::LinuxTray::start(mode, instance.name(), control, config) {
         Ok(inner) => {
             tracing::info!(
                 target: "audigma::daemon",
@@ -111,6 +147,7 @@ fn start_platform(
     mode: SystrayMode,
     _instance: &Instance,
     _control: &DaemonControlHandle,
+    _config: &Arc<DaemonConfig>,
 ) -> Result<Option<TrayGuard>, CliError> {
     if mode == SystrayMode::Required {
         return Err(CliError::Systray(

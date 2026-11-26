@@ -11,12 +11,16 @@ use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, StandardItem};
 
 use super::model::{MenuEntry, ScrollAccumulator, TrayModel, step_percent};
-use super::{REFRESH_INTERVAL, perform};
+use super::{REFRESH_INTERVAL, TrayContext, perform};
+use crate::live_config::DaemonConfig;
 
 struct DaemonTray {
     id: String,
     model: TrayModel,
     control: DaemonControlHandle,
+    ctx: TrayContext,
+    /// Whether the config file changed on disk; refreshed each time the menu opens.
+    file_changed: bool,
     /// False while no StatusNotifierWatcher (tray host) is reachable.
     host_available: Arc<AtomicBool>,
     scroll: ScrollAccumulator,
@@ -96,9 +100,14 @@ impl ksni::Tray for DaemonTray {
         true
     }
 
+    fn menu_about_to_show(&mut self) {
+        // A small file read, so it is cheap enough for the tray's executor.
+        self.file_changed = self.ctx.config.file_changed_on_disk();
+    }
+
     fn menu(&self) -> Vec<MenuItem<Self>> {
         self.model
-            .menu()
+            .menu(self.file_changed)
             .into_iter()
             .map(|entry| match entry {
                 MenuEntry::Status(text) => StandardItem {
@@ -116,9 +125,10 @@ impl ksni::Tray for DaemonTray {
                     label: label.to_string(),
                     enabled,
                     activate: Box::new(move |tray: &mut Self| {
-                        // pause/resume block for up to seconds: never on the tray's thread.
-                        let control = tray.control.clone();
-                        std::thread::spawn(move || perform(&control, action));
+                        // pause/resume and the editor start block for up to seconds: never
+                        // on the tray's thread.
+                        let ctx = tray.ctx.clone();
+                        std::thread::spawn(move || perform(&ctx, action));
                     }),
                     ..Default::default()
                 }
@@ -134,6 +144,8 @@ pub(super) struct LinuxTray {
     handle: Handle<DaemonTray>,
     stop: Arc<AtomicBool>,
     refresher: Option<JoinHandle<()>>,
+    #[cfg(feature = "web")]
+    configurator: Arc<super::configurator::Configurator>,
 }
 
 impl LinuxTray {
@@ -141,6 +153,7 @@ impl LinuxTray {
         mode: SystrayMode,
         instance: &str,
         control: &DaemonControlHandle,
+        config: &Arc<DaemonConfig>,
     ) -> Result<Self, String> {
         let model = TrayModel::from_telemetry(instance, &control.get_telemetry());
         let host_available = Arc::new(AtomicBool::new(true));
@@ -148,9 +161,18 @@ impl LinuxTray {
             id: format!("audigma-{instance}"),
             model,
             control: control.clone(),
+            file_changed: false,
+            ctx: TrayContext {
+                control: control.clone(),
+                config: Arc::clone(config),
+                #[cfg(feature = "web")]
+                configurator: Arc::new(super::configurator::Configurator::new(instance)),
+            },
             host_available: Arc::clone(&host_available),
             scroll: ScrollAccumulator::default(),
         };
+        #[cfg(feature = "web")]
+        let configurator = Arc::clone(&tray.ctx.configurator);
         // `auto` tolerates a missing watcher/host: the icon appears when one shows up later.
         // `required` fails on a missing watcher or host.
         let handle = tray
@@ -174,6 +196,8 @@ impl LinuxTray {
             handle,
             stop,
             refresher: Some(refresher),
+            #[cfg(feature = "web")]
+            configurator,
         })
     }
 }
@@ -208,6 +232,8 @@ fn refresh_loop(
 
 impl Drop for LinuxTray {
     fn drop(&mut self) {
+        #[cfg(feature = "web")]
+        self.configurator.close();
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.refresher.take() {
             t.thread().unpark();

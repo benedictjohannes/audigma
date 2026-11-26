@@ -2,7 +2,7 @@
 //! protocol (`Design.md` §7 `[runtime] systray`).
 
 use audigma_dsp::DsdBitRateHz;
-use audigma_engine::{DaemonOutputFormat, DaemonState, DaemonTelemetry, PauseReason};
+use audigma_engine::{ConfigState, DaemonOutputFormat, DaemonState, DaemonTelemetry, PauseReason};
 
 /// An action the user can trigger from the tray menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +12,14 @@ pub enum TrayAction {
     Mute,
     Unmute,
     Stop,
+    /// Open the web configurator on the running configuration.
+    Configure,
+    /// Write the running configuration to the daemon's config file.
+    SaveConfig,
+    /// Write the running configuration over a config file that changed on disk.
+    OverwriteConfig,
+    /// Apply the config file that changed on disk, replacing the running configuration.
+    ReloadConfig,
 }
 
 /// One entry of the neutral tray menu.
@@ -44,6 +52,8 @@ pub struct TrayModel {
     /// Volume in whole percent (perceptual curve).
     pub volume_percent: u32,
     pub muted: bool,
+    /// The running configuration differs from the config file.
+    pub unsaved: bool,
 }
 
 /// One scroll-wheel notch in StatusNotifierItem `Scroll` delta units (Qt's angle-delta
@@ -97,6 +107,7 @@ impl TrayModel {
             volume_tenth_db: (t.volume_db * 10.0).round() as i32,
             volume_percent: t.volume_percent.round().clamp(0.0, 100.0) as u32,
             muted: t.is_muted,
+            unsaved: t.config_state == Some(ConfigState::Unsaved),
         }
     }
 
@@ -132,7 +143,8 @@ impl TrayModel {
             DaemonState::Recovering => "Recovering".to_string(),
             DaemonState::DeviceLost => "Device lost".to_string(),
         };
-        format!("{}: {body}", self.instance)
+        let unsaved = if self.unsaved { " - unsaved" } else { "" };
+        format!("{}: {body}{unsaved}", self.instance)
     }
 
     /// Input side of the status line: `DSD64` for DSD input, else the PCM rate.
@@ -166,8 +178,11 @@ impl TrayModel {
         }
     }
 
-    /// Menu: status line, Mute or Unmute, Pause or Resume (by state), Stop.
-    pub fn menu(&self) -> Vec<MenuEntry> {
+    /// Menu: status line, Mute or Unmute, Pause or Resume (by state), Stop, then *Configure (Web)*
+    /// and, while the running configuration is unsaved, *Save configuration*. When the config
+    /// file changed on disk (`file_changed`, checked when the menu opens) a save would be
+    /// refused, so the user chooses between overwriting the file and loading it instead.
+    pub fn menu(&self, file_changed: bool) -> Vec<MenuEntry> {
         let stopped = self.state == DaemonState::Stopped;
         let mute = if self.muted {
             MenuEntry::Action {
@@ -195,7 +210,7 @@ impl TrayModel {
                 enabled: !stopped,
             }
         };
-        vec![
+        let mut entries = vec![
             MenuEntry::Status(self.status_line()),
             MenuEntry::Separator,
             mute,
@@ -205,7 +220,36 @@ impl TrayModel {
                 action: TrayAction::Stop,
                 enabled: !stopped,
             },
-        ]
+        ];
+        // The web page is the live editor's only graphical frontend; a build without it
+        // has nothing to open.
+        if cfg!(feature = "web") {
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::Action {
+                label: "Configure (Web)…",
+                action: TrayAction::Configure,
+                enabled: !stopped,
+            });
+            if file_changed {
+                entries.push(MenuEntry::Action {
+                    label: "Config file changed on disk: overwrite it",
+                    action: TrayAction::OverwriteConfig,
+                    enabled: !stopped,
+                });
+                entries.push(MenuEntry::Action {
+                    label: "Config file changed on disk: load it",
+                    action: TrayAction::ReloadConfig,
+                    enabled: !stopped,
+                });
+            } else if self.unsaved {
+                entries.push(MenuEntry::Action {
+                    label: "Save configuration",
+                    action: TrayAction::SaveConfig,
+                    enabled: !stopped,
+                });
+            }
+        }
+        entries
     }
 }
 
@@ -236,6 +280,7 @@ mod tests {
             volume_tenth_db: -120,
             volume_percent: 85,
             muted: false,
+            unsaved: false,
         }
     }
 
@@ -297,7 +342,7 @@ mod tests {
     #[test]
     fn menu_offers_pause_while_running_and_resume_while_paused() {
         let m = running();
-        let menu = m.menu();
+        let menu = m.menu(false);
         assert_eq!(menu[0], MenuEntry::Status(m.status_line()));
         assert_eq!(menu[1], MenuEntry::Separator);
         assert_eq!(
@@ -328,7 +373,7 @@ mod tests {
         let mut p = running();
         p.state = DaemonState::Paused;
         assert_eq!(
-            p.menu()[3],
+            p.menu(false)[3],
             MenuEntry::Action {
                 label: "Resume",
                 action: TrayAction::Resume,
@@ -338,11 +383,67 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "web")]
+    fn menu_offers_configure_and_save_only_while_unsaved() {
+        let configure = MenuEntry::Action {
+            label: "Configure (Web)…",
+            action: TrayAction::Configure,
+            enabled: true,
+        };
+        let m = running();
+        assert_eq!(
+            m.menu(false)[5..],
+            [MenuEntry::Separator, configure.clone()]
+        );
+
+        let mut u = running();
+        u.unsaved = true;
+        assert_eq!(
+            u.status_line(),
+            "k17: Running - 96 kHz -> DSD256 - -12 dB (85%) - unsaved"
+        );
+        assert_eq!(
+            u.menu(false)[5..],
+            [
+                MenuEntry::Separator,
+                configure,
+                MenuEntry::Action {
+                    label: "Save configuration",
+                    action: TrayAction::SaveConfig,
+                    enabled: true
+                }
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "web")]
+    fn changed_file_replaces_save_with_overwrite_or_load() {
+        let mut m = running();
+        m.unsaved = true;
+        let labels: Vec<_> = m.menu(true)[5..]
+            .iter()
+            .filter_map(|e| match e {
+                MenuEntry::Action { action, .. } => Some(*action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                TrayAction::Configure,
+                TrayAction::OverwriteConfig,
+                TrayAction::ReloadConfig
+            ]
+        );
+    }
+
+    #[test]
     fn menu_offers_unmute_while_muted() {
         let mut m = running();
         m.muted = true;
         assert_eq!(
-            m.menu()[2],
+            m.menu(false)[2],
             MenuEntry::Action {
                 label: "Unmute",
                 action: TrayAction::Unmute,
@@ -355,7 +456,7 @@ mod tests {
     fn stopped_disables_actions() {
         let mut m = running();
         m.state = DaemonState::Stopped;
-        for e in m.menu() {
+        for e in m.menu(false) {
             if let MenuEntry::Action { enabled, .. } = e {
                 assert!(!enabled);
             }
