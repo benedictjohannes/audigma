@@ -23,6 +23,12 @@
     "job_status": {
       "$ref": "#/$defs/JobStatus"
     },
+    "live_applied": {
+      "$ref": "#/$defs/LiveApplied"
+    },
+    "live_preview": {
+      "$ref": "#/$defs/ApplyReportView"
+    },
     "preview": {
       "$ref": "#/$defs/PreviewResponse"
     },
@@ -51,6 +57,8 @@
     "guided",
     "save",
     "preview",
+    "live_preview",
+    "live_applied",
     "error"
   ],
   "$defs": {
@@ -254,6 +262,120 @@
         "path"
       ]
     },
+    "ApplyReportView": {
+      "type": "object",
+      "properties": {
+        "applied": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApplyTier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "changes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChangeView"
+          }
+        },
+        "deferred": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "pending_restart": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "dry_run",
+        "changes",
+        "applied",
+        "deferred",
+        "pending_restart",
+        "revision"
+      ]
+    },
+    "ApplyTier": {
+      "type": "string",
+      "enum": [
+        "none",
+        "live",
+        "rebuild",
+        "session",
+        "restart"
+      ]
+    },
+    "AutoLast": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "report": {
+              "$ref": "#/$defs/ApplyReportView"
+            },
+            "state": {
+              "type": "string",
+              "const": "applied"
+            }
+          },
+          "required": [
+            "state",
+            "report"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/ApiError"
+            },
+            "state": {
+              "type": "string",
+              "const": "skipped"
+            }
+          },
+          "required": [
+            "state",
+            "error"
+          ]
+        }
+      ]
+    },
+    "AutoView": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "last": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AutoLast"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "last"
+      ]
+    },
     "BenchmarkResult": {
       "type": "object",
       "properties": {
@@ -368,6 +490,43 @@
         "message"
       ]
     },
+    "ChangeView": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "new": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "old": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tier": {
+          "$ref": "#/$defs/ApplyTier"
+        }
+      },
+      "required": [
+        "key",
+        "tier",
+        "old",
+        "new"
+      ]
+    },
     "ChoiceView": {
       "type": "object",
       "properties": {
@@ -447,6 +606,86 @@
             "$ref": "#/$defs/ConfigScalar"
           }
         }
+      ]
+    },
+    "ConflictRowView": {
+      "type": "object",
+      "properties": {
+        "base": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "changed_by": {
+          "$ref": "#/$defs/Side"
+        },
+        "key": {
+          "type": "string"
+        },
+        "mine": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "theirs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tier": {
+          "$ref": "#/$defs/ApplyTier"
+        }
+      },
+      "required": [
+        "key",
+        "tier",
+        "changed_by",
+        "base",
+        "theirs",
+        "mine"
+      ]
+    },
+    "ConflictView": {
+      "type": "object",
+      "properties": {
+        "merge": {
+          "$ref": "#/$defs/PreviewView"
+        },
+        "overwrite": {
+          "$ref": "#/$defs/PreviewView"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConflictRowView"
+          }
+        }
+      },
+      "required": [
+        "revision",
+        "rows",
+        "merge",
+        "overwrite"
       ]
     },
     "DeviceCapabilities": {
@@ -632,6 +871,16 @@
             "$ref": "#/$defs/Issue"
           }
         },
+        "live": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LiveView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "loaded_from": {
           "type": [
             "string",
@@ -683,7 +932,8 @@
         "issues",
         "findings",
         "device_check",
-        "validation"
+        "validation",
+        "live"
       ]
     },
     "Gates": {
@@ -960,6 +1210,103 @@
         "last"
       ]
     },
+    "LiveApplied": {
+      "type": "object",
+      "properties": {
+        "draft": {
+          "$ref": "#/$defs/DraftView"
+        },
+        "report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApplyReportView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "saved": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SavedView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "report",
+        "saved",
+        "draft"
+      ]
+    },
+    "LiveView": {
+      "type": "object",
+      "properties": {
+        "auto": {
+          "$ref": "#/$defs/AutoView"
+        },
+        "conflict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConflictView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "file_issue": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "held": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChangeView"
+          }
+        },
+        "pending_restart": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "unapplied": {
+          "type": "boolean"
+        },
+        "unsaved": {
+          "type": "boolean"
+        },
+        "unsaved_keys": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChangeView"
+          }
+        }
+      },
+      "required": [
+        "revision",
+        "unsaved",
+        "unsaved_keys",
+        "file_issue",
+        "pending_restart",
+        "conflict",
+        "auto",
+        "held",
+        "unapplied"
+      ]
+    },
     "MixerControlReport": {
       "type": "object",
       "properties": {
@@ -1150,6 +1497,35 @@
         "filename"
       ]
     },
+    "PreviewView": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApiError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApplyReportView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "report",
+        "error"
+      ]
+    },
     "SaveResponse": {
       "type": "object",
       "properties": {
@@ -1183,12 +1559,42 @@
         "next"
       ]
     },
+    "SavedView": {
+      "type": "object",
+      "properties": {
+        "backup": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "unchanged": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "unchanged",
+        "backup"
+      ]
+    },
     "Severity": {
       "type": "string",
       "enum": [
         "error",
         "warning",
         "info"
+      ]
+    },
+    "Side": {
+      "type": "string",
+      "enum": [
+        "mine",
+        "theirs",
+        "both"
       ]
     },
     "Stage": {

@@ -1,6 +1,9 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ApplyPage } from "./components/Apply";
+import { AutoApply } from "./components/AutoApply";
 import { Form } from "./components/Form";
 import { GuidedStep } from "./components/Guided";
+import { LiveStrip } from "./components/LiveStrip";
 import { FormNavbar, GuidedNavbar, WelcomeHeader } from "./components/Navbar";
 import { Review } from "./components/Review";
 import { Commands, downloadCommands, type SaveOptions, SavePage } from "./components/Save";
@@ -10,6 +13,7 @@ import type {
   DraftView,
   GuidedResponse,
   GuidedState,
+  LiveApplied,
   MetaBundle,
   SaveResponse,
   UseCase,
@@ -18,6 +22,7 @@ import { useBenchmark } from "./lib/bench";
 import { Catalog, flatten, type Mode, modeForUseCase, type Values } from "./lib/catalog";
 import { ApiFailure, api, followJob } from "./lib/client";
 import { downloadText } from "./lib/download";
+import { unsavedTitle } from "./lib/live";
 import { usePage } from "./lib/route";
 import { applyTheme, currentTheme, storeTheme, type Theme } from "./lib/theme";
 
@@ -35,7 +40,10 @@ export function App() {
   const [draft, setDraft] = useState<DraftView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [stopped, setStopped] = useState(false);
-  const [page, goto] = usePage();
+  const [hashPage, goto] = usePage();
+  // Attached to a running daemon: Apply replaces Save, and `#/save` leads to it.
+  const live = draft?.live ?? null;
+  const page = live && hashPage === "save" ? "apply" : hashPage;
   const [mode, setMode] = useState<Mode>("all");
   const [showHidden, setShowHidden] = useState(false);
   const [search, setSearch] = useState("");
@@ -58,6 +66,9 @@ export function App() {
   const [saved, setSaved] = useState<SaveResponse | null>(null);
   const [downloaded, setDownloaded] = useState<string | null>(null);
   const [cleanSig, setCleanSig] = useState<string | null>(null);
+  const [applied, setApplied] = useState<LiveApplied | null>(null);
+  // An edit (which auto-apply sends on) or a toggle is in flight.
+  const [applying, setApplying] = useState(false);
   const [useCaseDialog, setUseCaseDialog] = useState(false);
   const [loadDialog, setLoadDialog] = useState(false);
 
@@ -100,10 +111,30 @@ export function App() {
   }, [fail]);
   const { bench, start, cancel } = useBenchmark(refresh);
 
+  // Live: one session serves every tab, so another tab (or an earlier visit) may have changed
+  // the draft. Coming back to the page shows what the session holds now, unless an edit of
+  // this page is on its way (its answer is newer than a fetch started before it).
+  const sending = useRef(false);
+  sending.current = applying;
+  const isLive = live !== null;
+  useEffect(() => {
+    if (!isLive) return;
+    const back = () => {
+      if (document.visibilityState === "visible" && !sending.current) refresh();
+    };
+    window.addEventListener("focus", back);
+    document.addEventListener("visibilitychange", back);
+    return () => {
+      window.removeEventListener("focus", back);
+      document.removeEventListener("visibilitychange", back);
+    };
+  }, [isLive, refresh]);
+
   /** Sends one change; the response replaces the draft view. A refusal shows on its key. */
   const edit = useCallback(
     async (s: Values, unset: string[]): Promise<boolean> => {
       const keys = [...Object.keys(s), ...unset];
+      setApplying(true);
       try {
         const d = await api.edit({ set: s, unset });
         setDraft(d);
@@ -117,6 +148,8 @@ export function App() {
           setFieldErrors((m) => ({ ...m, [e.path ?? keys[0] ?? ""]: e.message }));
         } else fail(e);
         return false;
+      } finally {
+        setApplying(false);
       }
     },
     [fail],
@@ -130,16 +163,63 @@ export function App() {
 
   // Changes that were neither saved nor downloaded.
   const sig = draft ? JSON.stringify(draft.values) : "";
-  const dirty = (draft?.touched.length ?? 0) > 0 && sig !== cleanSig;
+  const dirty = live ? live.unapplied : (draft?.touched.length ?? 0) > 0 && sig !== cleanSig;
   const quit = async () => {
-    if (dirty && !window.confirm("Quit without saving or downloading? Your changes will be lost."))
-      return;
+    const lost = live
+      ? "Quit without applying? Your unapplied changes will be lost; what you applied keeps running."
+      : "Quit without saving or downloading? Your changes will be lost.";
+    if (dirty && !window.confirm(lost)) return;
     try {
       await api.quit();
     } catch (e) {
       if (!(e instanceof ApiFailure && e.status === 0)) return fail(e);
     }
     setStopped(true);
+  };
+
+  /** The answer to an apply or a resolution: the page now shows what runs. */
+  const onApplied = (r: LiveApplied) => {
+    setDraft(r.draft);
+    setApplied(r);
+    setFieldErrors({});
+    setCleanSig(JSON.stringify(r.draft.values));
+    setError(null);
+    if (r.saved) setStopped(true);
+  };
+
+  /** Live: sends an explicit apply (or apply and save); a refusal shows as a conflict or error. */
+  const runApply = (call: () => Promise<LiveApplied>, then?: () => void) => {
+    void (async () => {
+      setApplying(true);
+      try {
+        onApplied(await call());
+        then?.();
+      } catch (e) {
+        if (e instanceof ApiFailure && e.status === 409) refresh();
+        else fail(e);
+      } finally {
+        setApplying(false);
+      }
+    })();
+  };
+
+  /** Live: with auto-apply on and nothing left to apply, Save writes the file and closes. */
+  const save = () => {
+    if (!live) return goto("save");
+    if (!live.auto.enabled || live.unapplied) return goto("apply");
+    runApply(api.applySave, () => goto("apply"));
+  };
+
+  const toggleAuto = async (enabled: boolean) => {
+    setApplying(true);
+    try {
+      setDraft(await api.setAuto(enabled));
+      setError(null);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setApplying(false);
+    }
   };
 
   const issues = draft?.issues ?? [];
@@ -303,7 +383,7 @@ export function App() {
     nav = (
       <FormNavbar
         {...common}
-        showView={page !== "review" && page !== "save"}
+        showView={page !== "review" && page !== "save" && page !== "apply"}
         useCase={draft?.use_case ?? null}
         onUseCase={setUseCase}
         mode={mode}
@@ -316,7 +396,32 @@ export function App() {
         warnings={warnings}
         onSummary={jumpToFirst}
         onReview={() => goto("review")}
-        onSave={() => goto("save")}
+        onSave={save}
+        live={live !== null}
+        auto={live?.auto.enabled ?? false}
+        unsaved={live?.unsaved ? unsavedTitle(live) : null}
+        liveControls={
+          live && (
+            <AutoApply
+              enabled={live.auto.enabled}
+              busy={applying}
+              disabled={stopped}
+              onToggle={(v) => void toggleAuto(v)}
+            />
+          )
+        }
+        strip={
+          live && (
+            <LiveStrip
+              live={live}
+              onApplyPage={page === "apply"}
+              disabled={stopped || applying || locked !== null}
+              onApplyHeld={() => runApply(api.apply)}
+              onResolve={() => goto("apply")}
+              onDetails={() => goto("apply")}
+            />
+          )
+        }
         onDownload={() => void download()}
         onLoad={() => setLoadDialog(true)}
         canDownload={errors === 0}
@@ -391,9 +496,20 @@ export function App() {
                   setBanner(false);
                   goto("form");
                 }}
-                onSave={() => goto("save")}
+                onSave={save}
                 banner={banner}
                 locked={locked !== null}
+              />
+            ) : page === "apply" ? (
+              <ApplyPage
+                draft={draft}
+                hasErrors={errors > 0}
+                stopped={stopped}
+                locked={locked !== null}
+                last={applied}
+                onApplied={onApplied}
+                onRefresh={refresh}
+                onFailure={fail}
               />
             ) : page === "save" ? (
               <SavePage
@@ -414,7 +530,15 @@ export function App() {
             ) : (
               <>
                 <p className="px-1 text-muted">
-                  Editing <code className="font-mono">{draft.path}</code>
+                  Editing{" "}
+                  {live ? (
+                    <>
+                      the running configuration (file{" "}
+                      <code className="font-mono">{draft.path}</code>, revision {live.revision})
+                    </>
+                  ) : (
+                    <code className="font-mono">{draft.path}</code>
+                  )}
                   {draft.is_new ? " (new file)" : ""}
                   {draft.loaded_from ? ` (loaded from ${draft.loaded_from})` : ""}
                 </p>
@@ -433,7 +557,8 @@ export function App() {
                   edit={edit}
                   refresh={refresh}
                   onReview={() => goto("review")}
-                  onSave={() => goto("save")}
+                  onSave={save}
+                  live={live !== null}
                   reveal={reveal}
                 />
               </>

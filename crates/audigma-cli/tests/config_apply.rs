@@ -3,9 +3,8 @@
 //! restart request, a rebuild request is answered like `prepare_current` does.
 
 use audigma_cli::ipc::{ControlClient, ControlServer, Instance, IpcRequest, IpcResponse};
-use audigma_cli::live_config::{
-    ApplyReport, ApplySource, ConfigDocument, ConfigError, DaemonConfig, build_id,
-};
+use audigma_cli::live_config::{ApplySource, DaemonConfig, build_id};
+use audigma_configurator::live::{ApplyReport, ConfigDocument, ConfigError};
 use audigma_engine::{ConfigState, DaemonControlHandle, DaemonOutputFormat, DaemonState};
 use audigma_settings::{ApplyTier, Settings};
 use std::path::PathBuf;
@@ -300,12 +299,22 @@ fn save_writes_the_running_settings_unless_the_file_changed() {
     )
     .unwrap();
     assert_eq!(status(&f).config_state, Some(ConfigState::Unsaved));
+    // The document names the key, with the file's value and the running one.
+    let doc = get(&f);
+    assert_eq!(doc.file.state(), ConfigState::Unsaved);
+    let [change] = doc.file.unsaved() else {
+        panic!("{:?}", doc.file)
+    };
+    assert_eq!(change.key, "gain.preamp_db");
+    assert_eq!(change.new, Some(toml::Value::Float(-2.5)));
 
     save(&f, false).unwrap();
     let text = std::fs::read_to_string(&f.path).unwrap();
     assert!(text.contains("preamp_db = -2.5"), "{text}");
     assert!(text.contains("device = \"hw:0\""), "{text}");
     assert_eq!(status(&f).config_state, Some(ConfigState::Saved));
+    assert!(get(&f).file.unsaved().is_empty());
+    assert_eq!(get(&f).file.state(), ConfigState::Saved);
 
     // A hand edit after the save: the next save is refused, unless forced.
     std::fs::write(&f.path, format!("{text}# my note\n")).unwrap();

@@ -874,3 +874,304 @@ fn golden_guided_rates_with_results_and_unsupported_tiers() {
     enter(&mut app); // continue
     golden("guided_rate", &screen(&app, 80, 24));
 }
+
+// ---- live editing (`configure tui --live`) ----------------------------------------------------
+
+mod common;
+
+use std::sync::Arc;
+
+use audigma_configurator::live::{ConfigError, FileComparison};
+use audigma_configurator::tui::help_lines;
+use common::FakeDaemon;
+
+fn live_app() -> (Arc<FakeDaemon>, App) {
+    let daemon = FakeDaemon::new();
+    let app = App::open_live(daemon.clone(), "default").unwrap();
+    (daemon, app)
+}
+
+/// Types `text` into the input popup of `path`.
+fn type_value(app: &mut App, path: &str, text: &str) {
+    focus(app, path);
+    enter(app);
+    for c in text.chars() {
+        key(app, KeyCode::Char(c));
+    }
+    enter(app);
+    assert!(app.popup.is_none(), "{path}: {:?}", app.popup);
+}
+
+fn running_toml(daemon: &FakeDaemon) -> String {
+    toml::to_string(&daemon.running().0).unwrap()
+}
+
+/// Someone else sets the preamp to -1 and the log level to debug; then I set the preamp to -3,
+/// which auto-apply sends at a stale revision.
+fn conflicted_app() -> (Arc<FakeDaemon>, App) {
+    let (daemon, mut app) = live_app();
+    daemon.others_apply("\n[gain]\npreamp_db = -1.0\n\n[logging]\nlevel = \"debug\"\n");
+    type_value(&mut app, "gain.preamp_db", "-3.0");
+    (daemon, app)
+}
+
+fn help_text(app: &App) -> String {
+    help_lines(app, 60, None)
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_live_edit_is_applied_at_once_and_a_session_edit_is_held_until_apply() {
+    let (daemon, mut app) = live_app();
+    assert_eq!(app.screen, Screen::Form);
+
+    type_value(&mut app, "gain.preamp_db", "-2.0");
+    assert_eq!(daemon.running().1, 2);
+    assert!(running_toml(&daemon).contains("preamp_db = -2.0"));
+    assert!(screen(&app, 80, 24).contains("Applied (applies live, revision 2): gain.preamp_db"));
+
+    // `output.buffer_ms` reopens the devices: it stays in the draft.
+    type_value(&mut app, "output.buffer_ms", "40");
+    assert_eq!(daemon.running().1, 2, "a held change is not sent");
+    assert_eq!(app.live_held().len(), 1);
+    let shown = screen(&app, 80, 24);
+    assert!(
+        shown.contains("A applies · 1 change wait (devices reopened): output.buffer_ms"),
+        "{shown}"
+    );
+    assert!(shown.contains("»"), "the held key is marked in the list");
+
+    // Quitting would lose it.
+    press(&mut app, "q");
+    assert_eq!(app.popup, Some(Popup::ConfirmQuit));
+    press(&mut app, "n");
+    assert!(!app.quit);
+
+    press(&mut app, "A");
+    assert_eq!(app.screen, Screen::Apply);
+    assert!(screen(&app, 80, 24).contains("output.buffer_ms"));
+    enter(&mut app);
+    assert!(running_toml(&daemon).contains("buffer_ms = 40"));
+    assert_eq!(daemon.running().1, 3);
+    assert!(app.live_held().is_empty());
+    assert_eq!(app.screen, Screen::Apply, "Apply keeps the page open");
+
+    press(&mut app, "q");
+    assert!(app.quit, "nothing is unapplied any more");
+}
+
+#[test]
+fn quitting_after_everything_was_applied_does_not_ask() {
+    let (_daemon, mut app) = live_app();
+    type_value(&mut app, "gain.preamp_db", "-2.0");
+    press(&mut app, "q");
+    assert!(app.quit);
+    assert!(app.popup.is_none());
+}
+
+#[test]
+fn a_refused_edit_is_shown_and_sent_again_with_the_next_one() {
+    let (daemon, mut app) = live_app();
+    *daemon.refuse.lock().unwrap() = Some(ConfigError::Unreachable("no answer".into()));
+    type_value(&mut app, "gain.preamp_db", "-2.0");
+    assert_eq!(daemon.running().1, 1);
+    assert!(
+        screen(&app, 80, 24).contains("Not applied: cannot reach the daemon: no answer"),
+        "{}",
+        screen(&app, 80, 24)
+    );
+    assert!(app.live_unapplied());
+    press(&mut app, "q");
+    assert_eq!(app.popup, Some(Popup::ConfirmQuit), "the draft is kept");
+    press(&mut app, "n");
+
+    *daemon.refuse.lock().unwrap() = None;
+    type_value(&mut app, "input.dsd.gain_db", "-1.5");
+    assert_eq!(daemon.running().1, 2);
+    let doc = running_toml(&daemon);
+    assert!(
+        doc.contains("preamp_db = -2.0") && doc.contains("gain_db = -1.5"),
+        "{doc}"
+    );
+    assert!(!app.live_unapplied());
+}
+
+#[test]
+fn auto_apply_can_be_switched_off_and_on_again() {
+    let (daemon, mut app) = live_app();
+    press(&mut app, "t");
+    assert!(screen(&app, 80, 24).contains("auto-apply off"));
+    type_value(&mut app, "gain.preamp_db", "-2.0");
+    assert_eq!(daemon.running().1, 1, "nothing is sent with auto-apply off");
+    assert!(screen(&app, 80, 24).contains("auto-apply off · unapplied"));
+    press(&mut app, "q");
+    assert_eq!(app.popup, Some(Popup::ConfirmQuit));
+    press(&mut app, "n");
+
+    press(&mut app, "t");
+    assert_eq!(
+        daemon.running().1,
+        2,
+        "turning it on applies what is pending"
+    );
+    assert!(screen(&app, 80, 24).contains("auto-apply on"));
+}
+
+#[test]
+fn save_writes_the_file_at_once_only_when_nothing_is_unapplied() {
+    let (daemon, mut app) = live_app();
+    press(&mut app, "s");
+    assert!(app.quit);
+    assert_eq!(*daemon.saves.lock().unwrap(), vec![1]);
+    assert!(app.live_saved().is_some());
+
+    let (daemon, mut app) = live_app();
+    type_value(&mut app, "output.buffer_ms", "40");
+    press(&mut app, "s");
+    assert_eq!(app.screen, Screen::Apply);
+    assert!(!app.quit && daemon.saves.lock().unwrap().is_empty());
+    press(&mut app, "s"); // Apply & Save
+    assert!(app.quit);
+    assert!(running_toml(&daemon).contains("buffer_ms = 40"));
+    assert_eq!(*daemon.saves.lock().unwrap(), vec![2]);
+}
+
+#[test]
+fn a_stale_revision_pauses_auto_apply_until_it_is_resolved_with_merge() {
+    let (daemon, mut app) = conflicted_app();
+    assert_eq!(daemon.running().1, 2, "nothing of mine was applied");
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("c resolves"), "{shown}");
+
+    press(&mut app, "c");
+    assert_eq!(app.screen, Screen::Conflict);
+    golden("live_conflict", &screen(&app, 80, 24));
+
+    press(&mut app, "m");
+    assert_eq!(app.screen, Screen::Form);
+    let doc = running_toml(&daemon);
+    assert!(doc.contains("preamp_db = -3.0"), "mine wins a shared key");
+    assert!(doc.contains("level = \"debug\""), "theirs is kept");
+    assert!(!app.live_unapplied());
+    assert!(app.live.as_ref().unwrap().conflict.is_none());
+}
+
+#[test]
+fn overwrite_reverts_what_the_others_changed_and_discard_drops_my_changes() {
+    let (daemon, mut app) = conflicted_app();
+    press(&mut app, "c");
+    press(&mut app, "o");
+    let doc = running_toml(&daemon);
+    assert!(doc.contains("preamp_db = -3.0"));
+    assert!(!doc.contains("debug"), "their log level is reverted");
+
+    let (daemon, mut app) = conflicted_app();
+    press(&mut app, "c");
+    press(&mut app, "d");
+    assert_eq!(daemon.running().1, 2, "discard applies nothing");
+    assert_eq!(
+        app.resolved_value("gain.preamp_db"),
+        Some(&serde_json::json!(-1.0)),
+        "the draft is the running document again"
+    );
+    assert!(!app.live_unapplied());
+}
+
+#[test]
+fn a_conflict_can_be_left_and_found_again_and_the_picker_selects_with_enter() {
+    let (daemon, mut app) = conflicted_app();
+    press(&mut app, "c");
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.screen, Screen::Form);
+    press(&mut app, "A"); // Apply goes to the conflict while there is one
+    assert_eq!(app.screen, Screen::Conflict);
+    key(&mut app, KeyCode::Down);
+    enter(&mut app); // Overwrite
+    assert!(running_toml(&daemon).contains("preamp_db = -3.0"));
+    assert!(!running_toml(&daemon).contains("debug"));
+}
+
+#[test]
+fn validating_is_off_while_editing_a_running_daemon() {
+    let (_daemon, mut app) = live_app();
+    press(&mut app, "r");
+    assert_eq!(app.screen, Screen::Review);
+    assert!(key(&mut app, KeyCode::Char('b')).is_empty());
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Validating is off"))
+    );
+    assert!(screen(&app, 80, 24).contains("off while editing a running daemon"));
+}
+
+#[test]
+fn the_help_pane_says_how_a_key_takes_effect() {
+    let (_daemon, mut app) = live_app();
+    focus(&mut app, "gain.preamp_db");
+    assert!(help_text(&app).contains("Applies: applies live"));
+    focus(&mut app, "output.buffer_ms");
+    assert!(help_text(&app).contains("Applies: devices reopened"));
+    focus(&mut app, "runtime.systray");
+    assert!(help_text(&app).contains("needs restart"));
+}
+
+#[test]
+fn golden_live_form_with_a_held_change() {
+    let (_daemon, mut app) = live_app();
+    type_value(&mut app, "gain.preamp_db", "-2.0");
+    type_value(&mut app, "output.buffer_ms", "40");
+    golden("live_form_held", &screen(&app, 80, 24));
+}
+
+#[test]
+fn golden_live_apply_page() {
+    let (_daemon, mut app) = live_app();
+    type_value(&mut app, "gain.preamp_db", "-2.0");
+    type_value(&mut app, "output.buffer_ms", "40");
+    press(&mut app, "A");
+    golden("live_apply", &screen(&app, 80, 24));
+}
+
+#[test]
+fn the_review_page_lists_what_the_config_file_lacks_and_follows_a_save_elsewhere() {
+    let (daemon, mut app) = live_app();
+    type_value(&mut app, "gain.preamp_db", "-2.0");
+    assert!(screen(&app, 80, 24).contains("unsaved (1)"));
+    press(&mut app, "r");
+    let shown = screen(&app, 80, 40);
+    assert!(shown.contains("Not in the config file (1)"), "{shown}");
+    assert!(shown.contains("gain.preamp_db: 0.0 → -2.0"), "{shown}");
+    assert!(shown.contains("Edited in this session (1)"), "{shown}");
+    golden("live_review", &shown);
+
+    // `audigma config save` from elsewhere does not change the revision; opening Review asks.
+    daemon.saved_elsewhere();
+    key(&mut app, KeyCode::Esc);
+    press(&mut app, "r");
+    let shown = screen(&app, 80, 40);
+    assert!(shown.contains("Not in the config file (0)"), "{shown}");
+    assert!(shown.contains("Edited in this session (1)"), "{shown}");
+    assert!(screen(&app, 80, 24).contains("rev 2 · saved"));
+}
+
+#[test]
+fn a_missing_config_file_says_so_instead_of_listing_keys() {
+    let (daemon, mut app) = live_app();
+    *daemon.file_override.lock().unwrap() = Some(FileComparison::Missing);
+    press(&mut app, "r");
+    let shown = screen(&app, 80, 40);
+    assert!(
+        shown.contains("No config file yet: saving creates it."),
+        "{shown}"
+    );
+    assert!(!shown.contains("Not in the config file ("), "{shown}");
+}

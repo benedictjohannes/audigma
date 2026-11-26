@@ -1,0 +1,24 @@
+ audigma configure  live: default · rev 2 · unsaved (1) · auto-apply on
+┌ Settings ──────────────────────────┐┌ Help ──────────────────────────────────┐
+│ node_name           (auto)         ││Applies: devices reopened               │
+│ sample_format       s16le          ││                                        │
+│ rate_hz             (auto)         ││Output buffer length in milliseconds.   │
+│ channels            2              ││                                        │
+│ channel_positions   (auto)         ││For alsa, the device buffer length      │
+│ rate_mode           dynamic        ││(minimum 5). For pipewire, it sizes the │
+│ allowed_rates       [44100, 48000,…││output queue.                           │
+│ allow_dsd           true           ││                                        │
+│ buffer_ms           20             ││The PipeWire queue never holds less     │
+│ quantum_frames      512            ││than one graph quantum (quantum_frames) │
+│ dsd                                ││plus one processing tile of 256 frames  │
+│   dsd.max_intermed… (auto)         ││(~29 ms at the default 1024-frame       │
+│   dsd.gain_db       0.0            ││quantum in the 44.1 kHz family, ~17 ms  │
+│▾ Output                            ││at 512), so values below that have no   │
+│*backend             alsa           ││further effect. PipeWire's own graph    │
+│*device              hw:0           ││adds about 1.5 quanta on top.           │
+│ reserve_device      (auto)         ││                                        │
+│»buffer_ms           40             ││A larger buffer tolerates scheduling    │
+└────────────────────────────────────┘└──────────────────────────── ] more ────┘
+ A applies · 1 change wait (devices reopened): output.buffer_ms
+
+ Enter edit  Del reset  a assist  t auto  A apply  s save  r review  q quit

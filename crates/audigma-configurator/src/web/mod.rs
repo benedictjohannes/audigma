@@ -12,6 +12,7 @@
 pub mod api;
 mod http;
 pub mod jobs;
+pub mod live;
 pub mod session;
 
 use std::io::Read;
@@ -28,6 +29,7 @@ pub use http::{Body, Request, Response};
 pub use session::{PreviewResponse, SaveResponse, Session};
 
 use crate::assist::benchmark::{self, BenchmarkHandle, BenchmarkRequest};
+use crate::live::{ConfigError, LiveLink};
 use jobs::Job;
 
 /// The side effects the server needs: probing the machine and running benchmarks. The real
@@ -58,14 +60,20 @@ impl Backend for SystemBackend {
 pub enum EndReason {
     /// The configuration was written.
     Saved(SaveResponse),
+    /// A live configurator applied the draft to the daemon and saved its config file.
+    AppliedAndSaved(crate::live::SaveOutcome),
     Quit,
     Idle,
+    /// A live session's daemon stopped answering.
+    DaemonGone,
 }
 
 pub struct ServeOptions {
     pub bind: SocketAddr,
     /// Stop after this long without a request or a running benchmark.
     pub idle_timeout: Option<Duration>,
+    /// How often a live session asks its daemon whether it is still there.
+    pub liveness: Duration,
 }
 
 impl Default for ServeOptions {
@@ -73,6 +81,7 @@ impl Default for ServeOptions {
         Self {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             idle_timeout: Some(Duration::from_secs(30 * 60)),
+            liveness: Duration::from_secs(5),
         }
     }
 }
@@ -150,6 +159,7 @@ impl Server {
         let addr = listener.local_addr()?;
         let token = random_token()?;
         let meta = crate::schema::meta_json();
+        let link = session.live_link();
         let shared = Arc::new(Shared {
             session: Arc::new(Mutex::new(session)),
             backend,
@@ -163,6 +173,12 @@ impl Server {
             last_activity: Mutex::new(Instant::now()),
         });
         let sh = Arc::clone(&shared);
+        if let Some(link) = link {
+            let (watch_sh, every) = (Arc::clone(&shared), opts.liveness);
+            std::thread::Builder::new()
+                .name("audigma-web-live".into())
+                .spawn(move || watch_daemon(&link, &watch_sh, every))?;
+        }
         let idle = opts.idle_timeout;
         let accept = std::thread::Builder::new()
             .name("audigma-web".into())
@@ -239,6 +255,35 @@ fn accept_loop(listener: &TcpListener, sh: &Arc<Shared>, idle: Option<Duration>)
     let deadline = Instant::now() + Duration::from_secs(5);
     while sh.session().busy && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Consecutive unanswered checks after which a live session's daemon counts as gone.
+const DAEMON_MISSES: u32 = 3;
+
+/// Asks the daemon behind a live session for its configuration every `every` and ends the
+/// server once it has not answered [`DAEMON_MISSES`] times in a row. An editor that outlives
+/// its daemon could only show errors, and with no idle timeout nothing else would end it.
+/// Answers of any other kind (a refused request) prove the daemon is there.
+fn watch_daemon(link: &Arc<dyn LiveLink>, sh: &Arc<Shared>, every: Duration) {
+    let mut misses = 0;
+    loop {
+        let due = Instant::now() + every;
+        while Instant::now() < due && !sh.shutdown.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if sh.shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        match link.get() {
+            Err(ConfigError::Unreachable(_) | ConfigError::BuildMismatch) => misses += 1,
+            _ => misses = 0,
+        }
+        if misses >= DAEMON_MISSES {
+            sh.finish(EndReason::DaemonGone);
+            sh.shutdown.store(true, Ordering::Relaxed);
+            return;
+        }
     }
 }
 

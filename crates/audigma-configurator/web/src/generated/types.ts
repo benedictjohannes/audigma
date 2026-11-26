@@ -207,11 +207,14 @@ why: string
 
 
 export type UseCase = ("interactive-desktop" | "headless-appliance" | "offline-conversion")
+export type Resolution = ("merge" | "overwrite" | "discard")
 export type CommentLevel = ("none" | "brief" | "full")
 
 export interface ApiRequests {
 draft_edit: DraftEdit
 guided_answer: GuidedAnswer
+live_auto: AutoRequest
+live_resolve: ResolveRequest
 load: LoadRequest
 save: SaveRequest
 }
@@ -224,6 +227,13 @@ use_case?: (UseCase | null)
 }
 export interface GuidedAnswer {
 key: string
+}
+export interface AutoRequest {
+enabled: boolean
+}
+export interface ResolveRequest {
+action: Resolution
+save?: boolean
 }
 export interface LoadRequest {
 name?: (string | null)
@@ -247,6 +257,14 @@ message: string
 state: "failed"
 })
 export type Severity = ("error" | "warning" | "info")
+export type AutoLast = ({
+report: ApplyReportView
+state: "applied"
+} | {
+error: ApiError
+state: "skipped"
+})
+export type Side = ("mine" | "theirs" | "both")
 export type Tier = ("optimal" | "capable" | "constrained")
 export type GuidedNext = ("step" | "probed" | "benchmark" | "review" | "form_offline")
 export type TierView = ({
@@ -300,6 +318,8 @@ guided_state: GuidedState
 job_event: JobEvent
 job_started: JobStarted
 job_status: JobStatus
+live_applied: LiveApplied
+live_preview: ApplyReportView
 preview: PreviewResponse
 probe_alsa: AlsaProbeResponse
 probe_pipewire: PipeWireProbeResponse
@@ -313,6 +333,7 @@ findings: CapabilityFinding[]
 guided_active: boolean
 is_new: boolean
 issues: Issue[]
+live: (LiveView | null)
 loaded_from: (string | null)
 path: string
 touched: string[]
@@ -329,6 +350,57 @@ export interface Issue {
 error: boolean
 message: string
 path: (string | null)
+}
+export interface LiveView {
+auto: AutoView
+conflict: (ConflictView | null)
+file_issue: (string | null)
+held: ChangeView[]
+pending_restart: string[]
+revision: number
+unapplied: boolean
+unsaved: boolean
+unsaved_keys: ChangeView[]
+}
+export interface AutoView {
+enabled: boolean
+last: (AutoLast | null)
+}
+export interface ApplyReportView {
+applied: (ApplyTier | null)
+changes: ChangeView[]
+deferred: boolean
+dry_run: boolean
+pending_restart: string[]
+revision: number
+}
+export interface ChangeView {
+key: string
+new: (ConfigValue | null)
+old: (ConfigValue | null)
+tier: ApplyTier
+}
+export interface ApiError {
+error: string
+path: (string | null)
+}
+export interface ConflictView {
+merge: PreviewView
+overwrite: PreviewView
+revision: number
+rows: ConflictRowView[]
+}
+export interface PreviewView {
+error: (ApiError | null)
+report: (ApplyReportView | null)
+}
+export interface ConflictRowView {
+base: (ConfigValue | null)
+changed_by: Side
+key: string
+mine: (ConfigValue | null)
+theirs: (ConfigValue | null)
+tier: ApplyTier
 }
 export interface ValidationView {
 result: BenchmarkResult
@@ -360,10 +432,6 @@ throughput: boolean
 }
 export interface ValueTree {
 [k: string]: ConfigValue | ValueTree
-}
-export interface ApiError {
-error: string
-path: (string | null)
 }
 export interface GuidedResponse {
 benchmark_id: (number | null)
@@ -414,6 +482,16 @@ done: boolean
 id: number
 kind: JobKind
 last: (JobEvent | null)
+}
+export interface LiveApplied {
+draft: DraftView
+report: (ApplyReportView | null)
+saved: (SavedView | null)
+}
+export interface SavedView {
+backup: (string | null)
+path: string
+unchanged: boolean
 }
 export interface PreviewResponse {
 existing: (string | null)

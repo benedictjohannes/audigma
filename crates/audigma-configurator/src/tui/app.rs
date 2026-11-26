@@ -19,6 +19,10 @@ use crate::guided::{DiscoveryNext, Guided, Outcome, StepKind, StepView};
 use crate::writer::text::{option_text, show_value};
 use crate::writer::{CommentLevel, SaveReport, WriteOptions, save};
 
+mod live;
+
+pub use live::{Last, LiveState, effect, key_list, report_effect};
+
 /// Work the runner has to do for the app.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -38,6 +42,10 @@ pub enum Screen {
     Form,
     Review,
     Save,
+    /// Live editing: the dry run of the draft and Apply / Apply & Save.
+    Apply,
+    /// Live editing: the running configuration changed under the draft.
+    Conflict,
 }
 
 /// Which commands the form shows keys for.
@@ -227,6 +235,8 @@ pub struct App {
     resolved: BTreeMap<String, Value>,
     /// Values the draft sets explicitly.
     set: BTreeMap<String, Value>,
+    /// Attached to a running daemon (`configure tui --live`).
+    pub live: Option<Box<LiveState>>,
 }
 
 fn flatten(prefix: &str, t: &toml::Table, out: &mut BTreeMap<String, Value>) {
@@ -258,11 +268,16 @@ fn is_bool_field(f: &Field) -> bool {
 impl App {
     /// Opens the form on `existing` (the target's current text) or a new file when `None`.
     pub fn new(path: &Path, existing: Option<&str>) -> Result<Self, LoadError> {
-        let catalog = Catalog::load().expect("the metadata catalog is valid");
         let draft = match existing {
             Some(text) => Draft::from_file_text(path, text)?,
             None => Draft::empty(),
         };
+        Ok(Self::with_draft(path, draft, existing.is_none()))
+    }
+
+    /// The form on `draft`; `is_new` starts on the start screen.
+    fn with_draft(path: &Path, draft: Draft, is_new: bool) -> Self {
+        let catalog = Catalog::load().expect("the metadata catalog is valid");
         let folded = catalog
             .sections()
             .into_iter()
@@ -273,12 +288,8 @@ impl App {
             catalog,
             draft,
             path: path.to_path_buf(),
-            is_new: existing.is_none(),
-            screen: if existing.is_none() {
-                Screen::Start
-            } else {
-                Screen::Form
-            },
+            is_new,
+            screen: if is_new { Screen::Start } else { Screen::Form },
             popup: None,
             use_case: None,
             mode: Mode::All,
@@ -308,9 +319,10 @@ impl App {
             quit: false,
             resolved: BTreeMap::new(),
             set: BTreeMap::new(),
+            live: None,
         };
         app.refresh();
-        Ok(app)
+        app
     }
 
     /// Reads `path` (a missing file is a new one) and opens the form on it.
@@ -500,6 +512,7 @@ impl App {
             }
         }
         self.refresh();
+        self.live_edited();
         self.clamp();
     }
 
@@ -508,6 +521,7 @@ impl App {
             self.notice = Some(format!("{path}: {e}"));
         }
         self.refresh();
+        self.live_edited();
         self.clamp();
     }
 
@@ -933,6 +947,14 @@ impl App {
             Screen::Form => self.form_key(key),
             Screen::Review => self.review_key(key),
             Screen::Save => self.save_key(key),
+            Screen::Apply => {
+                self.apply_key(key);
+                Vec::new()
+            }
+            Screen::Conflict => {
+                self.conflict_key(key);
+                Vec::new()
+            }
         }
     }
 
@@ -941,7 +963,12 @@ impl App {
         if matches!(self.bench, Bench::Running { .. }) || self.discovering() {
             effects.push(Effect::CancelBenchmark);
         }
-        if self.dirty() && !self.saved() {
+        let loses_work = if self.live.is_some() {
+            self.live_unapplied()
+        } else {
+            self.dirty() && !self.saved()
+        };
+        if loses_work {
             self.popup = Some(Popup::ConfirmQuit);
         } else {
             self.quit = true;
@@ -1015,6 +1042,7 @@ impl App {
             }
             KeyCode::Char(']') => self.help_scroll = self.help_scroll.saturating_add(3),
             KeyCode::Char('[') => self.help_scroll = self.help_scroll.saturating_sub(3),
+            code if self.live_form_key(code) => {}
             KeyCode::Char('a') => return self.open_assist(),
             KeyCode::Char('u') => {
                 let sel = self
@@ -1032,6 +1060,7 @@ impl App {
                 self.clamp();
             }
             KeyCode::Char('r') | KeyCode::F(2) => {
+                self.live_sync();
                 self.screen = Screen::Review;
                 self.review_scroll = 0;
             }
@@ -1070,6 +1099,10 @@ impl App {
                     return vec![Effect::Probe];
                 }
             }
+            KeyCode::Char('b') if self.live.is_some() => {
+                self.notice =
+                    Some("Validating is off while editing a running daemon: it would compete with the audio.".into());
+            }
             KeyCode::Char('b') => {
                 if self.draft.has_errors() {
                     self.notice = Some("Fix the errors before validating.".into());
@@ -1089,6 +1122,7 @@ impl App {
                     return vec![Effect::CancelBenchmark];
                 }
             }
+            KeyCode::Char('s') | KeyCode::Enter if self.live.is_some() => self.open_apply(),
             KeyCode::Char('s') | KeyCode::Enter => {
                 if self.draft.has_errors() {
                     self.notice = Some("Fix the errors before saving.".into());
@@ -1335,6 +1369,7 @@ impl App {
         self.draft.set(path, &value).map_err(|e| e.to_string())?;
         self.refresh();
         self.clamp();
+        self.live_edited();
         Ok(())
     }
 }

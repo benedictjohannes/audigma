@@ -135,6 +135,15 @@ export interface FormNavbarProps {
   onSummary: () => void;
   onReview: () => void;
   onSave: () => void;
+  /** Attached to a running daemon: Apply replaces Save unless auto-apply is on. */
+  live: boolean;
+  auto: boolean;
+  /** Auto-apply's switch and status (live only). */
+  liveControls?: ReactNode;
+  /** Why the running configuration differs from the config file; null when it matches (live only). */
+  unsaved: string | null;
+  /** The live status strip, under the navbar rows. */
+  strip?: ReactNode;
   onDownload: () => void;
   onLoad: () => void;
   canDownload: boolean;
@@ -200,7 +209,15 @@ export function FormNavbar(p: FormNavbarProps) {
     </div>
   );
   return (
-    <Shell width="max-w-6xl" sub={p.showView ? view : undefined}>
+    <Shell
+      width="max-w-6xl"
+      sub={
+        <>
+          {p.showView && view}
+          {p.strip}
+        </>
+      }
+    >
       <h1 className="mr-2 text-base font-semibold">Audigma</h1>
       {p.showView && (
         <button
@@ -231,8 +248,17 @@ export function FormNavbar(p: FormNavbarProps) {
         <Btn onClick={p.onReview} disabled={p.disabled}>
           Review
         </Btn>
+        {p.liveControls}
         <Btn primary onClick={p.onSave} disabled={p.disabled}>
-          Save
+          {p.live && !p.auto ? "Apply" : "Save"}
+          {p.live && p.auto && p.unsaved !== null && (
+            <span
+              role="img"
+              aria-label={p.unsaved}
+              title={p.unsaved}
+              className="ml-1 inline-block h-2 w-2 rounded-full bg-white/90"
+            />
+          )}
         </Btn>
         <Btn
           onClick={p.onDownload}

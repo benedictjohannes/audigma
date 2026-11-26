@@ -14,6 +14,8 @@ use crate::assist::capability::Severity;
 use crate::writer::CommentLevel;
 use crate::writer::text::{option_text, show_value};
 
+mod live;
+
 pub const MIN_WIDTH: u16 = 80;
 pub const MIN_HEIGHT: u16 = 24;
 
@@ -44,6 +46,8 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::Form => draw_form(f, app, area),
         Screen::Review => draw_review(f, app, area),
         Screen::Save => draw_save(f, app, area),
+        Screen::Apply => live::draw_apply(f, app, area),
+        Screen::Conflict => live::draw_conflict(f, app, area),
     }
     if let Some(p) = &app.popup {
         draw_popup(f, app, p, area);
@@ -78,6 +82,9 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 fn header(app: &App) -> Line<'static> {
+    if let Some(l) = app.live.as_deref() {
+        return live::header(app, l);
+    }
     let file = if app.is_new {
         "new file"
     } else {
@@ -395,6 +402,7 @@ fn draw_form(f: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(0),
+        Constraint::Length(u16::from(app.is_live())),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
@@ -403,10 +411,15 @@ fn draw_form(f: &mut Frame, app: &App, area: Rect) {
     let cols = Layout::horizontal([Constraint::Length(38), Constraint::Min(0)]).split(rows[1]);
     draw_list(f, app, cols[0]);
     draw_help(f, app, cols[1]);
-    status_line(f, app, rows[2]);
+    live::strip(f, app, rows[2]);
+    status_line(f, app, rows[3]);
     f.render_widget(
-        hints("Enter edit  Del reset  a assist  u use case  m mode  * hidden  r review  q quit"),
-        rows[3],
+        hints(if app.is_live() {
+            "Enter edit  Del reset  a assist  t auto  A apply  s save  r review  q quit"
+        } else {
+            "Enter edit  Del reset  a assist  u use case  m mode  * hidden  r review  q quit"
+        }),
+        rows[4],
     );
 }
 
@@ -430,6 +443,8 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
     let top = (app.cursor + 1).saturating_sub(h);
     let issues = app.issues();
     let findings = app.capability_findings();
+    let held: std::collections::BTreeSet<String> =
+        app.live_held().into_iter().map(|c| c.key).collect();
     let w = usize::from(inner.width);
     let mut lines = Vec::new();
     for (i, row) in rows.iter().enumerate().skip(top).take(h) {
@@ -472,6 +487,8 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
                     ('!', ERR)
                 } else if warn {
                     ('~', WARN)
+                } else if held.contains(path) {
+                    ('»', WARN)
                 } else if app.is_required(fd) && app.set_value(path).is_none() {
                     ('?', Style::new().fg(Color::Magenta))
                 } else if app.set_value(path).is_some() {
@@ -562,6 +579,10 @@ pub fn help_lines(app: &App, width: u16, option: Option<usize>) -> Vec<Line<'sta
     let Some(fd) = app.focused_field() else {
         return out;
     };
+    if let Some(line) = live::applies_line(app, fd.apply) {
+        out.push(line);
+        out.push(Line::default());
+    }
     out.extend(field_text(fd, width));
     // Options: the one the picker is on, else the one in effect.
     let current = app.resolved_value(&fd.path).and_then(option_text);
@@ -700,15 +721,26 @@ fn draw_popup(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
             );
         }
         Popup::ConfirmQuit => {
-            let r = centered(area, 46, 5);
+            let r = centered(area, if app.is_live() { 70 } else { 46 }, 5);
             f.render_widget(Clear, r);
             let b = Block::default().borders(Borders::ALL).title(" Quit ");
             let inner = b.inner(r);
             f.render_widget(b, r);
             f.render_widget(
                 Paragraph::new(vec![
-                    Line::from("Discard the unsaved changes?"),
-                    Line::styled("y / Enter discard · any other key stays", DIM),
+                    Line::from(if app.is_live() {
+                        "Changes that are not applied will be lost."
+                    } else {
+                        "Discard the unsaved changes?"
+                    }),
+                    Line::styled(
+                        if app.is_live() {
+                            "Applied changes keep running. y / Enter quit · any other key stays"
+                        } else {
+                            "y / Enter discard · any other key stays"
+                        },
+                        DIM,
+                    ),
                 ]),
                 inner,
             );
@@ -884,6 +916,7 @@ fn draw_review(f: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(0),
+        Constraint::Length(u16::from(app.is_live())),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
@@ -957,7 +990,11 @@ fn draw_review(f: &mut Frame, app: &App, area: Rect) {
     let stale = app.bench_is_stale();
     match &app.bench {
         Bench::Idle => lines.push(Line::styled(
-            "  press b to benchmark exactly this configuration",
+            if app.is_live() {
+                "  off while editing a running daemon: it would compete with the audio"
+            } else {
+                "  press b to benchmark exactly this configuration"
+            },
             DIM,
         )),
         Bench::Running { stage, fraction } => {
@@ -999,9 +1036,21 @@ fn draw_review(f: &mut Frame, app: &App, area: Rect) {
     }
 
     lines.push(Line::default());
+    if let Some(live) = app.live.as_deref() {
+        lines.extend(live::unsaved_section(&live.info().file, w));
+        lines.push(Line::default());
+    }
     let touched: Vec<&String> = app.draft.touched().iter().collect();
     lines.push(Line::styled(
-        format!("Changed keys ({})", touched.len()),
+        format!(
+            "{} ({})",
+            if app.is_live() {
+                "Edited in this session"
+            } else {
+                "Changed keys"
+            },
+            touched.len()
+        ),
         BOLD,
     ));
     for p in &touched {
@@ -1024,10 +1073,15 @@ fn draw_review(f: &mut Frame, app: &App, area: Rect) {
             r,
         );
     }
-    status_line(f, app, rows[2]);
+    live::strip(f, app, rows[2]);
+    status_line(f, app, rows[3]);
     f.render_widget(
-        hints("f form · p probe · b validate · g go to error · s save · ↑↓ scroll"),
-        rows[3],
+        hints(if app.is_live() {
+            "f form · p probe · g go to error · s apply · ↑↓ scroll"
+        } else {
+            "f form · p probe · b validate · g go to error · s save · ↑↓ scroll"
+        }),
+        rows[4],
     );
 }
 

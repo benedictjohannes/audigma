@@ -1,0 +1,40 @@
+ audigma configure  live: default · rev 2 · unsaved (1) · auto-apply on
+┌ Review ──────────────────────────────────────────────────────────────────────┐
+│Problems                                                                      │
+│  none                                                                        │
+│                                                                              │
+│Device check                                                                  │
+│  press p to detect devices and check the configuration                       │
+│                                                                              │
+│Validate on this machine (an estimate)                                        │
+│  off while editing a running daemon: it would compete with the audio         │
+│                                                                              │
+│Not in the config file (1)                                                    │
+│  gain.preamp_db: 0.0 → -2.0                                                  │
+│                                                                              │
+│Edited in this session (1)                                                    │
+│  gain.preamp_db = -2.0                                                       │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ Applied (applies live, revision 2): gain.preamp_db
+
+ f form · p probe · g go to error · s apply · ↑↓ scroll

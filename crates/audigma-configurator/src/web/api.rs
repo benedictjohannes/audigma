@@ -23,6 +23,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::http::{Request, Response};
 use super::jobs::{self, Job, JobKind};
+use super::live::{
+    self, ApplyReportView, AutoRequest, LiveApplied, LiveError, ResolveRequest, SavedView,
+};
 use super::session::{
     ApiError, DraftEdit, DraftView, GuidedNext, GuidedState, LoadRequest, PreviewResponse,
     SaveRequest, SaveResponse, Session,
@@ -32,6 +35,7 @@ use crate::assist::capability::CapabilityFinding;
 use crate::assist::probe::ProbeReport;
 use crate::draft::Issue;
 use crate::guided::Outcome;
+use crate::live::{Applied, ConfigError};
 
 /// The page `GET /` serves: the built single-file app, or the fallback page (see `build.rs`).
 const INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
@@ -86,11 +90,15 @@ fn conflict(e: ApiError) -> Response {
     json_err(409, &e)
 }
 
+fn parse_required<T: DeserializeOwned>(req: &Request) -> Result<T, Response> {
+    serde_json::from_slice(&req.body).map_err(|e| bad(format!("invalid JSON body: {e}")))
+}
+
 fn parse<T: DeserializeOwned + Default>(req: &Request) -> Result<T, Response> {
     if req.body.iter().all(u8::is_ascii_whitespace) {
         return Ok(T::default());
     }
-    serde_json::from_slice(&req.body).map_err(|e| bad(format!("invalid JSON body: {e}")))
+    parse_required(req)
 }
 
 fn ok<T: Serialize>(v: &T) -> Response {
@@ -151,6 +159,8 @@ pub struct ApiRequests {
     pub guided_answer: GuidedAnswer,
     pub save: SaveRequest,
     pub load: LoadRequest,
+    pub live_resolve: ResolveRequest,
+    pub live_auto: AutoRequest,
 }
 
 /// Every response body the API gives, plus the benchmark event stream: the source of
@@ -168,13 +178,31 @@ pub struct ApiResponses {
     pub guided: GuidedResponse,
     pub save: SaveResponse,
     pub preview: PreviewResponse,
+    pub live_preview: ApplyReportView,
+    pub live_applied: LiveApplied,
     pub error: ApiError,
 }
+
+/// What a page request without the access token shows.
+const NEEDS_LINK_HTML: &str = "<!doctype html><meta charset=\"utf-8\">\
+    <title>Audigma configurator</title>\
+    <body style=\"font-family:sans-serif;max-width:40em;margin:3em auto;padding:0 1em\">\
+    <h1>This page needs its access link</h1>\
+    <p>The configurator hands out a private link when it starts; this address was opened \
+    without it (a bookmark, or a tab restored after the browser restarted).</p>\
+    <p>Use the link the configurator printed when it started, or run <code>audigma configure web</code> \
+    (add <code>--live</code> for a running daemon) and use the link it prints.</p>";
 
 /// Handles one request. Never panics on bad input: every failure is a JSON error body.
 pub fn handle(sh: &Arc<Shared>, req: &Request) -> Response {
     sh.touch();
     if !token_matches(sh, req) {
+        // A browser that lost its cookie (a restored tab, a bookmark) gets words, not JSON.
+        if req.method == "GET" && !req.path.starts_with("/api/") {
+            let mut page = Response::html(NEEDS_LINK_HTML);
+            page.status = 401;
+            return page;
+        }
         return json_err(
             401,
             &ApiError::new("missing or wrong token; open the URL audigma printed"),
@@ -216,7 +244,11 @@ fn route(sh: &Arc<Shared>, req: &Request) -> Response {
     match (m, segs.as_slice()) {
         ("GET", [""]) => Response::html(INDEX_HTML),
         ("GET", ["api", "meta"]) => ok(&sh.meta),
-        ("GET", ["api", "draft"]) => ok(&sh.session().draft_view()),
+        ("GET", ["api", "draft"]) => {
+            let mut s = sh.session();
+            s.live_sync();
+            ok(&s.draft_view())
+        }
         ("PUT", ["api", "draft"]) => put_draft(sh, req),
         ("POST", ["api", "validate"]) => {
             let s = sh.session();
@@ -244,6 +276,11 @@ fn route(sh: &Arc<Shared>, req: &Request) -> Response {
         ("POST", ["api", "load"]) => load(sh, req),
         ("POST", ["api", "save"]) => save(sh, req),
         ("POST", ["api", "preview"]) => preview(sh, req),
+        ("POST", ["api", "live", "preview"]) => live_preview(sh),
+        ("POST", ["api", "live", "resolve"]) => live_resolve(sh, req),
+        ("PUT", ["api", "live", "auto"]) => live_set_auto(sh, req),
+        ("POST", ["api", "apply"]) => live_apply(sh, false),
+        ("POST", ["api", "apply-save"]) => live_apply(sh, true),
         ("POST", ["api", "quit"]) => {
             sh.finish(EndReason::Quit);
             let mut r = Response::empty(202);
@@ -274,6 +311,11 @@ fn is_known(path: &str) -> bool {
             | "/api/load"
             | "/api/save"
             | "/api/preview"
+            | "/api/live/preview"
+            | "/api/live/resolve"
+            | "/api/live/auto"
+            | "/api/apply"
+            | "/api/apply-save"
             | "/api/quit"
     ) || p.starts_with("/api/probe/")
         || p.starts_with("/api/benchmark/")
@@ -296,9 +338,24 @@ fn put_draft(sh: &Shared, req: &Request) -> Response {
     };
     let mut s = sh.session();
     match s.edit(&edit) {
-        Ok(()) => ok(&s.draft_view()),
+        Ok(()) => {
+            s.live_auto();
+            ok(&s.draft_view())
+        }
         Err(e) if e.path.is_some() => json_err(422, &e),
         Err(e) => conflict(e),
+    }
+}
+
+fn live_set_auto(sh: &Shared, req: &Request) -> Response {
+    let body: AutoRequest = match parse_required(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let mut s = sh.session();
+    match s.set_auto(body.enabled) {
+        Ok(()) => ok(&s.draft_view()),
+        Err(e) => live_error(e),
     }
 }
 
@@ -342,11 +399,90 @@ fn start_job(sh: &Arc<Shared>, kind: JobKind, settings: Settings) -> u64 {
     id
 }
 
+/// Maps a daemon refusal to the status the page reacts to: 422 names a field, 502 means the
+/// daemon could not be asked.
+fn config_refusal(e: &ConfigError) -> Response {
+    let status = match e {
+        ConfigError::Invalid { .. } => 422,
+        ConfigError::Unreachable(_) => 502,
+        _ => 409,
+    };
+    json_err(status, &live::api_error(e))
+}
+
+/// A conflict is on the session (the page reads it from `GET /api/draft`), so its answer is
+/// only a 409.
+fn live_error(e: LiveError) -> Response {
+    match e {
+        LiveError::Conflict => conflict(ApiError::new(
+            "the running configuration changed since you loaded it; choose how to continue",
+        )),
+        LiveError::Refused(e) => config_refusal(&e),
+        LiveError::NotSaved(e) => json_err(
+            502,
+            &ApiError::new(format!("applied, but the file was not saved: {e}")),
+        ),
+    }
+}
+
+fn live_preview(sh: &Shared) -> Response {
+    let previewed = sh.session().live_preview();
+    match previewed {
+        Ok(report) => ok(&ApplyReportView::from(&report)),
+        Err(e) => live_error(e),
+    }
+}
+
+/// The answer to an apply or a resolution. A save ends the configurator (the same as saving a
+/// file does).
+fn live_applied(sh: &Shared, s: &Session, applied: Option<Applied>) -> Response {
+    let body = LiveApplied {
+        report: applied.as_ref().map(|a| (&a.report).into()),
+        saved: applied
+            .as_ref()
+            .and_then(|a| a.saved.as_ref())
+            .map(SavedView::from),
+        draft: s.draft_view(),
+    };
+    let mut response = ok(&body);
+    if let Some(saved) = applied.and_then(|a| a.saved) {
+        sh.finish(EndReason::AppliedAndSaved(saved));
+        response.then_shutdown = true;
+    }
+    response
+}
+
+fn live_apply(sh: &Shared, save: bool) -> Response {
+    let mut s = sh.session();
+    match s.live_apply(save) {
+        Ok(applied) => live_applied(sh, &s, Some(applied)),
+        Err(e) => live_error(e),
+    }
+}
+
+fn live_resolve(sh: &Shared, req: &Request) -> Response {
+    let body: ResolveRequest = match parse_required(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let mut s = sh.session();
+    match s.live_resolve(body.action, body.save) {
+        Ok(applied) => live_applied(sh, &s, applied),
+        Err(e) => live_error(e),
+    }
+}
+
 fn start_validation(sh: &Arc<Shared>) -> Response {
     let settings = {
         let s = sh.session();
         if s.busy {
             return conflict(ApiError::new("a benchmark is already running"));
+        }
+        if s.live.is_some() {
+            return conflict(ApiError::new(
+                "benchmarks are off while attached to a running daemon: they would compete with \
+                 its real-time threads for CPU",
+            ));
         }
         if s.draft.has_errors() {
             return json_err(

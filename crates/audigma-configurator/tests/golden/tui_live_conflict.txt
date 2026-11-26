@@ -1,0 +1,24 @@
+ audigma configure  live: default · rev 1 · saved · auto-apply on
+┌ The running configuration changed ───────────────────────────────────────────┐
+│Another configurator, audigma config apply or a signal applied changes (now   │
+│revision 2). Nothing of yours was applied. These keys differ:                 │
+│                                                                              │
+│Key                        When loaded   Running now   Mine          By       │
+│gain.preamp_db             0.0           -1.0          -3.0          both     │
+│logging.level              (unset)       debug         (unset)       theirs   │
+│                                                                              │
+│> Merge: running configuration plus my changes (mine wins a shared key)       │
+│    1 change; applies live.                                                   │
+│  Overwrite: apply my draft as it is; also reverts logging.level              │
+│    2 changes; applies live.                                                  │
+│  Discard my changes: reload the running configuration and drop what I changed│
+│                                                                              │
+│[ ] w  also save the config file after a merge or overwrite (closes)          │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+ ↑↓ Enter choose · m merge · o overwrite · d discard · w also save · Esc back

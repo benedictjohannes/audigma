@@ -26,6 +26,7 @@ import {
 } from "../lib/catalog";
 import { api } from "../lib/client";
 import { keyed } from "../lib/keys";
+import { TIER_CHIP, TIER_EFFECT, TIER_TONE } from "../lib/live";
 import { Markdown } from "./Markdown";
 import { Btn } from "./Navbar";
 import { Alert, Switch, Tag } from "./ui";
@@ -50,6 +51,8 @@ export interface FormProps {
   refresh: () => void;
   onReview: () => void;
   onSave: () => void;
+  /** Attached to a running daemon: each key shows how it takes effect, and Apply replaces Save. */
+  live: boolean;
   /** A section to open (guided setup ends on `[offline]`). */
   reveal?: string | null;
 }
@@ -628,6 +631,11 @@ function FieldRow(p: {
             {p.required && <Tag tone="danger">required</Tag>}
             {rec && <Tag tone="success">recommended: {showValue(rec.value)}</Tag>}
             {p.hidden && <Tag title={p.hidden}>hidden: {p.hidden}</Tag>}
+            {fp.live && f.apply && (
+              <Tag tone={TIER_TONE[f.apply]} title={TIER_EFFECT[f.apply]}>
+                {TIER_CHIP[f.apply]}
+              </Tag>
+            )}
             {(f.default !== null || f.default_text) && (
               <span className="text-xs text-muted">
                 default:{" "}
@@ -835,7 +843,7 @@ export function Form(fp: FormProps) {
       <div className="mt-6 flex flex-wrap justify-end gap-2">
         <Btn onClick={fp.onReview}>Review</Btn>
         <Btn primary onClick={fp.onSave}>
-          Save
+          {fp.live ? "Apply" : "Save"}
         </Btn>
       </div>
     </>

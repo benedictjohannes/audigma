@@ -17,9 +17,12 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
 use audigma_configurator::draft::Draft;
+use audigma_configurator::live::{
+    ApplyReport, ConfigDocument, ConfigError, FileComparison, SaveOutcome,
+};
 use audigma_configurator::writer::{self, CommentLevel, WriteOptions};
 use audigma_dsp::rates::PcmRateHz;
-use audigma_engine::{ConfigState, ConfigStatus, DaemonControlHandle, DaemonState, LivePipeline};
+use audigma_engine::{ConfigStatus, DaemonControlHandle, DaemonState, LivePipeline};
 use audigma_settings::{ApplyTier, Change, Settings, SettingsError};
 use serde::{Deserialize, Serialize};
 
@@ -42,80 +45,6 @@ pub enum ApplySource {
         base_revision: u64,
         build_id: String,
     },
-}
-
-/// Outcome of an apply (or of a dry run).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApplyReport {
-    pub dry_run: bool,
-    /// Every key the document changes, with its tier.
-    pub changes: Vec<Change>,
-    /// The mechanism used: the highest tier among the applied changes; `None` when nothing
-    /// that runs changed.
-    pub applied: Option<ApplyTier>,
-    /// The daemon is paused: the changes take effect on `resume`.
-    pub deferred: bool,
-    /// Keys whose new value waits for a restart.
-    pub pending_restart: Vec<String>,
-    /// Revision of the desired settings after the apply.
-    pub revision: u64,
-}
-
-/// The desired settings, for an editor to load.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConfigDocument {
-    pub desired_toml: String,
-    pub revision: u64,
-    pub config_path: PathBuf,
-    pub config_state: ConfigState,
-    pub pending_restart: Vec<String>,
-    pub build_id: String,
-}
-
-/// Outcome of a save.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SaveOutcome {
-    pub path: PathBuf,
-    /// The file already held the desired settings; nothing was written.
-    pub unchanged: bool,
-    pub backup: Option<PathBuf>,
-    pub revision: u64,
-}
-
-/// Why an apply or save did not happen. Nothing changed in any of these cases.
-#[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ConfigError {
-    #[error("invalid configuration{}: {message}", path.as_ref().map(|p| format!(" at `{p}`")).unwrap_or_default())]
-    Invalid {
-        path: Option<String>,
-        message: String,
-    },
-    #[error(
-        "the running configuration changed since it was loaded (now revision {revision}); reload it and retry"
-    )]
-    Conflict { revision: u64, desired_toml: String },
-    #[error("the daemon runs a different audigma build; restart it or use its tray")]
-    BuildMismatch,
-    #[error(
-        "{} changed on disk since the daemon read or wrote it; run `audigma config apply` to load it, or save with --force to overwrite it",
-        path.display()
-    )]
-    FileChanged { path: PathBuf },
-    #[error("{0}")]
-    Failed(String),
-}
-
-impl From<SettingsError> for ConfigError {
-    fn from(e: SettingsError) -> Self {
-        ConfigError::Invalid {
-            path: e.path().map(str::to_string),
-            message: match e {
-                SettingsError::Validation { message, .. } => message.to_string(),
-                other => other.to_string(),
-            },
-        }
-    }
 }
 
 /// Identity of this executable, so a live editor of another build is refused: a hash of the
@@ -254,7 +183,7 @@ impl DaemonConfig {
                 .map_err(|e| ConfigError::Failed(e.to_string()))?,
             revision: state.revision,
             config_path: self.path.clone(),
-            config_state: self.config_state(&state),
+            file: file_comparison(&state),
             pending_restart: self.pending_restart(&state),
             build_id: build_id().to_string(),
         })
@@ -507,19 +436,6 @@ impl DaemonConfig {
         PcmRateHz::new(self.control.get_telemetry().input_rate_hz).unwrap_or(PcmRateHz::PCM_48000)
     }
 
-    fn config_state(&self, state: &State) -> ConfigState {
-        let saved = state
-            .file_text
-            .as_deref()
-            .and_then(|t| Settings::from_toml_str(t).ok())
-            .is_some_and(|file| file.diff(&state.desired).is_empty());
-        if saved {
-            ConfigState::Saved
-        } else {
-            ConfigState::Unsaved
-        }
-    }
-
     fn pending_restart(&self, state: &State) -> Vec<String> {
         keys(
             &state
@@ -532,9 +448,25 @@ impl DaemonConfig {
         let state = lock(&self.state);
         self.control.set_config_status(ConfigStatus {
             revision: state.revision,
-            state: self.config_state(&state),
+            state: file_comparison(&state).state(),
             pending_restart: self.pending_restart(&state),
         });
+    }
+}
+
+/// The config file as the daemon last read or wrote it, against the desired settings. The same
+/// text `save` guards with, so the list and the `FileChanged` refusal agree.
+fn file_comparison(state: &State) -> FileComparison {
+    match state.file_text.as_deref() {
+        None => FileComparison::Missing,
+        Some(text) => match Settings::from_toml_str(text) {
+            Ok(file) => FileComparison::Differs {
+                unsaved: file.diff(&state.desired),
+            },
+            Err(e) => FileComparison::Unusable {
+                reason: e.to_string(),
+            },
+        },
     }
 }
 
@@ -590,4 +522,54 @@ fn lookup<'a>(table: &'a toml::Table, path: &str) -> Option<&'a toml::Value> {
         cur = cur.get(part)?.as_table()?;
     }
     cur.get(leaf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audigma_engine::ConfigState;
+
+    const FILE: &str = "schema_version = 1\n\n[output]\nbackend = \"alsa\"\ndevice = \"hw:0\"\n\n\
+                        [target]\nformat = \"pcm\"\npcm_rate_hz = 192000\n";
+
+    fn state(file_text: Option<&str>, desired: &str) -> State {
+        let desired = Settings::from_toml_str(desired).unwrap();
+        State {
+            effective: desired.clone(),
+            desired,
+            revision: 1,
+            file_text: file_text.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_file_is_compared_as_the_daemon_last_read_it() {
+        let running = format!("{FILE}\n[gain]\npreamp_db = -3.0\n");
+        match file_comparison(&state(Some(FILE), &running)) {
+            FileComparison::Differs { unsaved } => {
+                assert_eq!(keys(&unsaved), ["gain.preamp_db"]);
+                assert_eq!(unsaved[0].new, Some(toml::Value::Float(-3.0)));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            file_comparison(&state(Some(FILE), FILE)).state(),
+            ConfigState::Saved
+        );
+    }
+
+    #[test]
+    fn a_missing_or_invalid_file_is_unsaved_without_keys() {
+        let missing = file_comparison(&state(None, FILE));
+        assert_eq!(missing, FileComparison::Missing);
+        let invalid = file_comparison(&state(Some("schema_version = ["), FILE));
+        assert!(
+            matches!(invalid, FileComparison::Unusable { .. }),
+            "{invalid:?}"
+        );
+        for c in [missing, invalid] {
+            assert_eq!(c.state(), ConfigState::Unsaved);
+            assert!(c.unsaved().is_empty() && c.issue().is_some());
+        }
+    }
 }

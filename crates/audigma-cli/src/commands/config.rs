@@ -12,7 +12,8 @@ use super::control::resolve_target;
 use super::{InstanceArgs, resolve_config_path};
 use crate::error::CliError;
 use crate::ipc::{ControlClient, Instance, IpcError, IpcRequest, IpcResponse};
-use crate::live_config::{ApplyReport, ApplySource};
+use crate::live_config::ApplySource;
+use audigma_configurator::live::ApplyReport;
 
 #[derive(Args, Debug)]
 pub struct ConfigArgs {

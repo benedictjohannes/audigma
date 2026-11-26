@@ -12,9 +12,8 @@
 //!
 //! The server runs on an independent I/O thread and talks to audio threads via atomics and mutexes.
 
-use crate::live_config::{
-    ApplyReport, ApplySource, ConfigDocument, ConfigError, DaemonConfig, SaveOutcome,
-};
+use crate::live_config::{ApplySource, DaemonConfig};
+use audigma_configurator::live::{ApplyReport, ConfigDocument, ConfigError, SaveOutcome};
 use audigma_engine::DaemonControlHandle;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -24,8 +23,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use thiserror::Error;
 
+mod link;
 #[cfg(unix)]
 mod platform;
+
+pub use link::IpcLink;
 
 pub use platform::InstanceLock;
 

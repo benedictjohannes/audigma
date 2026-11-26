@@ -303,6 +303,11 @@ fn every_request_needs_the_token() {
     assert_eq!(q.status, 401);
     let page = raw(t.addr, "GET", "/", &[], "");
     assert_eq!(page.status, 401);
+    assert!(
+        page.body.contains("needs its access link"),
+        "a browser without the cookie is told what to do: {}",
+        page.body
+    );
     let ok = t.get("/api/meta");
     assert_eq!(ok.status, 200);
     assert!(ok.json()["sections"].is_array() || ok.json().is_object());

@@ -8,6 +8,12 @@
     "guided_answer": {
       "$ref": "#/$defs/GuidedAnswer"
     },
+    "live_auto": {
+      "$ref": "#/$defs/AutoRequest"
+    },
+    "live_resolve": {
+      "$ref": "#/$defs/ResolveRequest"
+    },
     "load": {
       "$ref": "#/$defs/LoadRequest"
     },
@@ -19,9 +25,23 @@
     "draft_edit",
     "guided_answer",
     "save",
-    "load"
+    "load",
+    "live_resolve",
+    "live_auto"
   ],
   "$defs": {
+    "AutoRequest": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "enabled"
+      ]
+    },
     "CommentLevel": {
       "type": "string",
       "enum": [
@@ -116,6 +136,30 @@
       },
       "required": [
         "text"
+      ]
+    },
+    "Resolution": {
+      "type": "string",
+      "enum": [
+        "merge",
+        "overwrite",
+        "discard"
+      ]
+    },
+    "ResolveRequest": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/Resolution"
+        },
+        "save": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action"
       ]
     },
     "SaveRequest": {

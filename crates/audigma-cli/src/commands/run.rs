@@ -374,7 +374,14 @@ pub fn run_run(args: RunArgs) -> Result<(), CliError> {
         // rebuild requested before it is already covered.
         control.take_rebuild_request();
         config.finish_pending(Ok(()));
-        let result = run_session(&settings, &config, &placement, &control, &instance, &mut held_input);
+        let result = run_session(
+            &settings,
+            &config,
+            &placement,
+            &control,
+            &instance,
+            &mut held_input,
+        );
         if result.is_err() {
             held_input = None;
         }
@@ -474,9 +481,10 @@ struct HeldInput {
 /// Whether a sink registered with `held` can serve a session of `new`: only a session-tier
 /// `[input]` change (backend, node name, rates, buffers, DSD limit) needs a new registration.
 fn sink_reusable(held: &Settings, new: &Settings) -> bool {
-    !held.diff(new).iter().any(|c| {
-        c.tier == audigma_settings::ApplyTier::Session && c.key.starts_with("input.")
-    })
+    !held
+        .diff(new)
+        .iter()
+        .any(|c| c.tier == audigma_settings::ApplyTier::Session && c.key.starts_with("input."))
 }
 
 /// Runs one pipeline session (devices, PipeWire sink, DSP workers, feed loop) until the daemon
@@ -531,7 +539,8 @@ fn run_session(
             input_rate.get(),
             output_format,
             output_rate_hz,
-            &PipelineTopology::resolve(input_rate, target_spec)?.filter_description(&plan.dsp_config),
+            &PipelineTopology::resolve(input_rate, target_spec)?
+                .filter_description(&plan.dsp_config),
         );
     }
 
@@ -682,7 +691,6 @@ fn run_session(
             }),
         }
     };
-
 
     // Daemon loop runs on its own `audigma-loop` thread; this thread stays SCHED_OTHER as supervisor.
     let (startup_tx, startup_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -1271,7 +1279,13 @@ dsd_rate = "dsd256"
     fn sink_survives_output_and_live_changes_only() {
         let held = settings(512, 20, 0);
         assert!(sink_reusable(&held, &settings(512, 30, 0)), "output key");
-        assert!(sink_reusable(&held, &settings(512, 20, 3)), "live input key");
-        assert!(!sink_reusable(&held, &settings(1024, 20, 0)), "session input key");
+        assert!(
+            sink_reusable(&held, &settings(512, 20, 3)),
+            "live input key"
+        );
+        assert!(
+            !sink_reusable(&held, &settings(1024, 20, 0)),
+            "session input key"
+        );
     }
 }

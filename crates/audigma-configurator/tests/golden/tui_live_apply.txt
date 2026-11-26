@@ -1,0 +1,24 @@
+ audigma configure  live: default · rev 2 · unsaved (1) · auto-apply on
+┌ Apply to the running daemon ─────────────────────────────────────────────────┐
+│Revision 2 · running configuration not saved                                  │
+│Config file: /etc/audigma/config.toml                                         │
+│Not in the config file:                                                       │
+│  gain.preamp_db: 0.0 → -2.0                                                  │
+│                                                                              │
+│Auto-apply is on: the list below is what it held back (devices would be       │
+│reopened) or could not apply.                                                 │
+│                                                                              │
+│output.buffer_ms  20 → 40  devices reopened                                   │
+│                                                                              │
+│Cost: devices reopened                                                        │
+│                                                                              │
+│Apply keeps this page open and does not touch the config file; what you       │
+│applied keeps running after you quit. Apply & Save also writes the daemon's   │
+│config file and then closes the configurator.                                 │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+ Enter apply · s apply & save · Esc back

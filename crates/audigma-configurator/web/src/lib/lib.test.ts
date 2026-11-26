@@ -3,6 +3,7 @@ import vectors from "../../../../audigma-settings/meta/condition-vectors.json";
 import type { Condition, ConfigValue } from "../generated/types";
 import { evalCondition } from "./condition";
 import { diffLines, diffStats } from "./diff";
+import { keyList, unsavedTitle } from "./live";
 import { parseInline, parseMarkdown } from "./markdown";
 import { pageFromHash } from "./route";
 
@@ -17,6 +18,19 @@ test("condition evaluator passes the shared vectors", () => {
     const got = evalCondition(v.condition, (p) => v.values[p]);
     expect(got, v.name).toBe(v.expected);
   }
+});
+
+test("the Save dot says which keys are unsaved, or why it cannot", () => {
+  const key = (k: string) => ({ key: k, tier: "live" as const, old: 0, new: 1 });
+  const live = (keys: string[], issue: string | null) =>
+    ({ unsaved_keys: keys.map(key), file_issue: issue }) as unknown as Parameters<
+      typeof unsavedTitle
+    >[0];
+  expect(keyList(["a", "b", "c", "d", "e"])).toBe("a, b, c and 2 more");
+  expect(unsavedTitle(live(["a", "b"], null))).toBe("Not saved: a, b");
+  expect(unsavedTitle(live([], "No config file yet: saving creates it."))).toBe(
+    "No config file yet: saving creates it.",
+  );
 });
 
 test("markdown: paragraphs, bullets, code and emphasis", () => {

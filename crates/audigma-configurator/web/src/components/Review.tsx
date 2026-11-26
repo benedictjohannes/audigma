@@ -5,6 +5,7 @@ import type { BenchState } from "../lib/bench";
 import { showValue, type Values } from "../lib/catalog";
 import { api } from "../lib/client";
 import { keyed } from "../lib/keys";
+import { UnsavedKeys } from "./Apply";
 import { Btn } from "./Navbar";
 import { Alert, Card, Tag } from "./ui";
 
@@ -135,70 +136,99 @@ export function Review(p: {
         <IssueList issues={[]} findings={draft.findings} />
       </Section>
 
-      <Section title="Validate on this machine (an estimate)">
-        <p className="text-muted">
-          Runs the resampler on this machine with exactly this configuration. Passing is necessary,
-          not sufficient, for live playback.
-        </p>
-        <div className="flex items-center gap-2">
-          {running ? (
-            <Btn danger onClick={p.onCancel}>
-              <Square size={14} aria-hidden /> Cancel
-            </Btn>
-          ) : (
-            <Btn
-              primary
-              onClick={p.onStart}
-              disabled={hasErrors || p.locked}
-              title={hasErrors ? "Fix the errors first" : undefined}
-            >
-              <Play size={14} aria-hidden /> Validate
-            </Btn>
-          )}
-          {p.bench.state === "running" && (
-            <>
-              <progress
-                className="w-48"
-                value={p.bench.fraction}
-                max={1}
-                aria-label="Benchmark progress"
-              />
-              <span className="text-muted">
-                {p.bench.stage ? STAGE[p.bench.stage] : "starting"}
-              </span>
-            </>
-          )}
-        </div>
-        {p.bench.state === "failed" && (
-          <Alert kind="error" label="Failed:">
-            {p.bench.message}
-          </Alert>
-        )}
-        {p.bench.state === "cancelled" && <p className="text-muted">Cancelled.</p>}
-        {v && !running && (
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-2">
-              {v.result.gates.p999 && v.result.gates.throughput ? (
-                <Tag tone="success">pass</Tag>
-              ) : (
-                <Tag tone="danger">fail</Tag>
-              )}
-              {v.stale && <Tag tone="warning">stale: the configuration changed since this run</Tag>}
-            </div>
-            <p>
-              {v.result.worker_throughput_x.toFixed(1)}x real time (needs 2.0x), p99.9{" "}
-              {v.result.p999_budget_percent.toFixed(0)}% of the block budget (max 70%).
-            </p>
-            <p className="text-xs text-muted">
-              {v.result.target_format}, input {v.result.input_rate_hz} Hz, filter {v.result.filter},
-              end to end {v.result.end_to_end_throughput_x.toFixed(1)}x, sequential{" "}
-              {v.result.sequential_throughput_x.toFixed(1)}x.
-            </p>
+      {draft.live ? (
+        <Section title="Validate on this machine">
+          <p className="text-muted">
+            Off while attached to a running daemon: the benchmark would compete with its real-time
+            threads for CPU. Validate a copy with{" "}
+            <code className="font-mono">audigma configure</code> instead.
+          </p>
+        </Section>
+      ) : (
+        <Section title="Validate on this machine (an estimate)">
+          <p className="text-muted">
+            Runs the resampler on this machine with exactly this configuration. Passing is
+            necessary, not sufficient, for live playback.
+          </p>
+          <div className="flex items-center gap-2">
+            {running ? (
+              <Btn danger onClick={p.onCancel}>
+                <Square size={14} aria-hidden /> Cancel
+              </Btn>
+            ) : (
+              <Btn
+                primary
+                onClick={p.onStart}
+                disabled={hasErrors || p.locked}
+                title={hasErrors ? "Fix the errors first" : undefined}
+              >
+                <Play size={14} aria-hidden /> Validate
+              </Btn>
+            )}
+            {p.bench.state === "running" && (
+              <>
+                <progress
+                  className="w-48"
+                  value={p.bench.fraction}
+                  max={1}
+                  aria-label="Benchmark progress"
+                />
+                <span className="text-muted">
+                  {p.bench.stage ? STAGE[p.bench.stage] : "starting"}
+                </span>
+              </>
+            )}
           </div>
-        )}
-      </Section>
+          {p.bench.state === "failed" && (
+            <Alert kind="error" label="Failed:">
+              {p.bench.message}
+            </Alert>
+          )}
+          {p.bench.state === "cancelled" && <p className="text-muted">Cancelled.</p>}
+          {v && !running && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {v.result.gates.p999 && v.result.gates.throughput ? (
+                  <Tag tone="success">pass</Tag>
+                ) : (
+                  <Tag tone="danger">fail</Tag>
+                )}
+                {v.stale && (
+                  <Tag tone="warning">stale: the configuration changed since this run</Tag>
+                )}
+              </div>
+              <p>
+                {v.result.worker_throughput_x.toFixed(1)}x real time (needs 2.0x), p99.9{" "}
+                {v.result.p999_budget_percent.toFixed(0)}% of the block budget (max 70%).
+              </p>
+              <p className="text-xs text-muted">
+                {v.result.target_format}, input {v.result.input_rate_hz} Hz, filter{" "}
+                {v.result.filter}, end to end {v.result.end_to_end_throughput_x.toFixed(1)}x,
+                sequential {v.result.sequential_throughput_x.toFixed(1)}x.
+              </p>
+            </div>
+          )}
+        </Section>
+      )}
 
-      <Section title={`Changed keys (${draft.touched.length})`}>
+      {draft.live && (
+        <Section
+          title={
+            draft.live.file_issue === null
+              ? `Not in the config file (${draft.live.unsaved_keys.length})`
+              : "Not in the config file"
+          }
+        >
+          {draft.live.file_issue === null && draft.live.unsaved_keys.length === 0 && (
+            <p className="text-muted">none</p>
+          )}
+          <UnsavedKeys live={draft.live} limit={Number.POSITIVE_INFINITY} />
+        </Section>
+      )}
+
+      <Section
+        title={`${draft.live ? "Edited in this session" : "Changed keys"} (${draft.touched.length})`}
+      >
         {draft.touched.length === 0 ? (
           <p className="text-muted">Nothing changed yet.</p>
         ) : (
@@ -220,7 +250,7 @@ export function Review(p: {
       <div className="flex flex-wrap justify-end gap-2">
         <Btn onClick={p.onForm}>Edit</Btn>
         <Btn primary onClick={p.onSave} disabled={issues.some((i) => i.error)}>
-          Save
+          {draft.live && !draft.live.auto.enabled ? "Apply" : "Save"}
         </Btn>
       </div>
     </div>

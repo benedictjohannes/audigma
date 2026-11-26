@@ -111,11 +111,68 @@ test("a draft carries scalar and list values", () => {
     findings: [],
     device_check: { state: "not_run" },
     validation: null,
+    live: null,
   };
   expect(res.draft.safeParse(draft).success).toBe(true);
   // The tree is recursive, which the zod generator renders as `any` below the top level (see
   // gen.ts); the TypeScript type `DraftView["values"]` is the strict one.
   expect(res.draft.safeParse({ ...draft, values: "nope" }).success).toBe(false);
+});
+
+test("a live draft carries the conflict a refused apply left on it", () => {
+  const report = {
+    dry_run: true,
+    changes: [{ key: "gain.preamp_db", tier: "live", old: -1, new: -3 }],
+    applied: "live",
+    deferred: false,
+    pending_restart: [],
+    revision: 2,
+  };
+  const live = {
+    revision: 2,
+    unsaved: true,
+    unsaved_keys: [{ key: "gain.preamp_db", tier: "live", old: 0, new: -3 }],
+    file_issue: null,
+    pending_restart: ["runtime.systray"],
+    auto: { enabled: true, last: { state: "skipped", error: { error: "invalid", path: null } } },
+    held: [{ key: "output.buffer_ms", tier: "session", old: 20, new: 40 }],
+    unapplied: true,
+    conflict: {
+      revision: 2,
+      rows: [
+        { key: "gain.preamp_db", tier: "live", changed_by: "both", base: 0, theirs: -1, mine: -3 },
+        {
+          key: "logging.level",
+          tier: "live",
+          changed_by: "theirs",
+          base: null,
+          theirs: "debug",
+          mine: null,
+        },
+      ],
+      merge: { report, error: null },
+      overwrite: { report: null, error: { error: "invalid", path: "gain.preamp_db" } },
+    },
+  };
+  expect(res.live_applied.safeParse({ report, saved: null, draft: null }).success).toBe(false);
+  expect(res.live_preview.safeParse(report).success).toBe(true);
+  expect(res.live_preview.safeParse({ ...report, applied: "sometimes" }).success).toBe(false);
+  expect(res.draft.shape.live.safeParse(live).success).toBe(true);
+  expect(res.draft.shape.live.safeParse({ ...live, unsaved: "yes" }).success).toBe(false);
+  expect(res.draft.shape.live.safeParse({ ...live, unsaved_keys: undefined }).success).toBe(false);
+});
+
+test("the auto-apply toggle is a boolean", () => {
+  const req = ApiRequestsSchema.shape;
+  expect(req.live_auto.safeParse({ enabled: false }).success).toBe(true);
+  expect(req.live_auto.safeParse({}).success).toBe(false);
+});
+
+test("a resolution names one of the three ways out", () => {
+  const req = ApiRequestsSchema.shape;
+  expect(req.live_resolve.safeParse({ action: "merge", save: true }).success).toBe(true);
+  expect(req.live_resolve.safeParse({ action: "discard" }).success).toBe(true);
+  expect(req.live_resolve.safeParse({ action: "replace" }).success).toBe(false);
 });
 
 test("request bodies are typed", () => {

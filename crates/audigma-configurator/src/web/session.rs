@@ -18,7 +18,10 @@ use crate::assist::capability::{self, CapabilityFinding};
 use crate::assist::probe::ProbeReport;
 use crate::draft::{Draft, DraftError, Issue, LoadError};
 use crate::guided::{DiscoveryNext, Guided, Outcome, StepView, TierState};
+use crate::live::{Conflict, LiveEditor};
 use crate::writer::{CommentLevel, WriteOptions, prepare, save};
+
+use super::live::{AutoLast, LiveView};
 
 /// A "validate on this machine" result and the draft it measured.
 #[derive(Debug, Clone)]
@@ -42,6 +45,15 @@ pub struct Session {
     pub validated: Option<Validated>,
     /// A benchmark is running; edits that would invalidate it are refused.
     pub busy: bool,
+    /// Set when the draft is the running configuration of a daemon (`web/live.rs`).
+    pub live: Option<LiveEditor>,
+    /// The conflict the daemon's last refusal produced, until the draft changes or it is
+    /// resolved.
+    pub conflict: Option<Conflict>,
+    /// Edits are applied to the daemon as they are made (live sessions only).
+    pub auto: bool,
+    /// What the last automatic apply did, until an explicit apply or a toggle replaces it.
+    pub auto_last: Option<AutoLast>,
 }
 
 /// The values a draft sets, as a nested object: section tables whose leaves are scalars and
@@ -91,6 +103,9 @@ pub struct DraftView {
     /// only in the `checked` state.
     pub device_check: DeviceCheck,
     pub validation: Option<ValidationView>,
+    /// Present when attached to a running daemon: Apply replaces Save, and the form shows how
+    /// each key takes effect.
+    pub live: Option<LiveView>,
 }
 
 /// State of the ALSA device check behind `DraftView::findings`.
@@ -268,6 +283,10 @@ impl Session {
             probe: None,
             validated: None,
             busy: false,
+            live: None,
+            conflict: None,
+            auto: true,
+            auto_last: None,
         }
     }
 
@@ -337,6 +356,7 @@ impl Session {
             findings: self.findings(),
             device_check: self.device_check(),
             validation: self.validation(),
+            live: self.live_view(),
         }
     }
 
@@ -374,6 +394,7 @@ impl Session {
         if let Some(u) = edit.use_case {
             self.use_case = u;
         }
+        self.conflict = None;
         Ok(())
     }
 
@@ -415,6 +436,7 @@ impl Session {
         }
         self.draft = draft;
         self.validated = None;
+        self.conflict = None;
         self.loaded_from = Some(name.to_string());
         Ok(())
     }
@@ -455,6 +477,11 @@ impl Session {
     }
 
     pub fn save(&self, req: &SaveRequest) -> Result<SaveResponse, ApiError> {
+        if self.live.is_some() {
+            return Err(ApiError::new(
+                "this configurator edits a running daemon: use Apply or Apply & Save",
+            ));
+        }
         let (path, opts) = self.target_and_options(req)?;
         let report = save(&self.draft, &path, &opts).map_err(|e| ApiError::new(e.to_string()))?;
         let shown = path.display().to_string();

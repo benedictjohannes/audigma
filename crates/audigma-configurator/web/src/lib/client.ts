@@ -1,15 +1,18 @@
 import type {
   AlsaProbeResponse,
+  ApplyReportView,
   DraftEdit,
   DraftView,
   GuidedResponse,
   GuidedState,
   JobEvent,
   JobStarted,
+  LiveApplied,
   LoadRequest,
   MetaBundle,
   PipeWireProbeResponse,
   PreviewResponse,
+  ResolveRequest,
   SaveRequest,
   SaveResponse,
   UseCase,
@@ -70,6 +73,14 @@ export const api = {
   preview: (r: SaveRequest) => call<PreviewResponse>("POST", "/api/preview", r),
   save: (r: SaveRequest) => call<SaveResponse>("POST", "/api/save", r),
   quit: () => call<null>("POST", "/api/quit"),
+  /** Live mode: what applying the draft would change and cost (nothing is applied). */
+  livePreview: () => call<ApplyReportView>("POST", "/api/live/preview"),
+  apply: () => call<LiveApplied>("POST", "/api/apply"),
+  /** Applies, writes the daemon's config file, and ends the configurator. */
+  applySave: () => call<LiveApplied>("POST", "/api/apply-save"),
+  /** Live mode: turns auto-apply on or off; turning it on applies what is pending. */
+  setAuto: (enabled: boolean) => call<DraftView>("PUT", "/api/live/auto", { enabled }),
+  resolve: (r: ResolveRequest) => call<LiveApplied>("POST", "/api/live/resolve", r),
 };
 
 const JOB_EVENTS = ["progress", "discovery", "finished", "failed", "cancelled"] as const;

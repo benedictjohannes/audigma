@@ -1,0 +1,530 @@
+//! Live editing: the editor's revision and conflict handling against a fake daemon, and the web
+//! API of a session attached to it.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use audigma_configurator::assist::benchmark::BenchmarkHandle;
+use audigma_configurator::draft::Draft;
+use audigma_configurator::live::{ApplyFailure, LiveEditor, Resolution, Side};
+use audigma_configurator::web::{Backend, EndReason, ServeOptions, Server, Session};
+use audigma_io::{AlsaProbeReport, PipeWireProbeReport};
+use audigma_settings::{ApplyTier, Settings};
+use serde_json::{Value, json};
+
+mod common;
+
+use common::FakeDaemon;
+
+fn set(draft: &mut Draft, path: &str, value: Value) {
+    draft.set(path, &value).unwrap();
+}
+
+/// A conflict where I changed the preamp (to -3) and the rate, and someone else changed the
+/// preamp (to -1) and the log level.
+fn conflicted() -> (Arc<FakeDaemon>, LiveEditor, Draft) {
+    let daemon = FakeDaemon::new();
+    let (editor, mut draft) = LiveEditor::connect(daemon.clone()).unwrap();
+    set(&mut draft, "gain.preamp_db", json!(-3.0));
+    set(&mut draft, "target.pcm_rate_hz", json!(96000));
+    daemon.others_apply("\n[gain]\npreamp_db = -1.0\n\n[logging]\nlevel = \"debug\"\n");
+    (daemon, editor, draft)
+}
+
+fn conflict_of(editor: &LiveEditor, draft: &Draft) -> audigma_configurator::live::Conflict {
+    match editor.dry_run(draft) {
+        Err(ApplyFailure::Conflict(c)) => *c,
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+}
+
+fn preamp(settings: &Settings) -> f64 {
+    settings.gain.as_ref().map_or(0.0, |g| g.preamp_db)
+}
+
+#[test]
+fn a_loaded_document_is_the_running_one_and_applies_move_the_base() {
+    let daemon = FakeDaemon::new();
+    let (mut editor, mut draft) = LiveEditor::connect(daemon.clone()).unwrap();
+    assert_eq!(editor.info().revision, 1);
+
+    set(&mut draft, "gain.preamp_db", json!(-2.0));
+    let preview = editor.dry_run(&draft).unwrap();
+    assert!(preview.dry_run);
+    assert_eq!(daemon.running().1, 1, "a dry run changes nothing");
+    assert_eq!(preview.changes[0].key, "gain.preamp_db");
+    assert_eq!(preview.applied, Some(ApplyTier::Live));
+
+    let done = editor.apply(&draft, false).unwrap();
+    assert_eq!(done.report.revision, 2);
+    assert_eq!(editor.info().revision, 2);
+    assert_eq!(preamp(&daemon.running().0), -2.0);
+
+    // The next apply is based on the revision the first one produced.
+    set(&mut draft, "gain.preamp_db", json!(-2.5));
+    editor.apply(&draft, false).unwrap();
+    assert_eq!(daemon.running().1, 3);
+}
+
+#[test]
+fn a_stale_apply_lists_who_changed_which_key() {
+    let (_daemon, editor, draft) = conflicted();
+    let c = conflict_of(&editor, &draft);
+    assert_eq!(c.revision, 2);
+    let side = |key: &str| c.rows.iter().find(|r| r.key == key).unwrap().changed_by;
+    assert_eq!(side("gain.preamp_db"), Side::Both);
+    assert_eq!(side("target.pcm_rate_hz"), Side::Mine);
+    assert_eq!(side("logging.level"), Side::Theirs);
+    assert_eq!(c.rows.len(), 3);
+
+    let row = c.rows.iter().find(|r| r.key == "gain.preamp_db").unwrap();
+    assert_eq!(row.mine, Some(toml::Value::Float(-3.0)));
+    assert_eq!(row.theirs, Some(toml::Value::Float(-1.0)));
+    assert_eq!(row.tier, ApplyTier::Live);
+
+    // Each way out is previewed at the daemon's current revision.
+    let merge = c.merge_preview.as_ref().unwrap();
+    assert!(
+        merge
+            .changes
+            .iter()
+            .any(|ch| ch.key == "target.pcm_rate_hz")
+    );
+    assert!(!merge.changes.iter().any(|ch| ch.key == "logging.level"));
+    let overwrite = c.overwrite_preview.as_ref().unwrap();
+    assert!(overwrite.changes.iter().any(|ch| ch.key == "logging.level"));
+}
+
+#[test]
+fn merge_keeps_their_keys_and_mine_wins_a_shared_one() {
+    let (daemon, mut editor, mut draft) = conflicted();
+    let c = conflict_of(&editor, &draft);
+    let done = editor
+        .resolve(&mut draft, &c, Resolution::Merge, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.report.revision, 3);
+
+    let (running, _) = daemon.running();
+    assert_eq!(preamp(&running), -3.0, "mine wins the shared key");
+    assert_eq!(
+        running.logging.as_ref().and_then(|l| l.level.as_deref()),
+        Some("debug"),
+        "their key is kept"
+    );
+    assert_eq!(
+        running
+            .target
+            .as_ref()
+            .unwrap()
+            .pcm_rate_hz
+            .map(|r| r.get()),
+        Some(96000)
+    );
+    assert_eq!(draft.settings(), &running, "the draft became what runs");
+    // And the editor is current again.
+    editor.apply(&draft, false).unwrap();
+}
+
+#[test]
+fn overwrite_reverts_what_the_others_changed() {
+    let (daemon, mut editor, mut draft) = conflicted();
+    let c = conflict_of(&editor, &draft);
+    editor
+        .resolve(&mut draft, &c, Resolution::Overwrite, false)
+        .unwrap();
+    let (running, _) = daemon.running();
+    assert_eq!(preamp(&running), -3.0);
+    assert!(running.logging.as_ref().is_none_or(|l| l.level.is_none()));
+}
+
+#[test]
+fn discard_reloads_their_document_and_applies_nothing() {
+    let (daemon, mut editor, mut draft) = conflicted();
+    let c = conflict_of(&editor, &draft);
+    let out = editor
+        .resolve(&mut draft, &c, Resolution::Discard, false)
+        .unwrap();
+    assert!(out.is_none());
+    assert_eq!(draft.settings(), &daemon.running().0);
+    assert_eq!(daemon.running().1, 2, "nothing was applied");
+    // Based on their revision now: the next apply goes through.
+    set(&mut draft, "gain.preamp_db", json!(-4.0));
+    editor.apply(&draft, false).unwrap();
+}
+
+#[test]
+fn a_key_i_removed_is_removed_in_the_merge_too() {
+    let daemon = FakeDaemon::new();
+    daemon.others_apply("\n[gain]\npreamp_db = -1.0\n");
+    let (mut editor, mut draft) = LiveEditor::connect(daemon.clone()).unwrap();
+    draft.unset("gain.preamp_db").unwrap();
+    daemon.others_apply("\n[logging]\nlevel = \"debug\"\n");
+    // The daemon's document lost the preamp meanwhile; I removed it as well: no conflict on it,
+    // but the merge still must not bring it back.
+    let c = conflict_of(&editor, &draft);
+    editor
+        .resolve(&mut draft, &c, Resolution::Merge, false)
+        .unwrap();
+    let (running, _) = daemon.running();
+    assert_eq!(preamp(&running), 0.0, "the removed key stays removed");
+    assert_eq!(
+        running.logging.as_ref().and_then(|l| l.level.as_deref()),
+        Some("debug")
+    );
+}
+
+#[test]
+fn a_failed_save_leaves_the_apply_in_place() {
+    let daemon = FakeDaemon::new();
+    let (mut editor, mut draft) = LiveEditor::connect(daemon.clone()).unwrap();
+    set(&mut draft, "gain.preamp_db", json!(-2.0));
+    daemon.save_fails.store(true, Ordering::SeqCst);
+    match editor.apply(&draft, true) {
+        Err(ApplyFailure::NotSaved(e)) => assert!(e.to_string().contains("disk full")),
+        other => panic!("expected NotSaved, got {other:?}"),
+    }
+    assert_eq!(preamp(&daemon.running().0), -2.0);
+    // The editor knows it applied: saving again needs no new apply.
+    daemon.save_fails.store(false, Ordering::SeqCst);
+    let again = editor.apply(&draft, true).unwrap();
+    assert!(again.saved.is_some());
+    assert_eq!(*daemon.saves.lock().unwrap(), vec![2]);
+}
+
+// ---- the web API ------------------------------------------------------------------------
+
+struct NoProbes;
+
+impl Backend for NoProbes {
+    fn probe_alsa(&self) -> Result<AlsaProbeReport, String> {
+        Ok(AlsaProbeReport { cards: vec![] })
+    }
+    fn probe_pipewire(&self) -> Result<PipeWireProbeReport, String> {
+        Ok(PipeWireProbeReport { sinks: vec![] })
+    }
+    fn start_benchmark(&self, _settings: Settings) -> BenchmarkHandle {
+        panic!("no benchmark may start in a live session");
+    }
+}
+
+struct Reply {
+    status: u16,
+    body: Value,
+}
+
+fn call(addr: SocketAddr, token: &str, method: &str, path: &str, body: Value) -> Reply {
+    let body = body.to_string();
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let (head, body) = out.split_once("\r\n\r\n").unwrap();
+    Reply {
+        status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+        body: serde_json::from_str(body).unwrap_or(Value::Null),
+    }
+}
+
+struct Page {
+    server: Server,
+    daemon: Arc<FakeDaemon>,
+}
+
+impl Page {
+    fn open() -> Self {
+        let daemon = FakeDaemon::new();
+        let session = Session::open_live(daemon.clone()).unwrap();
+        let server = Server::start(session, Arc::new(NoProbes), &ServeOptions::default()).unwrap();
+        Self { server, daemon }
+    }
+
+    fn call(&self, method: &str, path: &str, body: Value) -> Reply {
+        call(self.server.addr, &self.server.token, method, path, body)
+    }
+}
+
+#[test]
+fn the_page_previews_applies_and_resolves_a_conflict() {
+    let page = Page::open();
+    page.call("PUT", "/api/live/auto", json!({"enabled": false}));
+    let draft = page.call("GET", "/api/draft", json!({}));
+    assert_eq!(draft.body["live"]["revision"], 1);
+    assert_eq!(draft.body["live"]["conflict"], Value::Null);
+    assert_eq!(draft.body["is_new"], false);
+
+    let edit = page.call(
+        "PUT",
+        "/api/draft",
+        json!({"set": {"gain.preamp_db": -3.0, "target.pcm_rate_hz": 96000}}),
+    );
+    assert_eq!(edit.status, 200, "{:?}", edit.body);
+
+    let preview = page.call("POST", "/api/live/preview", json!({}));
+    assert_eq!(preview.status, 200, "{:?}", preview.body);
+    assert_eq!(preview.body["dry_run"], true);
+    assert_eq!(preview.body["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(page.daemon.running().1, 1);
+
+    // Someone else changes the daemon: the apply is refused and the conflict is on the draft.
+    page.daemon
+        .others_apply("\n[gain]\npreamp_db = -1.0\n\n[logging]\nlevel = \"debug\"\n");
+    let refused = page.call("POST", "/api/apply", json!({}));
+    assert_eq!(refused.status, 409, "{:?}", refused.body);
+    let draft = page.call("GET", "/api/draft", json!({}));
+    let conflict = &draft.body["live"]["conflict"];
+    assert_eq!(conflict["revision"], 2);
+    let rows = conflict["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let shared = rows.iter().find(|r| r["key"] == "gain.preamp_db").unwrap();
+    assert_eq!(shared["changed_by"], "both");
+    assert_eq!(shared["mine"], -3.0);
+    assert_eq!(shared["theirs"], -1.0);
+    assert!(conflict["merge"]["report"].is_object());
+
+    // Editing the draft drops the stale conflict.
+    page.call(
+        "PUT",
+        "/api/draft",
+        json!({"set": {"gain.preamp_db": -3.5}}),
+    );
+    let draft = page.call("GET", "/api/draft", json!({}));
+    assert_eq!(draft.body["live"]["conflict"], Value::Null);
+    assert_eq!(
+        page.call("POST", "/api/live/resolve", json!({"action": "merge"}))
+            .status,
+        409,
+        "nothing to resolve"
+    );
+
+    // Apply again: a new conflict; merge it.
+    assert_eq!(page.call("POST", "/api/apply", json!({})).status, 409);
+    let merged = page.call("POST", "/api/live/resolve", json!({"action": "merge"}));
+    assert_eq!(merged.status, 200, "{:?}", merged.body);
+    assert_eq!(merged.body["report"]["revision"], 3);
+    assert_eq!(merged.body["saved"], Value::Null);
+    assert_eq!(merged.body["draft"]["live"]["revision"], 3);
+    assert_eq!(preamp(&page.daemon.running().0), -3.5);
+}
+
+#[test]
+fn apply_and_save_ends_the_server_and_benchmarks_are_off() {
+    let page = Page::open();
+    assert_eq!(
+        page.call("POST", "/api/benchmark", json!({})).status,
+        409,
+        "a benchmark would compete with the real-time threads"
+    );
+    assert_eq!(
+        page.call("POST", "/api/guided/start", json!({})).status,
+        409
+    );
+    assert_eq!(
+        page.call("POST", "/api/save", json!({})).status,
+        422,
+        "saving a file is replaced by Apply & Save"
+    );
+    let invalid = {
+        // A value the settings reject never reaches the daemon as a draft.
+        page.call(
+            "PUT",
+            "/api/draft",
+            json!({"set": {"gain.preamp_db": "loud"}}),
+        )
+    };
+    assert_eq!(invalid.status, 422);
+
+    page.call(
+        "PUT",
+        "/api/draft",
+        json!({"set": {"gain.preamp_db": -2.0}}),
+    );
+    let done = page.call("POST", "/api/apply-save", json!({}));
+    assert_eq!(done.status, 200, "{:?}", done.body);
+    assert_eq!(done.body["saved"]["path"], "/etc/audigma/config.toml");
+    assert_eq!(*page.daemon.saves.lock().unwrap(), vec![2]);
+
+    let reason = page.server.wait();
+    assert!(matches!(
+        reason,
+        audigma_configurator::web::EndReason::AppliedAndSaved(_)
+    ));
+}
+
+#[test]
+fn auto_apply_runs_edits_as_they_are_made_and_holds_session_changes() {
+    let page = Page::open();
+    let draft = page.call("GET", "/api/draft", json!({}));
+    assert_eq!(draft.body["live"]["auto"]["enabled"], true);
+
+    let edit = page.call(
+        "PUT",
+        "/api/draft",
+        json!({"set": {"gain.preamp_db": -3.0, "output.buffer_ms": 40}}),
+    );
+    assert_eq!(edit.status, 200, "{:?}", edit.body);
+    let live = &edit.body["live"];
+    assert_eq!(preamp(&page.daemon.running().0), -3.0);
+    assert_eq!(live["revision"], 2);
+    assert_eq!(live["auto"]["last"]["state"], "applied");
+    assert_eq!(live["held"].as_array().unwrap().len(), 1);
+    assert_eq!(live["held"][0]["key"], "output.buffer_ms");
+    assert_eq!(live["unapplied"], true);
+
+    // Turning auto-apply off stops the sending; the explicit flow applies what is held.
+    let off = page.call("PUT", "/api/live/auto", json!({"enabled": false}));
+    assert_eq!(off.body["live"]["auto"]["enabled"], false);
+    assert_eq!(off.body["live"]["held"], json!([]));
+    page.call(
+        "PUT",
+        "/api/draft",
+        json!({"set": {"gain.preamp_db": -4.0}}),
+    );
+    assert_eq!(preamp(&page.daemon.running().0), -3.0);
+
+    // Turning it on applies what is pending, the held key still excluded.
+    let on = page.call("PUT", "/api/live/auto", json!({"enabled": true}));
+    assert_eq!(preamp(&page.daemon.running().0), -4.0);
+    assert_eq!(on.body["live"]["held"].as_array().unwrap().len(), 1);
+
+    let applied = page.call("POST", "/api/apply", json!({}));
+    assert_eq!(applied.status, 200, "{:?}", applied.body);
+    assert_eq!(applied.body["draft"]["live"]["held"], json!([]));
+    assert_eq!(applied.body["draft"]["live"]["unapplied"], false);
+}
+
+#[test]
+fn the_page_lists_what_the_file_lacks_and_asks_the_daemon_when_it_is_fetched() {
+    let page = Page::open();
+    let live = &page.call("GET", "/api/draft", json!({})).body["live"];
+    assert_eq!(live["unsaved"], false);
+    assert_eq!(live["unsaved_keys"], json!([]));
+    assert_eq!(live["file_issue"], Value::Null);
+
+    let edit = page.call(
+        "PUT",
+        "/api/draft",
+        json!({"set": {"gain.preamp_db": -3.0}}),
+    );
+    let live = &edit.body["live"];
+    assert_eq!(live["unsaved"], true);
+    assert_eq!(live["unsaved_keys"][0]["key"], "gain.preamp_db");
+    assert_eq!(live["unsaved_keys"][0]["old"], 0.0);
+    assert_eq!(live["unsaved_keys"][0]["new"], -3.0);
+
+    // A save from another client does not change the revision; fetching the draft (the page
+    // does on focus) shows it.
+    page.daemon.saved_elsewhere();
+    let live = &page.call("GET", "/api/draft", json!({})).body["live"];
+    assert_eq!(live["unsaved"], false);
+    assert_eq!(live["unsaved_keys"], json!([]));
+
+    *page.daemon.file_override.lock().unwrap() =
+        Some(audigma_configurator::live::FileComparison::Missing);
+    let live = &page.call("GET", "/api/draft", json!({})).body["live"];
+    assert_eq!(live["unsaved"], true);
+    assert_eq!(live["file_issue"], "No config file yet: saving creates it.");
+}
+
+#[test]
+fn a_refused_auto_apply_changes_nothing_and_is_retried_on_the_next_edit() {
+    let page = Page::open();
+    // A dsd target without its rate is a draft state the daemon refuses.
+    let edit = page.call(
+        "PUT",
+        "/api/draft",
+        json!({"set": {"target.format": "dsd", "gain.preamp_db": -3.0}}),
+    );
+    assert_eq!(edit.status, 200, "{:?}", edit.body);
+    assert_eq!(edit.body["live"]["auto"]["last"]["state"], "skipped");
+    assert_eq!(edit.body["live"]["unapplied"], true);
+    assert_eq!(page.daemon.running().1, 1, "the daemon is untouched");
+
+    let fixed = page.call(
+        "PUT",
+        "/api/draft",
+        json!({"set": {"target.format": "pcm"}}),
+    );
+    assert_eq!(fixed.body["live"]["auto"]["last"]["state"], "applied");
+    assert_eq!(preamp(&page.daemon.running().0), -3.0);
+    assert_eq!(fixed.body["live"]["unapplied"], false);
+}
+
+#[test]
+fn a_stale_auto_apply_keeps_the_conflict_for_the_user() {
+    let page = Page::open();
+    page.daemon
+        .others_apply("\n[gain]\npreamp_db = -1.0\n\n[logging]\nlevel = \"debug\"\n");
+    let edit = page.call(
+        "PUT",
+        "/api/draft",
+        json!({"set": {"gain.preamp_db": -3.0, "output.buffer_ms": 40}}),
+    );
+    assert_eq!(edit.status, 200, "{:?}", edit.body);
+    assert_eq!(edit.body["live"]["conflict"]["revision"], 2);
+    assert_eq!(preamp(&page.daemon.running().0), -1.0, "nothing was merged");
+
+    let merged = page.call("POST", "/api/live/resolve", json!({"action": "merge"}));
+    assert_eq!(merged.status, 200, "{:?}", merged.body);
+    assert_eq!(preamp(&page.daemon.running().0), -3.0);
+    // Resolving applies the whole draft, held keys included.
+    assert_eq!(
+        page.daemon
+            .running()
+            .0
+            .output
+            .as_ref()
+            .and_then(|o| o.buffer_ms),
+        Some(40)
+    );
+}
+
+/// A live server on a fake daemon whose `get` fails `unreachable` times, checked every 30 ms.
+fn watched(unreachable: u32) -> (Arc<FakeDaemon>, Server) {
+    let daemon = FakeDaemon::new();
+    let session = Session::open_live(daemon.clone()).unwrap();
+    daemon.unreachable_gets.store(unreachable, Ordering::SeqCst);
+    let opts = ServeOptions {
+        idle_timeout: None,
+        liveness: Duration::from_millis(30),
+        ..ServeOptions::default()
+    };
+    (
+        daemon,
+        Server::start(session, Arc::new(NoProbes), &opts).unwrap(),
+    )
+}
+
+#[test]
+fn a_live_page_ends_when_its_daemon_stops_answering() {
+    let (_daemon, server) = watched(u32::MAX);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(server.wait()).unwrap());
+    let reason = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the server ends by itself");
+    assert!(matches!(reason, EndReason::DaemonGone), "{reason:?}");
+}
+
+#[test]
+fn a_daemon_that_answers_again_keeps_the_page_open() {
+    // Two misses are fewer than the server tolerates, and an idle live page never times out.
+    let (daemon, server) = watched(2);
+    while daemon.unreachable_gets.load(Ordering::SeqCst) > 0 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    let draft = call(server.addr, &server.token, "GET", "/api/draft", json!({}));
+    assert_eq!(draft.status, 200, "{:?}", draft.body);
+    server.stop();
+    assert!(matches!(server.wait(), EndReason::Quit));
+}
