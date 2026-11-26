@@ -20,6 +20,8 @@ use crate::live::{
 /// What a live session adds to `GET /api/draft`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct LiveView {
+    /// The daemon instance being edited (`default` for the default one).
+    pub instance: String,
     /// The daemon's revision this draft is based on.
     pub revision: u64,
     /// The running configuration differs from the config file.
@@ -255,13 +257,15 @@ fn not_live() -> LiveError {
 }
 
 impl Session {
-    /// Opens a session on the running configuration of the daemon behind `link`. The page edits
-    /// it like a file that exists; guided setup is off and Save is replaced by Apply.
-    pub fn open_live(link: Arc<dyn LiveLink>) -> Result<Self, ConfigError> {
+    /// Opens a session on the running configuration of the daemon behind `link`, the instance
+    /// named `instance`. The page edits it like a file that exists; guided setup is off and
+    /// Save is replaced by Apply.
+    pub fn open_live(link: Arc<dyn LiveLink>, instance: &str) -> Result<Self, ConfigError> {
         let (editor, draft) = LiveEditor::connect(link)?;
         let path = editor.info().config_path.clone();
         let mut session = Self::with_draft(&path, draft, true);
         session.live = Some(editor);
+        session.instance = instance.to_string();
         Ok(session)
     }
 
@@ -282,6 +286,7 @@ impl Session {
         let editor = self.live.as_ref()?;
         let info = editor.info();
         Some(LiveView {
+            instance: self.instance.clone(),
             revision: info.revision,
             unsaved: info.file.state() == ConfigState::Unsaved,
             unsaved_keys: info.file.unsaved().iter().map(Into::into).collect(),

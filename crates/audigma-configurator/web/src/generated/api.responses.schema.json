@@ -1271,6 +1271,9 @@
             "$ref": "#/$defs/ChangeView"
           }
         },
+        "instance": {
+          "type": "string"
+        },
         "pending_restart": {
           "type": "array",
           "items": {
@@ -1296,6 +1299,7 @@
         }
       },
       "required": [
+        "instance",
         "revision",
         "unsaved",
         "unsaved_keys",

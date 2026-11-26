@@ -76,6 +76,12 @@ export function App() {
   const [loadDialog, setLoadDialog] = useState(false);
 
   useEffect(() => applyTheme(theme), [theme]);
+  // Tabs of two daemons' editors are told apart by the title.
+  const instance = draft?.live?.instance ?? null;
+  useEffect(() => {
+    document.title =
+      instance === null ? "Audigma configurator" : `Audigma configurator · ${instance}`;
+  }, [instance]);
   const toggleTheme = () => {
     const next: Theme = theme === "dark" ? "light" : "dark";
     storeTheme(next);
@@ -401,6 +407,7 @@ export function App() {
         live={live !== null}
         auto={live?.auto.enabled ?? false}
         unsaved={live?.unsaved ? unsavedTitle(live) : null}
+        instance={live?.instance ?? null}
         liveControls={
           live && (
             <AutoApply

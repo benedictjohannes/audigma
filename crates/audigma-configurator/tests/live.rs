@@ -243,7 +243,7 @@ struct Page {
 impl Page {
     fn open() -> Self {
         let daemon = FakeDaemon::new();
-        let session = Session::open_live(daemon.clone()).unwrap();
+        let session = Session::open_live(daemon.clone(), "default").unwrap();
         let server = Server::start(session, Arc::new(NoProbes), &ServeOptions::default()).unwrap();
         Self { server, daemon }
     }
@@ -379,6 +379,7 @@ fn auto_apply_runs_edits_as_they_are_made_and_holds_session_changes() {
     assert_eq!(live["held"].as_array().unwrap().len(), 1);
     assert_eq!(live["held"][0]["key"], "output.buffer_ms");
     assert_eq!(live["unapplied"], true);
+    assert_eq!(live["instance"], "default");
 
     // Turning auto-apply off stops the sending; the explicit flow applies what is held.
     let off = page.call("PUT", "/api/live/auto", json!({"enabled": false}));
@@ -491,7 +492,7 @@ fn a_stale_auto_apply_keeps_the_conflict_for_the_user() {
 /// A live server on a fake daemon whose `get` fails `unreachable` times, checked every 30 ms.
 fn watched(unreachable: u32) -> (Arc<FakeDaemon>, Server) {
     let daemon = FakeDaemon::new();
-    let session = Session::open_live(daemon.clone()).unwrap();
+    let session = Session::open_live(daemon.clone(), "default").unwrap();
     daemon.unreachable_gets.store(unreachable, Ordering::SeqCst);
     let opts = ServeOptions {
         idle_timeout: None,

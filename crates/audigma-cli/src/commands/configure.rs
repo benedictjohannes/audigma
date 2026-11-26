@@ -183,7 +183,7 @@ fn run_web(path: PathBuf, args: &WebArgs) -> Result<(), CliError> {
         let what = format!("the running configuration of instance '{name}'");
         let link = Arc::new(IpcLink::new(target));
         (
-            Session::open_live(link).map_err(|e| CliError::Daemon(e.to_string()))?,
+            Session::open_live(link, &name).map_err(|e| CliError::Daemon(e.to_string()))?,
             what,
             Some(name),
         )

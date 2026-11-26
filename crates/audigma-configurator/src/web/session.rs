@@ -47,6 +47,8 @@ pub struct Session {
     pub busy: bool,
     /// Set when the draft is the running configuration of a daemon (`web/live.rs`).
     pub live: Option<LiveEditor>,
+    /// The daemon instance a live session edits (`default` for the default one).
+    pub instance: String,
     /// The conflict the daemon's last refusal produced, until the draft changes or it is
     /// resolved.
     pub conflict: Option<Conflict>,
@@ -284,6 +286,7 @@ impl Session {
             validated: None,
             busy: false,
             live: None,
+            instance: String::new(),
             conflict: None,
             auto: true,
             auto_last: None,

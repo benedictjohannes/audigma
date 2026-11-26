@@ -138,6 +138,8 @@ export interface FormNavbarProps {
   liveControls?: ReactNode;
   /** Why the running configuration differs from the config file; null when it matches (live only). */
   unsaved: string | null;
+  /** The daemon instance being edited (live only). */
+  instance: string | null;
   onDownload: () => void;
   onLoad: () => void;
   canDownload: boolean;
@@ -204,7 +206,15 @@ export function FormNavbar(p: FormNavbarProps) {
   );
   return (
     <Shell width="max-w-6xl" sub={p.showView && view}>
-      <h1 className="mr-2 text-base font-semibold">Audigma</h1>
+      <h1 className="mr-2 text-base font-semibold">
+        Audigma
+        {p.instance !== null && (
+          <span className="font-normal text-muted" title="The daemon instance being edited">
+            {" · "}
+            {p.instance}
+          </span>
+        )}
+      </h1>
       {p.showView && (
         <button
           type="button"

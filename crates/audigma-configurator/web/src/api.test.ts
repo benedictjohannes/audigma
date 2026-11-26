@@ -129,6 +129,7 @@ test("a live draft carries the conflict a refused apply left on it", () => {
     revision: 2,
   };
   const live = {
+    instance: "default",
     revision: 2,
     unsaved: true,
     unsaved_keys: [{ key: "gain.preamp_db", tier: "live", old: 0, new: -3 }],

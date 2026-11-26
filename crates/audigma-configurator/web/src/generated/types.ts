@@ -356,6 +356,7 @@ auto: AutoView
 conflict: (ConflictView | null)
 file_issue: (string | null)
 held: ChangeView[]
+instance: string
 pending_restart: string[]
 revision: number
 unapplied: boolean
