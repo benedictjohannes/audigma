@@ -37,7 +37,7 @@ If you touch filter design, resampling math, CRFB modulators, dithering, or bit-
 2. **Spectral Verification Suite:** Run the automated spectral verification harness:
    ```bash
    cargo run -p audigma-measurements --bin measure_harness
-   python tools/measure/measure_spectral.py
+   uv run tools/measure/measure_spectral.py
    ```
    All checks in generated reports (`docs/measurements/`) must pass with zero failing checks.
 3. **Benchmark Before/After Report:** DSP changes can quietly cost real-time headroom, which matters most on weaker hardware. Run the benchmark on the base commit and again on your change, on the same machine with as little else running as you can manage, then include the comparison in your PR:
@@ -49,7 +49,7 @@ If you touch filter design, resampling math, CRFB modulators, dithering, or bit-
    The committed `reference` baseline in `docs/benchmarks/` comes from the maintainer's machine, so it is not a fair comparison for your hardware. Paste the comparison summary and your CPU model into the PR description. The gate from `Design.md §8.5` still applies: at least $2\times$ real-time and p99.9 worker time within 70% of the block duration. Changes that do not touch the DSP path need no report.
 4. **Filter Table Generation:** Modulator and filter coefficient tables in `crates/audigma-dsp/src/tables.rs` are generated artifacts. Do not edit `tables.rs` by hand. Modify the synthesis scripts in `tools/design/` (`design_src.py`, `design_halfband.py`, `design_crfb.py`), run table export, and format the output:
    ```bash
-   python tools/design/export_tables.py
+   uv run tools/design/export_tables.py
    cargo fmt
    ```
 
@@ -102,7 +102,7 @@ AI coding assistants (Claude, Codex, Antigravity, Cursor, etc.) are welcomed in 
 - **System Libraries:**
   - ALSA development headers (`libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora).
   - PipeWire development headers (`libpipewire-0.3-dev`, `libspa-0.2-dev`).
-- **Python (Optional, for DSP tooling):** Python 3.10+ with `numpy`, `scipy`.
+- **uv (Optional, for DSP tooling):** [uv](https://docs.astral.sh/uv/). Each script under `tools/` declares its Python version (3.10+) and dependencies (`numpy`, `scipy`, `numba`) in a PEP 723 header, so `uv run tools/...` builds its environment automatically; no manual `pip install` is needed.
 - **Bun (Optional, for Web UI development only):** [Bun](https://bun.sh/) 1.1+.
 
 ### Building
@@ -126,12 +126,17 @@ AI coding assistants (Claude, Codex, Antigravity, Cursor, etc.) are welcomed in 
 
 ## 7. Commit & Pull Request Standards
 
-- **Commit Messages:** Follow [Conventional Commits](https://www.conventionalcommits.org/) (e.g. `feat(dsp): ...`, `fix(alsa): ...`, `docs: ...`, `refactor(engine): ...`).
-- **Formatting & Lints:**
+- **Commit Messages:** Follow [Conventional Commits](https://www.conventionalcommits.org/) (e.g. `feat(dsp): ...`, `fix(alsa): ...`, `docs: ...`, `refactor(engine): ...`, `style(tools): ...` for formatter-only changes).
+- **Formatting & Lints (Rust):**
   ```bash
   cargo fmt --all --check
   cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace
+  ```
+- **Formatting & Lints (Python, `tools/`):** configuration lives in `tools/pyproject.toml`; the Ruff version is pinned so results match.
+  ```bash
+  uvx ruff@0.17.4 format --check tools
+  uvx ruff@0.17.4 check tools
   ```
 - **No roadmap references in code:** source comments cite documents that describe shipped behavior (`Design.md`, `docs/backends/`, `docs/Telemetry.md`), never `docs/Roadmap.md` items.
 - **Documentation Parity:** If your PR modifies configuration schema, command behavior, or telemetry events, ensure `Design.md`, `docs/backends/`, or `docs/Telemetry.md` are updated in the same commit/PR.

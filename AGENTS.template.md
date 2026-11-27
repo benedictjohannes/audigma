@@ -69,3 +69,11 @@ Audigma follows a strict documentation hierarchy:
 - **`docs/Roadmap.md`:** Planned behavior; an item moves to `Design.md` when it ships.
 - **Implementation Reasoning:** Implementation details belong in rustdoc comments next to the code, rather than growing `Design.md`. When unsure, prefer rustdoc over expanding `Design.md`.
 - **Code Citations:** Code explicitly cites documentation sections holding the relevant specification (e.g. `Design.md §4.4` or `docs/backends/ALSA.md §5`). After renumbering or updating sections, update all citing code references.
+
+---
+
+## 4. Formatting & Commits
+
+- **Commit Messages:** Conventional Commits, `type(scope): imperative summary` (types: feat, fix, refactor, style, docs, test, build, chore), body as `- ` bullets. `style` is for formatter-only changes that do not alter behavior or output.
+- **Format Before Committing:** run `cargo fmt` after Rust changes and `uvx ruff@0.17.4 format tools` after Python changes; Python lint is `uvx ruff@0.17.4 check tools` (config in `tools/pyproject.toml`). After regenerating `crates/audigma-dsp/src/tables.rs` with `uv run tools/design/export_tables.py`, run `cargo fmt`; the result should show no diff when the exported values are unchanged.
+- **Optional Local Hook:** you may extend `.git/hooks/pre-commit` to run `cargo fmt --check` (when `.rs` files are staged) and `uvx ruff@0.17.4 format --check tools` (when `tools/**/*.py` files are staged). Make it check-only and print the fix command: a hook that rewrites files breaks partial staging and tools that commit from a private index.
