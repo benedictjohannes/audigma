@@ -1,0 +1,20 @@
+# Ruff configuration only: tools/ holds standalone `uv run` scripts (PEP 723 headers), not a Python package.
+# Run from anywhere in the repo: `uvx ruff check tools/` and `uvx ruff format tools/`.
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+# E/F: pycodestyle errors and pyflakes; I: import order; B: likely bugs; UP: outdated syntax.
+select = ["E", "F", "I", "B", "UP"]
+ignore = [
+    # The formatter owns layout; it does not wrap long strings or comments, so E501 only adds noise.
+    "E501",
+    # zip() calls pair arrays that are equal length by construction; strict=True would add a runtime check, not value.
+    "B905",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# `worst` is defined and called within the same loop iteration, so late binding of order/rate is harmless.
+"measure/spectral/signal.py" = ["B023"]
