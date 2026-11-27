@@ -6,6 +6,7 @@ from .analysis import analyze_bitstream, fmt_snr
 from .common import (
     DSD_RATES,
     N_SAMPLES,
+    NTF_PRESET,
     ORDERS,
     Section,
     run_harness,
@@ -43,6 +44,7 @@ def run(harness_bin, oracle_results):
                         "none",
                     ],
                     with_bin=True,
+                    ntf=NTF_PRESET,
                 )
 
                 metrics = analyze_bitstream(bin_out, meta["f_bit_hz"], meta["k_bin"], N_SAMPLES)

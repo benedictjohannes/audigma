@@ -5,7 +5,6 @@ produced by the production types; everything here is analysis only.
 """
 
 import numpy as np
-
 from dsm_analysis import LOBE_HALF_WIDTH, analysis_window
 
 AUDIO_BAND_HZ = 20_000.0

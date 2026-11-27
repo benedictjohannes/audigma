@@ -1,6 +1,6 @@
 """Invariant compliance table and conclusion (tail of the index report)."""
 
-from .common import FILTER_PASSBAND_DEV_DB, IMAGE_REJECTION_MIN_DB, ORDERS, Section
+from .common import FILTER_PASSBAND_DEV_DB, IMAGE_REJECTION_MIN_DB, ORDERS
 
 # Design.md section 4.2: every interpolation filter is designed for >= 140 dB image rejection (design goal). The requirement
 # (section 8.6) is IMAGE_REJECTION_MIN_DB, plus FILTER_PASSBAND_DEV_DB with apodization off.

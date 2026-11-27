@@ -2,10 +2,11 @@
 
 from dsm_analysis import analysis_floor_snr_db
 
-from .analysis import analyze_bitstream, bitexact_mismatches, fmt_snr, floor_limited
+from .analysis import analyze_bitstream, bitexact_mismatches, floor_limited, fmt_snr
 from .common import (
     DIRECT_RATES,
     N_SAMPLES,
+    NTF_PRESET,
     ORDERS,
     Section,
     run_harness,
@@ -36,6 +37,7 @@ def run(harness_bin, oracle_results):
                     "none",
                 ],
                 with_bin=True,
+                ntf=NTF_PRESET,
             )
 
             metrics = analyze_bitstream(bin_out, f_bit, meta["k_bin"], N_SAMPLES)

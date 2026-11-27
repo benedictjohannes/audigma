@@ -15,11 +15,10 @@ Generates `crates/audigma-dsp/src/tables.rs`. The CRFB modulators come from the 
 """
 
 from pathlib import Path
-import numpy as np
 
+from design_crfb import NTF_PRESETS, ORDERS, RATES, load_designs
 from design_halfband import design_all
 from design_src import design_src
-from design_crfb import NTF_PRESETS, ORDERS, RATES, load_designs
 
 # Rust `ModulatorNtf` variant of each `[resampler] modulator_ntf` preset.
 NTF_VARIANTS = {
@@ -254,9 +253,9 @@ def generate_tables_rs(halfband, src, crfb):
         "/// SRC prototype cutoff, as a fraction of the lower of the two rates (Design.md §4.2, `design_src.py`)."
     )
     code.append(f"pub const SRC_CUTOFF: f64 = {src['cutoff']!r};")
-    code.append(f"/// SRC passband edge (20 kHz at 44.1 kHz), as a fraction of the lower rate.")
+    code.append("/// SRC passband edge (20 kHz at 44.1 kHz), as a fraction of the lower rate.")
     code.append(f"pub const SRC_PASS_EDGE: f64 = {src['pass_edge']!r};")
-    code.append(f"/// SRC stopband edge (24.1 kHz at 44.1 kHz), as a fraction of the lower rate.")
+    code.append("/// SRC stopband edge (24.1 kHz at 44.1 kHz), as a fraction of the lower rate.")
     code.append(f"pub const SRC_STOP_EDGE: f64 = {src['stop_edge']!r};")
     code.append(f"/// Kaiser window beta of the SRC prototype ({src['atten_db']:.0f} dB design attenuation).")
     code.append(f"pub const SRC_KAISER_BETA: f64 = {src['beta']!r};")

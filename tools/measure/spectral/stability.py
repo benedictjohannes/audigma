@@ -1,7 +1,6 @@
 """Section 4: stability and dynamic-envelope verification (silence, DC, multitone, overload)."""
 
-from .common import DIRECT_RATES, DSD_RATES, N_SAMPLES, ORDERS, Section, run_harness
-
+from .common import DIRECT_RATES, DSD_RATES, N_SAMPLES, NTF_PRESET, ORDERS, Section, run_harness
 
 INPUT_LIMIT_SAMPLES = 1 << 21
 
@@ -20,7 +19,11 @@ def run(harness_bin):
         # Silence across all 8 rate/family cases (4 DSD rates x 44.1k/48k)
         for rate_str, _, _ in DIRECT_RATES:
             meta, _ = run_harness(
-                harness_bin, f"silence_{rate_str}_ord{order}", _base_args("silence", rate_str, order), with_bin=True
+                harness_bin,
+                f"silence_{rate_str}_ord{order}",
+                _base_args("silence", rate_str, order),
+                with_bin=True,
+                ntf=NTF_PRESET,
             )
             stability_results[order]["silence"].append(
                 {
@@ -37,7 +40,9 @@ def run(harness_bin):
 
         # DC offset (+0.5) across all 8 rate/family cases
         for rate_str, _, _ in DIRECT_RATES:
-            meta, _ = run_harness(harness_bin, f"dc_{rate_str}_ord{order}", _base_args("dc", rate_str, order))
+            meta, _ = run_harness(
+                harness_bin, f"dc_{rate_str}_ord{order}", _base_args("dc", rate_str, order), ntf=NTF_PRESET
+            )
             stability_results[order]["dc"].append(
                 {
                     "rate": rate_str.upper(),
@@ -53,7 +58,10 @@ def run(harness_bin):
         # Multitone burst
         for rate_str in DSD_RATES:
             meta, _ = run_harness(
-                harness_bin, f"multitone_{rate_str}_ord{order}", _base_args("multitone", rate_str, order)
+                harness_bin,
+                f"multitone_{rate_str}_ord{order}",
+                _base_args("multitone", rate_str, order),
+                ntf=NTF_PRESET,
             )
             stability_results[order]["multitone"].append(
                 {
@@ -77,13 +85,17 @@ def run(harness_bin):
                 "--samples",
                 str(INPUT_LIMIT_SAMPLES),
             ]
-            meta, _ = run_harness(harness_bin, f"limit_{rate_str}_ord{order}", args)
+            meta, _ = run_harness(harness_bin, f"limit_{rate_str}_ord{order}", args, ntf=NTF_PRESET)
             stability_results[order]["input_limit"].append({"rate": rate_str.upper(), **meta})
 
         # Overload recovery
         for rate_str in DSD_RATES:
             meta, _ = run_harness(
-                harness_bin, f"overload_{rate_str}_ord{order}", _base_args("overload", rate_str, order), with_bin=True
+                harness_bin,
+                f"overload_{rate_str}_ord{order}",
+                _base_args("overload", rate_str, order),
+                with_bin=True,
+                ntf=NTF_PRESET,
             )
             stability_results[order]["overload"].append(
                 {

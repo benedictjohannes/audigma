@@ -12,7 +12,7 @@ def get_system_environment(harness_bin):
     sys_name = platform.system()
     if sys_name == "Linux":
         try:
-            with open("/proc/cpuinfo", "r") as f:
+            with open("/proc/cpuinfo") as f:
                 for line in f:
                     if line.startswith("model name"):
                         cpu_model = line.split(":", 1)[1].strip()
@@ -44,7 +44,7 @@ def get_system_environment(harness_bin):
     # 3. Rust Compiler Version
     rustc_ver = "Unknown"
     try:
-        res = subprocess.run(["rustc", "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        res = subprocess.run(["rustc", "--version"], capture_output=True, text=True)
         if res.returncode == 0:
             rustc_ver = res.stdout.strip()
     except Exception:

@@ -32,7 +32,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools" / "measure"))
 
-from spectral.common import DSD_RATES, ORDERS, ensure_harness_binary, run_harness  # noqa: E402
+from spectral.common import DSD_RATES, NTF_PRESET, ORDERS, ensure_harness_binary, run_harness  # noqa: E402
 from spectral.environment import get_system_environment  # noqa: E402
 
 BENCHMARKS_DIR = REPO_ROOT / "docs" / "benchmarks"
@@ -146,6 +146,7 @@ def run_modulator(harness_bin, pin, blocks):
                     harness_bin,
                     f"bench_{rate_str}_{apod}_ord{order}",
                     ["--mode", "benchmark", "--rate", rate_str, "--order", str(order), "--apodization", apod] + extra,
+                    ntf=NTF_PRESET,
                 )
                 results[order].append(meta)
                 print(

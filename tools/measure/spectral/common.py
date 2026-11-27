@@ -67,7 +67,7 @@ class Section:
 
 def run_cmd(cmd, cwd=REPO_ROOT):
     """Executes a command and exits on error."""
-    res = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
     if res.returncode != 0:
         print(f"Error running {' '.join(cmd)}:\n{res.stderr}", file=sys.stderr)
         sys.exit(1)
@@ -84,14 +84,15 @@ def ensure_harness_binary():
     return bin_path
 
 
-def run_harness(harness_bin, stem, args, *, with_bin=False, ntf=NTF_PRESET):
+def run_harness(harness_bin, stem, args, *, with_bin=False, ntf=None):
     """Runs the harness; returns (parsed JSON metadata, path of the bitstream or None).
 
-    Outputs land in TMP_DIR as <stem>.json (and <stem>.bin when with_bin). Modulator runs (`--order`) use preset `ntf`.
+    Outputs land in TMP_DIR as <stem>.json (and <stem>.bin when with_bin). `ntf` is the modulator NTF preset passed as
+    `--ntf`; modes that do not take it (e.g. `benchmark-pipeline`, which pins its own preset) leave it None.
     """
     json_out = TMP_DIR / f"{stem}.json"
     cmd = [str(harness_bin), *args]
-    if "--order" in args:
+    if ntf is not None:
         cmd += ["--ntf", ntf]
     bin_out = None
     if with_bin:
@@ -99,6 +100,6 @@ def run_harness(harness_bin, stem, args, *, with_bin=False, ntf=NTF_PRESET):
         cmd += ["--out-bin", str(bin_out)]
     cmd += ["--out-json", str(json_out)]
     run_cmd(cmd)
-    with open(json_out, "r") as jf:
+    with open(json_out) as jf:
         meta = json.load(jf)
     return meta, bin_out

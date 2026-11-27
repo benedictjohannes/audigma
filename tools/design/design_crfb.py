@@ -37,8 +37,6 @@ from pathlib import Path
 import numpy as np
 import scipy
 import scipy.signal as signal
-from scipy.optimize import root_scalar
-
 from dsm_analysis import (
     AUDIBILITY_DR_A_DB,
     AUDIBILITY_SPUR_DBFS,
@@ -51,7 +49,7 @@ from dsm_analysis import (
     feedback_gammas,
     simulate_crfb,
 )
-
+from scipy.optimize import root_scalar
 
 B_AUDIO_HZ = 20000.0
 DESIGNS_PATH = Path(__file__).resolve().parent / "crfb_designs.json"

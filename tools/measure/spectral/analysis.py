@@ -1,7 +1,6 @@
 """Bitstream analysis helpers shared by the direct and cascade sections."""
 
 import numpy as np
-
 from dsm_analysis import (
     FLOOR_MARGIN_DB,
     analyze_record,

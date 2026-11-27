@@ -7,7 +7,6 @@ at most 0.01 dB. Method check: compiled banks must equal `design_src.py`.
 """
 
 import numpy as np
-
 from dsm_analysis import TRANSPARENCY_SPUR_DBFS
 
 from .common import FILTER_PASSBAND_DEV_DB, Section, run_harness
