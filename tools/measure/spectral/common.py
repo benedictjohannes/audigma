@@ -34,6 +34,7 @@ def quality_tier(rate_str):
     """'A' (DSD64, both families: audibility anchor) or 'B' (DSD128 and above: audibility + 24-bit transparency)."""
     return "A" if rate_str.split("_")[0] == "dsd64" else "B"
 
+
 N_SAMPLES = 1_048_576
 ORDERS = [5, 7]
 

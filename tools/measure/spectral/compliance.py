@@ -45,19 +45,37 @@ def render(env_info, direct_results, stability_results, cascade_filters_res, fai
 
     # DSD silence byte (0x69) and absence of rail lock (0x00 / 0xFF).
     total_silence_bits = sum(s["samples"] for order in ORDERS for s in stability_results[order]["silence"])
-    total_zero_bytes = sum(s.get("zero_bytes_count", 0) for order in ORDERS for s in stability_results[order]["silence"])
-    total_full_bytes = sum(s.get("full_bytes_count", 0) for order in ORDERS for s in stability_results[order]["silence"])
+    total_zero_bytes = sum(
+        s.get("zero_bytes_count", 0) for order in ORDERS for s in stability_results[order]["silence"]
+    )
+    total_full_bytes = sum(
+        s.get("full_bytes_count", 0) for order in ORDERS for s in stability_results[order]["silence"]
+    )
     total_idle_0x69 = sum(o.get("idle_0x69_count", 0) for order in ORDERS for o in stability_results[order]["overload"])
-    total_overload_zeros = sum(o.get("zero_0x00_count", 0) for order in ORDERS for o in stability_results[order]["overload"])
-    silence_byte_compliant = total_zero_bytes == 0 and total_full_bytes == 0 and total_idle_0x69 > 0 and total_overload_zeros == 0
+    total_overload_zeros = sum(
+        o.get("zero_0x00_count", 0) for order in ORDERS for o in stability_results[order]["overload"]
+    )
+    silence_byte_compliant = (
+        total_zero_bytes == 0 and total_full_bytes == 0 and total_idle_0x69 > 0 and total_overload_zeros == 0
+    )
     silence_val_str = f"0x69 idle pattern confirmed ({total_idle_0x69:,} clamp bytes); 0 rail-lock bytes (0x00/0xFF) across {total_silence_bits:,} silence bits"
     if not silence_byte_compliant:
         failed_checks.append("DSD Silence Byte Invariant (0x69) / Rail Lock")
 
     rows = [
         ("Baseband OSR Calculation", "`Design.md §4.1`", osr_val_str, osr_compliant),
-        ("Cascade Image Rejection & Passband (implemented, all settings, all K)", "`Design.md §4.2`, `§8.6`", rej_str, filters_ok),
-        ("Modulator Stability Envelope", "`Design.md §4.3`", "Bounded states across silence, DC (+0.5), multitone, step overload recovery", stability_compliant),
+        (
+            "Cascade Image Rejection & Passband (implemented, all settings, all K)",
+            "`Design.md §4.2`, `§8.6`",
+            rej_str,
+            filters_ok,
+        ),
+        (
+            "Modulator Stability Envelope",
+            "`Design.md §4.3`",
+            "Bounded states across silence, DC (+0.5), multitone, step overload recovery",
+            stability_compliant,
+        ),
         ("DSD Silence Byte Invariant", "`Design.md §1.3`", silence_val_str, silence_byte_compliant),
         ("Hardware FTZ/DAZ", "`Design.md §4.1`", env_info["ftz_daz_status"], env_info["ftz_daz_active"] is True),
     ]

@@ -21,9 +21,7 @@ def get_system_environment(harness_bin):
             pass
     elif sys_name == "Darwin":
         try:
-            cpu_model = subprocess.check_output(
-                ["sysctl", "-n", "machdep.cpu.brand_string"], text=True
-            ).strip()
+            cpu_model = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
         except Exception:
             pass
     elif sys_name == "Windows":

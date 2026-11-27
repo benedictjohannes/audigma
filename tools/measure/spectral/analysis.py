@@ -34,4 +34,3 @@ def fmt_snr(r):
     if floor_limited(r):
         return f">= {r['analysis_floor_db'] - FLOOR_MARGIN_DB:.0f} dB"
     return f"{r['snr_db']:.2f} dB"
-

@@ -67,7 +67,9 @@ def generate_tables_rs(halfband, src, crfb):
     code.append("    pub g2: f64,")
     code.append("    /// Quantizer DAC feedback gains a1..a5.")
     code.append("    pub a: [f64; 5],")
-    code.append("    /// Feedback of the quantizer output into each state of the expanded loop: gamma_k = a_1 + ... + a_k (all >= 0).")
+    code.append(
+        "    /// Feedback of the quantizer output into each state of the expanded loop: gamma_k = a_1 + ... + a_k (all >= 0)."
+    )
     code.append("    pub gamma: [f64; 5],")
     code.append("    /// Input feed-in gain b1 calibrated for exact unity DC STF gain.")
     code.append("    pub b1: f64,")
@@ -90,7 +92,9 @@ def generate_tables_rs(halfband, src, crfb):
     code.append("    pub g3: f64,")
     code.append("    /// Quantizer DAC feedback gains a1..a7.")
     code.append("    pub a: [f64; 7],")
-    code.append("    /// Feedback of the quantizer output into each state of the expanded loop: gamma_k = a_1 + ... + a_k (all >= 0).")
+    code.append(
+        "    /// Feedback of the quantizer output into each state of the expanded loop: gamma_k = a_1 + ... + a_k (all >= 0)."
+    )
     code.append("    pub gamma: [f64; 7],")
     code.append("    /// Input feed-in gain b1 calibrated for exact unity DC STF gain.")
     code.append("    pub b1: f64,")
@@ -116,7 +120,7 @@ def generate_tables_rs(halfband, src, crfb):
                 else:
                     note = f"anchors missed at every H_inf <= {d['H_inf']}, baseline kept"
                 code.append(
-                    f"/// {order}th-order CRFB, {rate}, `modulator_ntf = \"{preset}\"` (f_bit={cell['f_bit_hz']} Hz, "
+                    f'/// {order}th-order CRFB, {rate}, `modulator_ntf = "{preset}"` (f_bit={cell["f_bit_hz"]} Hz, '
                     f"OSR={cell['osr']:.2f}, H_inf={d['H_inf']:.2f}, {note})."
                 )
                 code.append(f"pub const {_crfb_const(order, rate, preset)}: {struct[order]} = {struct[order]} {{")
@@ -172,7 +176,9 @@ def generate_tables_rs(halfband, src, crfb):
     # Apodizing stage-0 filters per pass edge and phase (44.1 kHz), plus the single 48 kHz design.
     apod = halfband["apodizing"]
     # (const prefix, AppliedApodization variant, label, phase records)
-    apod_tables = [(f"APODIZING_{edge}", f"PassEdge{edge}", f"pass edge {edge} Hz", modes) for edge, modes in apod.items()]
+    apod_tables = [
+        (f"APODIZING_{edge}", f"PassEdge{edge}", f"pass edge {edge} Hz", modes) for edge, modes in apod.items()
+    ]
     apod_tables.append(("APODIZING_48K", "Stop24000", "48 kHz source, pass edge 20000 Hz", halfband["apodizing_48k"]))
     for prefix, _, label, modes in apod_tables:
         for phase_key, suffix in (("linear", "LINEAR"), ("minimum", "MINIMUM")):
@@ -194,8 +200,12 @@ def generate_tables_rs(halfband, src, crfb):
     code.append("    General(&'static [f64]),")
     code.append("}\n")
 
-    code.append("/// Linear-phase half-band odd taps of 2x stage `stage` (interpolation stage index, or the decimator's")
-    code.append("/// stage counted back from its output). Stages beyond the table reuse the last (most relaxed) design.")
+    code.append(
+        "/// Linear-phase half-band odd taps of 2x stage `stage` (interpolation stage index, or the decimator's"
+    )
+    code.append(
+        "/// stage counted back from its output). Stages beyond the table reuse the last (most relaxed) design."
+    )
     code.append("pub fn get_halfband_odd_taps(stage: usize) -> &'static [f64] {")
     code.append("    match stage {")
     for k in range(len(stages)):
@@ -224,7 +234,9 @@ def generate_tables_rs(halfband, src, crfb):
     code.append("            (AppliedApodization::Off, _) => None,")
     for prefix, variant, _, _ in apod_tables:
         for ph, suffix in (("Linear", "LINEAR"), ("Minimum", "MINIMUM")):
-            code.append(f"            (AppliedApodization::{variant}, FilterPhase::{ph}) => Some(&{prefix}_{suffix}_TAPS),")
+            code.append(
+                f"            (AppliedApodization::{variant}, FilterPhase::{ph}) => Some(&{prefix}_{suffix}_TAPS),"
+            )
     code.append("        };")
     code.append("        if let Some(taps) = apodizing {")
     code.append("            return HalfBandTaps::General(taps);")
@@ -238,7 +250,9 @@ def generate_tables_rs(halfband, src, crfb):
 
     # Export the polyphase SRC design parameters; the banks are built from the closed-form
     # prototype when a resampler is constructed (tools/design/design_src.py, fir::src_prototype).
-    code.append("/// SRC prototype cutoff, as a fraction of the lower of the two rates (Design.md §4.2, `design_src.py`).")
+    code.append(
+        "/// SRC prototype cutoff, as a fraction of the lower of the two rates (Design.md §4.2, `design_src.py`)."
+    )
     code.append(f"pub const SRC_CUTOFF: f64 = {src['cutoff']!r};")
     code.append(f"/// SRC passband edge (20 kHz at 44.1 kHz), as a fraction of the lower rate.")
     code.append(f"pub const SRC_PASS_EDGE: f64 = {src['pass_edge']!r};")

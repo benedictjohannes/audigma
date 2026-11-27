@@ -106,9 +106,7 @@ def analyze_record(v, f_bit_hz, k_bin):
 def a_weighting_db(f):
     """IEC 61672 A-weighting in dB (0 dB at 1 kHz)."""
     f2 = np.asarray(f, dtype=float) ** 2
-    ra = (12194.0**2 * f2**2) / (
-        (f2 + 20.6**2) * np.sqrt((f2 + 107.7**2) * (f2 + 737.9**2)) * (f2 + 12194.0**2)
-    )
+    ra = (12194.0**2 * f2**2) / ((f2 + 20.6**2) * np.sqrt((f2 + 107.7**2) * (f2 + 737.9**2)) * (f2 + 12194.0**2))
     return 20.0 * np.log10(np.maximum(ra, 1e-300)) + 2.0
 
 
@@ -201,7 +199,9 @@ def analyze_components(v, f_bit_hz, k_bins, ref_db=0.0):
     # Spur centres stay one lobe inside the band: a component just outside 20 Hz-20 kHz (an out-of-band product,
     # the DC lobe) would otherwise leak into the edge bins and read as an in-band spur.
     df = freqs[1]
-    inner = (freqs[noise_bins] >= 20.0 + (LOBE_HALF_WIDTH + 1) * df) & (freqs[noise_bins] <= B_AUDIO_HZ - (LOBE_HALF_WIDTH + 1) * df)
+    inner = (freqs[noise_bins] >= 20.0 + (LOBE_HALF_WIDTH + 1) * df) & (
+        freqs[noise_bins] <= B_AUDIO_HZ - (LOBE_HALF_WIDTH + 1) * df
+    )
     prom = np.where(inner, prom, 0.0)
     i = int(np.argmax(prom))
 
@@ -222,8 +222,10 @@ def analyze_components(v, f_bit_hz, k_bins, ref_db=0.0):
         "spur_db": level(groups[i]),
         "spur_hz": float(freqs[noise_bins[i]]),
         "spur_prominence_db": float(10.0 * np.log10(prom[i])),
-        "ultrasonic_db": {f"{lo / 1e3:g}-{hi / 1e3:g}k": level(np.sum(p[(freqs > lo) & (freqs <= hi)]))
-                          for lo, hi in ULTRASONIC_BANDS_HZ},
+        "ultrasonic_db": {
+            f"{lo / 1e3:g}-{hi / 1e3:g}k": level(np.sum(p[(freqs > lo) & (freqs <= hi)]))
+            for lo, hi in ULTRASONIC_BANDS_HZ
+        },
     }
     if tones:
         res["snr_db"] = 10.0 * np.log10(total_tone / max(noise, 1e-300))

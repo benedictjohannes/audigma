@@ -148,7 +148,9 @@ def main():
     for label, s in (("48k->44.1k", 147 / 160), ("96k->44.1k", 147 / 320)):
         t = taps_for_scale(s, d["taps_unity"])
         m = response_metrics(s, t)
-        print(f"  {label}: taps={t}, passband dev={m['passband_dev_db']:.2e} dB, rejection={m['stopband_rejection_db']:.1f} dB")
+        print(
+            f"  {label}: taps={t}, passband dev={m['passband_dev_db']:.2e} dB, rejection={m['stopband_rejection_db']:.1f} dB"
+        )
 
 
 if __name__ == "__main__":

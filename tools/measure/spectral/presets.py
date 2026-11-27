@@ -47,27 +47,62 @@ def _cells():
             for preset in NTF_PRESETS:
                 coeffs = designs[str(order)][rate_str.upper()]["presets"][preset]
                 key = repr(coeffs["coefficients"])
-                out.append((order, rate_str, preset, preset_design(designs, order, rate_str.upper(), preset),
-                            coeffs.get("meets_target"), seen.get(key)))
+                out.append(
+                    (
+                        order,
+                        rate_str,
+                        preset,
+                        preset_design(designs, order, rate_str.upper(), preset),
+                        coeffs.get("meets_target"),
+                        seen.get(key),
+                    )
+                )
                 seen.setdefault(key, preset)
     return out
 
 
 def _direct(harness_bin, order, rate_str, preset, amp_db):
     meta, bin_out = run_harness(
-        harness_bin, f"preset_{preset}_direct_{rate_str}_ord{order}",
-        ["--mode", "direct-sine", "--rate", rate_str, "--order", str(order), "--samples", str(N_SAMPLES),
-         "--amp-db", f"{amp_db:g}", "--dither", "none"],
-        with_bin=True, ntf=preset,
+        harness_bin,
+        f"preset_{preset}_direct_{rate_str}_ord{order}",
+        [
+            "--mode",
+            "direct-sine",
+            "--rate",
+            rate_str,
+            "--order",
+            str(order),
+            "--samples",
+            str(N_SAMPLES),
+            "--amp-db",
+            f"{amp_db:g}",
+            "--dither",
+            "none",
+        ],
+        with_bin=True,
+        ntf=preset,
     )
     return meta, bin_out
 
 
 def _limit(harness_bin, order, rate_str, preset, seed, margin_db):
     meta, _ = run_harness(
-        harness_bin, f"preset_{preset}_limit_{rate_str}_ord{order}_seed{seed}_m{margin_db:g}",
-        ["--mode", "input-limit", "--rate", rate_str, "--order", str(order), "--samples", str(INPUT_LIMIT_SAMPLES),
-         "--seed", str(seed), "--margin-db", f"{margin_db:g}"],
+        harness_bin,
+        f"preset_{preset}_limit_{rate_str}_ord{order}_seed{seed}_m{margin_db:g}",
+        [
+            "--mode",
+            "input-limit",
+            "--rate",
+            rate_str,
+            "--order",
+            str(order),
+            "--samples",
+            str(INPUT_LIMIT_SAMPLES),
+            "--seed",
+            str(seed),
+            "--margin-db",
+            f"{margin_db:g}",
+        ],
         ntf=preset,
     )
     return meta
@@ -83,12 +118,15 @@ def run(harness_bin):
 
     with ThreadPoolExecutor(workers) as ex:
         chain_jobs = {
-            (o, r, p): [ex.submit(_run_one, harness_bin, o, r, *s, True, p) for s in stimuli] for o, r, p, *_ in measured
+            (o, r, p): [ex.submit(_run_one, harness_bin, o, r, *s, True, p) for s in stimuli]
+            for o, r, p, *_ in measured
         }
         amps = {(o, r, p): min(DIRECT_AMP_DB, d["max_stable_input_dbfs"] - 1.0) for o, r, p, d, *_ in measured}
         direct_jobs = {key: ex.submit(_direct, harness_bin, *key, amps[key]) for key in amps}
         limit_jobs = {
-            key: {m: [ex.submit(_limit, harness_bin, *key, s, m) for s in LIMIT_SEEDS] for m in (0.0, -PROBE_ABOVE_L_DB)}
+            key: {
+                m: [ex.submit(_limit, harness_bin, *key, s, m) for s in LIMIT_SEEDS] for m in (0.0, -PROBE_ABOVE_L_DB)
+            }
             for key in amps
         }
         chain = {key: [f.result() for f in fs] for key, fs in chain_jobs.items()}
@@ -112,7 +150,9 @@ def run(harness_bin):
         src = (order, rate_str, dup or preset)
         recs = chain[src]
         by_id = {(r["id"], r["margin"]): r for r in recs}
-        floor = analysis_floor_dbfs(designs[src], design["f_bit_hz"], by_id[("silence", PRODUCTION_MARGIN_DB)]["gain_db"])
+        floor = analysis_floor_dbfs(
+            designs[src], design["f_bit_hz"], by_id[("silence", PRODUCTION_MARGIN_DB)]["gain_db"]
+        )
         results[(order, rate_str, preset)] = {
             "design": design,
             "meets_target": meets_target,
@@ -126,9 +166,11 @@ def run(harness_bin):
             "quality": quality_metrics(recs, by_id[("1k_-60", PRODUCTION_MARGIN_DB)], floor),
         }
         q = results[(order, rate_str, preset)]["quality"]
-        print(f"  [{preset:16s}] Order {order} {rate_str.upper():10s}: H_inf {design['H_inf']:.2f}, "
-              f"L {design['max_stable_input_dbfs']:.2f}, DR(A) {q['dr']:6.1f} dB, bit mismatches {mismatches[src]}"
-              + (f" (same design as {dup})" if dup else ""))
+        print(
+            f"  [{preset:16s}] Order {order} {rate_str.upper():10s}: H_inf {design['H_inf']:.2f}, "
+            f"L {design['max_stable_input_dbfs']:.2f}, DR(A) {q['dr']:6.1f} dB, bit mismatches {mismatches[src]}"
+            + (f" (same design as {dup})" if dup else "")
+        )
     return results
 
 
@@ -182,7 +224,7 @@ table it selects (harness `--ntf`). Per cell:
 - **Bit-exact:** a direct sine (no dither, {DIRECT_AMP_DB:g} dBFS or 1 dB below `L` where that is lower) equals, bit for bit,
   the Python reference loop with the pinned coefficients of that preset (`crfb_designs.json`).
 - **Overloads at L:** the production modulator (TPDF dither) at exactly the table's `L`, DC and 50 Hz-20 kHz sines, 2^21 bits
-  each (as in the modulator report), with {len(LIMIT_SEEDS)} dither streams (seeds {', '.join(map(str, LIMIT_SEEDS))}; 12345 is the
+  each (as in the modulator report), with {len(LIMIT_SEEDS)} dither streams (seeds {", ".join(map(str, LIMIT_SEEDS))}; 12345 is the
   production default); per stimulus, the overloads summed over the streams. Any overload fails the run.
 - **Above L:** the same check {PROBE_ABOVE_L_DB:g} dB above `L` (one guard step), reported only: the streams that overload
   there and at which stimuli. Overloads here mean `L` has no measured headroom in that cell.
@@ -212,7 +254,9 @@ table it selects (harness `--ntf`). Per cell:
                     failures.append(f"Presets: {tag} differs from its pinned design ({r['mismatches']} bits)")
                 at_l0 = r["limit"]["at_l"][0]
                 if abs(at_l0["limit_dbfs"] - d["max_stable_input_dbfs"]) > 1e-9:
-                    failures.append(f"Presets: {tag} compiled L {at_l0['limit_dbfs']} != design {d['max_stable_input_dbfs']}")
+                    failures.append(
+                        f"Presets: {tag} compiled L {at_l0['limit_dbfs']} != design {d['max_stable_input_dbfs']}"
+                    )
                 if lim_seeds:
                     failures.append(f"Presets: {tag} overloads at L (dither seeds {', '.join(map(str, lim_seeds))})")
                 if chain_ovl:
@@ -220,7 +264,9 @@ table it selects (harness `--ntf`). Per cell:
                 for x in r["records"]:
                     for f, dev, tol in zip(x["tone_hz"], x["level_dev_db"], x["level_tol_db"]):
                         if abs(dev) > tol:
-                            failures.append(f"Presets: {tag} level error {dev:+.4f} dB at {f / 1e3:.2f} kHz ({x['id']})")
+                            failures.append(
+                                f"Presets: {tag} level error {dev:+.4f} dB at {f / 1e3:.2f} kHz ({x['id']})"
+                            )
                 verdict, miss = _verdict(r, preset)
                 if miss:
                     failures.append(f"Presets: {tag} target: {miss}")

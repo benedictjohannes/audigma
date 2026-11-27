@@ -86,7 +86,9 @@ def main():
         d_sec, s_sec = direct.render(direct_results), stability.render(stability_results)
         stability_ok = not s_sec.failures
         matrix = summary.matrix(direct_results, oracle_results, stability_results)
-        report.write_family("modulator", [d_sec, s_sec], preamble=f"\n## Modulator Architecture & Selection Matrix\n\n{matrix}\n")
+        report.write_family(
+            "modulator", [d_sec, s_sec], preamble=f"\n## Modulator Architecture & Selection Matrix\n\n{matrix}\n"
+        )
         failures["modulator"] = d_sec.failures + s_sec.failures
         results["modulator"] = (direct_results, stability_results)
         d64_5 = next(r for r in direct_results[5] if r["rate"] == "DSD64")
@@ -121,7 +123,9 @@ def main():
         def worst_spur(case):
             return max(r["spur_dbc"] for b, r in zip(case["tones_base"], case["rows"]) if b <= 18000)
 
-        inband = max(r["inband_error_db"] for c in res["rational"] + res["rational_extra"] + res["asrc"] for r in c["rows"])
+        inband = max(
+            r["inband_error_db"] for c in res["rational"] + res["rational_extra"] + res["asrc"] for r in c["rows"]
+        )
         headlines["resampler"] = (
             f"Worst spur on 1-18 kHz tones: 44.1k->48k {worst_spur(up):.0f} dBc, 48k->44.1k {worst_spur(down):.0f} dBc, "
             f"ASRC at +50 ppm {worst_spur(drift):.0f} dBc; worst in-band error {inband:.1f} dB re input (requirement <= -141); "
@@ -156,8 +160,12 @@ def main():
     if full:
         direct_results, stability_results = results["modulator"]
         text, all_failed = compliance.render(
-            env_info, direct_results, stability_results, results["cascade"],
-            [f for fam in failures.values() for f in fam], stability_ok,
+            env_info,
+            direct_results,
+            stability_results,
+            results["cascade"],
+            [f for fam in failures.values() for f in fam],
+            stability_ok,
         )
         path = report.write_index(headlines, text)
         print(f"\nWrote {path} and the family reports.")

@@ -11,7 +11,9 @@ def _base_args(mode, rate_str, order):
 
 
 def run(harness_bin):
-    stability_results = {order: {"silence": [], "dc": [], "multitone": [], "overload": [], "input_limit": []} for order in ORDERS}
+    stability_results = {
+        order: {"silence": [], "dc": [], "multitone": [], "overload": [], "input_limit": []} for order in ORDERS
+    }
     print("\n=== 3. Stability & Envelope Verification ===")
     for order in ORDERS:
         print(f"\n>> Stability Verification Order {order}:")
@@ -20,46 +22,61 @@ def run(harness_bin):
             meta, _ = run_harness(
                 harness_bin, f"silence_{rate_str}_ord{order}", _base_args("silence", rate_str, order), with_bin=True
             )
-            stability_results[order]["silence"].append({
-                "rate": rate_str.upper(),
-                "order": order,
-                "samples": meta["samples"],
-                "ones_ratio": meta["ones_ratio"],
-                "zero_bytes_count": meta.get("zero_bytes_count", 0),
-                "full_bytes_count": meta.get("full_bytes_count", 0),
-                "max_state": meta["max_state"],
-                "overload_count": meta["overload_count"],
-            })
+            stability_results[order]["silence"].append(
+                {
+                    "rate": rate_str.upper(),
+                    "order": order,
+                    "samples": meta["samples"],
+                    "ones_ratio": meta["ones_ratio"],
+                    "zero_bytes_count": meta.get("zero_bytes_count", 0),
+                    "full_bytes_count": meta.get("full_bytes_count", 0),
+                    "max_state": meta["max_state"],
+                    "overload_count": meta["overload_count"],
+                }
+            )
 
         # DC offset (+0.5) across all 8 rate/family cases
         for rate_str, _, _ in DIRECT_RATES:
             meta, _ = run_harness(harness_bin, f"dc_{rate_str}_ord{order}", _base_args("dc", rate_str, order))
-            stability_results[order]["dc"].append({
-                "rate": rate_str.upper(),
-                "order": order,
-                "dc_val": meta["dc_val"],
-                "ones_ratio": meta["ones_ratio"],
-                "max_state": meta["max_state"],
-                "peak_state": max(meta["max_state"]),
-                "overload_count": meta["overload_count"],
-            })
+            stability_results[order]["dc"].append(
+                {
+                    "rate": rate_str.upper(),
+                    "order": order,
+                    "dc_val": meta["dc_val"],
+                    "ones_ratio": meta["ones_ratio"],
+                    "max_state": meta["max_state"],
+                    "peak_state": max(meta["max_state"]),
+                    "overload_count": meta["overload_count"],
+                }
+            )
 
         # Multitone burst
         for rate_str in DSD_RATES:
             meta, _ = run_harness(
                 harness_bin, f"multitone_{rate_str}_ord{order}", _base_args("multitone", rate_str, order)
             )
-            stability_results[order]["multitone"].append({
-                "rate": rate_str.upper(),
-                "order": order,
-                "max_state": meta["max_state"],
-                "peak_state": max(meta["max_state"]),
-                "overload_count": meta["overload_count"],
-            })
+            stability_results[order]["multitone"].append(
+                {
+                    "rate": rate_str.upper(),
+                    "order": order,
+                    "max_state": meta["max_state"],
+                    "peak_state": max(meta["max_state"]),
+                    "overload_count": meta["overload_count"],
+                }
+            )
 
         # Production modulator at its compiled input limit L (DC + tones, 2^21 bits each)
         for rate_str, _, _ in DIRECT_RATES:
-            args = ["--mode", "input-limit", "--rate", rate_str, "--order", str(order), "--samples", str(INPUT_LIMIT_SAMPLES)]
+            args = [
+                "--mode",
+                "input-limit",
+                "--rate",
+                rate_str,
+                "--order",
+                str(order),
+                "--samples",
+                str(INPUT_LIMIT_SAMPLES),
+            ]
             meta, _ = run_harness(harness_bin, f"limit_{rate_str}_ord{order}", args)
             stability_results[order]["input_limit"].append({"rate": rate_str.upper(), **meta})
 
@@ -68,20 +85,22 @@ def run(harness_bin):
             meta, _ = run_harness(
                 harness_bin, f"overload_{rate_str}_ord{order}", _base_args("overload", rate_str, order), with_bin=True
             )
-            stability_results[order]["overload"].append({
-                "rate": rate_str.upper(),
-                "order": order,
-                "overload_count": meta["overload_count"],
-                "step_overloads": meta["step_overloads"],
-                "tail_overloads": meta["tail_overloads"],
-                "recovered_stable": meta["recovered_stable"],
-                "idle_0x69_count": meta.get("overload_idle_0x69_count", 0),
-                "zero_0x00_count": meta.get("overload_zero_0x00_count", 0),
-                "tail_rail_bytes": meta["tail_rail_bytes"],
-                "tail_error_rms": meta["tail_error_rms"],
-                "reference_error_rms": meta["reference_error_rms"],
-                "state_after_recovery": meta["state_after_recovery"],
-            })
+            stability_results[order]["overload"].append(
+                {
+                    "rate": rate_str.upper(),
+                    "order": order,
+                    "overload_count": meta["overload_count"],
+                    "step_overloads": meta["step_overloads"],
+                    "tail_overloads": meta["tail_overloads"],
+                    "recovered_stable": meta["recovered_stable"],
+                    "idle_0x69_count": meta.get("overload_idle_0x69_count", 0),
+                    "zero_0x00_count": meta.get("overload_zero_0x00_count", 0),
+                    "tail_rail_bytes": meta["tail_rail_bytes"],
+                    "tail_error_rms": meta["tail_error_rms"],
+                    "reference_error_rms": meta["reference_error_rms"],
+                    "state_after_recovery": meta["state_after_recovery"],
+                }
+            )
     return stability_results
 
 

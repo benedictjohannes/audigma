@@ -60,8 +60,22 @@ def _run_src(harness_bin, stem, src_mode, in_hz, out_hz, ppm, tones_in):
     meta, bin_out = run_harness(
         harness_bin,
         stem,
-        ["--mode", "src-tone", "--src-mode", src_mode, "--in-hz", str(in_hz), "--out-hz", str(out_hz),
-         "--ppm", str(ppm), "--tones-hz", ",".join(map(str, tones_in)), "--n-out", str(N_OUT)],
+        [
+            "--mode",
+            "src-tone",
+            "--src-mode",
+            src_mode,
+            "--in-hz",
+            str(in_hz),
+            "--out-hz",
+            str(out_hz),
+            "--ppm",
+            str(ppm),
+            "--tones-hz",
+            ",".join(map(str, tones_in)),
+            "--n-out",
+            str(N_OUT),
+        ],
         with_bin=True,
     )
     data = load_f64(bin_out).reshape(len(tones_in), N_OUT)
@@ -98,12 +112,22 @@ def _bank(harness_bin, mode, in_hz, out_hz):
     bank = load_f64(bin_out).reshape(meta["rows"], taps)
     bin_out.unlink()
     first = meta["first_phase"]
-    entry = {"mode": mode, "in_hz": in_hz, "out_hz": out_hz, "phases": phases, "taps": taps, "rows": meta["rows"], "scale": meta["scale"]}
+    entry = {
+        "mode": mode,
+        "in_hz": in_hz,
+        "out_hz": out_hz,
+        "phases": phases,
+        "taps": taps,
+        "rows": meta["rows"],
+        "scale": meta["scale"],
+    }
     if design_src is not None:
         ref_taps = design_src.taps_for_scale(meta["scale"], design_src.design_unity_taps())
         entry["ref_taps"] = ref_taps
         if ref_taps == taps:
-            ref = np.array([design_src.bank_row((first + r) / phases, meta["scale"], taps)[::-1] for r in range(meta["rows"])])
+            ref = np.array(
+                [design_src.bank_row((first + r) / phases, meta["scale"], taps)[::-1] for r in range(meta["rows"])]
+            )
             entry["max_diff"] = float(np.max(np.abs(ref - bank)))
     # Prototype sampled at `phases` points per input sample, rebuilt from the rows for phases 0..phases-1
     # (rows are stored reversed, oldest input first): h[i * phases + p] = row_p[taps - 1 - i].
@@ -114,7 +138,10 @@ def _bank(harness_bin, mode, in_hz, out_hz):
     f = np.fft.rfftfreq(nfft, 1.0 / phases) * in_hz  # Hz
     db = 20 * np.log10(np.maximum(np.abs(spec), 1e-300))
     low = min(in_hz, out_hz)
-    entry["gain"] = {x: float(np.interp(x, f, db)) for x in (18_000 / 44_100 * low, 20_000 / 44_100 * low, 21_000 / 44_100 * low, 0.5 * low)}
+    entry["gain"] = {
+        x: float(np.interp(x, f, db))
+        for x in (18_000 / 44_100 * low, 20_000 / 44_100 * low, 21_000 / 44_100 * low, 0.5 * low)
+    }
     pb = f <= 20_000 / 44_100 * low
     entry["passband_dev_db"] = float(np.max(np.abs(db[pb])))
     entry["stop_rejection_db"] = float(-db[f >= 24_100 / 44_100 * low].max())
@@ -130,7 +157,9 @@ def run(harness_bin):
             ("48k -> 44.1k", 48_000, 44_100, DOWN_EXTRA_HZ),
         ):
             tones = [t * m for t in TONES_HZ + extra]
-            case = _run_src(harness_bin, f"src_rat_{in_base}_{out_base}_x{m}", "rational", in_base * m, out_base * m, 0.0, tones)
+            case = _run_src(
+                harness_bin, f"src_rat_{in_base}_{out_base}_x{m}", "rational", in_base * m, out_base * m, 0.0, tones
+            )
             case.update(label=label, mult=m, tones_base=TONES_HZ + extra)
             res["rational"].append(case)
             worst = max(r["spur_dbc"] for r in case["rows"][:4])
@@ -193,7 +222,9 @@ from the rows (`h[i*phases + p] = row_p[i]`). Gains are relative to DC at the st
         g = list(e["gain"].values())
         diff = e.get("max_diff")
         if e["passband_dev_db"] > FILTER_PASSBAND_DEV_DB:
-            failures.append(f"Resampler bank {e['mode']} {e['in_hz']}->{e['out_hz']}: passband deviation {e['passband_dev_db']:.1e} dB")
+            failures.append(
+                f"Resampler bank {e['mode']} {e['in_hz']}->{e['out_hz']}: passband deviation {e['passband_dev_db']:.1e} dB"
+            )
         if design_src is not None and (diff is None or diff > BANK_MISMATCH_TOL):
             failures.append(f"Resampler bank {e['mode']} {e['in_hz']}->{e['out_hz']} differs from design_src.py")
         text += (
@@ -211,7 +242,9 @@ The frequencies are those of a 44.1 kHz-family lower rate scaled to the actual o
     for name, c in cases:
         for base, r in zip(c["tones_base"], c["rows"]):
             if r["inband_error_db"] > TRANSPARENCY_SPUR_DBFS:
-                failures.append(f"Resampler {name}, {base / 1000:g} kHz tone: in-band error {r['inband_error_db']:.1f} dB re input")
+                failures.append(
+                    f"Resampler {name}, {base / 1000:g} kHz tone: in-band error {r['inband_error_db']:.1f} dB re input"
+                )
             if worst_row is None or r["inband_error_db"] > worst_row["inband_error_db"]:
                 worst_name, worst_row, worst_base = name, r, base
     text += f"""
@@ -223,9 +256,9 @@ alias when that lands in band) must be at most {TRANSPARENCY_SPUR_DBFS:.0f} dB r
 full-scale input; every bank's passband deviation (0-20 kHz) must be at most {FILTER_PASSBAND_DEV_DB} dB. The tones are measured at
 -6 dBFS; the figures scale with the input level (the resampler is linear), so they hold at 0 dBFS.
 
-Worst in-band error over {sum(len(c['rows']) for _, c in cases)} tones in {len(cases)} cases: **{worst_row['inband_error_db']:.1f} dB re input**
-({worst_name}, {worst_base / 1000:g} kHz tone; margin {TRANSPARENCY_SPUR_DBFS - worst_row['inband_error_db']:.1f} dB). Worst passband deviation:
-{max(e['passband_dev_db'] for e in res['banks']):.1e} dB.
+Worst in-band error over {sum(len(c["rows"]) for _, c in cases)} tones in {len(cases)} cases: **{worst_row["inband_error_db"]:.1f} dB re input**
+({worst_name}, {worst_base / 1000:g} kHz tone; margin {TRANSPARENCY_SPUR_DBFS - worst_row["inband_error_db"]:.1f} dB). Worst passband deviation:
+{max(e["passband_dev_db"] for e in res["banks"]):.1e} dB.
 
 ---
 
@@ -245,13 +278,13 @@ phase accumulator, one bank row per phase), so there is no phase quantisation.
             continue
         m = case["meta"]
         text += f"""
-### {case['label']} (1x): input/output ratio {m['ratio']:.6f}, {m['table_phases']} exact phases, {m['taps']} taps
+### {case["label"]} (1x): input/output ratio {m["ratio"]:.6f}, {m["table_phases"]} exact phases, {m["taps"]} taps
 
 """ + _tone_table(case)
     for case in res["rational_extra"]:
         m = case["meta"]
         text += f"""
-### {case['label']}: input/output ratio {m['ratio']:.6f}, {m['table_phases']} exact phases, {m['taps']} taps
+### {case["label"]}: input/output ratio {m["ratio"]:.6f}, {m["table_phases"]} exact phases, {m["taps"]} taps
 
 Reached when a PCM target is below the input's matched tier (e.g. 96 kHz input, 44.1 kHz PCM output).
 

@@ -3,11 +3,23 @@
 from .common import INDEX_PATH, REPORT_DIR, unnumber
 
 FAMILIES = {
-    "modulator": ("Modulator", "CRFB modulators: direct-sine verification against the synthesis oracle, stability envelope."),
-    "cascade": ("Cascade", "Half-band interpolation cascade as implemented (impulse response, tones) and cascade + modulator end to end."),
+    "modulator": (
+        "Modulator",
+        "CRFB modulators: direct-sine verification against the synthesis oracle, stability envelope.",
+    ),
+    "cascade": (
+        "Cascade",
+        "Half-band interpolation cascade as implemented (impulse response, tones) and cascade + modulator end to end.",
+    ),
     "resampler": ("Resampler", "Polyphase rational SRC (44.1k <-> 48k families) and ASRC (clock-drift tracking)."),
-    "signal": ("Signal", "Production DSD chain (gain L - M, DC blocker, cascade, dithered modulator): quality tiers, level sweep, dither, DC, IMD, ultrasonic noise, rate families."),
-    "presets": ("NTF presets", "`[resampler] modulator_ntf` presets: per preset, order and rate, bit-exact against the pinned design, stability at L, quality against the preset's target."),
+    "signal": (
+        "Signal",
+        "Production DSD chain (gain L - M, DC blocker, cascade, dithered modulator): quality tiers, level sweep, dither, DC, IMD, ultrasonic noise, rate families.",
+    ),
+    "presets": (
+        "NTF presets",
+        "`[resampler] modulator_ntf` presets: per preset, order and rate, bit-exact against the pinned design, stability at L, quality against the preset's target.",
+    ),
 }
 
 
@@ -33,9 +45,7 @@ def write_family(key, sections, extra="", preamble=""):
 
 
 def write_index(headlines, compliance_text):
-    rows = "".join(
-        f"| [{FAMILIES[k][0]}]({k}.md) | {FAMILIES[k][1]} | {headlines[k]} |\n" for k in FAMILIES
-    )
+    rows = "".join(f"| [{FAMILIES[k][0]}]({k}.md) | {FAMILIES[k][1]} | {headlines[k]} |\n" for k in FAMILIES)
     text = f"""# audigma — DSP Quality Report
 
 > **Authoritative specification:** `Design.md §4` and `§8`.  

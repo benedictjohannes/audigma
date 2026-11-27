@@ -70,7 +70,7 @@ def design_impulse(design, phase, apod, k, n_out, base_hz=BASE_HZ):
         h = np.asarray(stage_design(design, stage, phase, apod, base_hz)["full_taps"])
         up = np.zeros(2 * len(x))
         up[0::2] = x
-        x = np.convolve(up, 2.0 * h)[: n_out]
+        x = np.convolve(up, 2.0 * h)[:n_out]
     out = np.zeros(n_out)
     out[: len(x)] = x[:n_out]
     return out
@@ -105,8 +105,20 @@ def _measure_impulses(harness_bin, design, pairs, base_hz):
             meta, bin_out = run_harness(
                 harness_bin,
                 stem,
-                ["--mode", "cascade-impulse", "--stages", str(k), "--phase", phase,
-                 "--apodization", apod, "--base-hz", str(base_hz), "--n-bb", str(IMPULSE_FRAMES)],
+                [
+                    "--mode",
+                    "cascade-impulse",
+                    "--stages",
+                    str(k),
+                    "--phase",
+                    phase,
+                    "--apodization",
+                    apod,
+                    "--base-hz",
+                    str(base_hz),
+                    "--n-bb",
+                    str(IMPULSE_FRAMES),
+                ],
                 with_bin=True,
             )
             h = load_f64(bin_out)
@@ -115,13 +127,15 @@ def _measure_impulses(harness_bin, design, pairs, base_hz):
             m["harness_group_delay_samples"] = meta["group_delay_output_samples"]
             if design is not None:
                 m["design_dev"], m["design_lag"] = design_deviation(
-                    h, design_impulse(design, phase, apod, k, len(h), base_hz))
+                    h, design_impulse(design, phase, apod, k, len(h), base_hz)
+                )
             m["h"] = h if k in TONE_STAGES else None
             impulse[(phase, apod, k)] = m
             bin_out.unlink()
-        print(f"  impulse {base_hz / 1000:g}k {phase:7s} {apod:6s}: "
-              + ", ".join(f"K={k}: worst image {impulse[(phase, apod, k)]['worst_image_db']:.1f} dB"
-                          for k in (1, 6)))
+        print(
+            f"  impulse {base_hz / 1000:g}k {phase:7s} {apod:6s}: "
+            + ", ".join(f"K={k}: worst image {impulse[(phase, apod, k)]['worst_image_db']:.1f} dB" for k in (1, 6))
+        )
     return impulse
 
 
@@ -137,8 +151,20 @@ def run(harness_bin, design):
             meta, bin_out = run_harness(
                 harness_bin,
                 stem,
-                ["--mode", "cascade-tone", "--stages", str(k), "--phase", phase,
-                 "--apodization", apod, "--n-bb", str(TONE_FRAMES), "--tones-hz", ",".join(map(str, TONE_HZ))],
+                [
+                    "--mode",
+                    "cascade-tone",
+                    "--stages",
+                    str(k),
+                    "--phase",
+                    phase,
+                    "--apodization",
+                    apod,
+                    "--n-bb",
+                    str(TONE_FRAMES),
+                    "--tones-hz",
+                    ",".join(map(str, TONE_HZ)),
+                ],
                 with_bin=True,
             )
             n_out = meta["n_bb"] * meta["mult"]
@@ -213,21 +239,29 @@ designs from its output backwards (its last stage is stage 0).
                 f"{modes['linear']['sb_rejection_db']:.1f} | {modes['minimum']['sb_rejection_db']:.1f} |\n"
             )
 
-        text += f"""
+        text += (
+            f"""
 ### Every stage against the design
 
 The design cascade is rebuilt in Python from the `design_halfband.py` taps of each stage (zero-stuff by 2, filter with 2h) and
 compared sample by sample with the measured impulse response, after the best integer alignment. Deviation is relative to the
 response peak; tolerance {DESIGN_IMPULSE_TOL:g}.
 
-| Phase | Apod. | """ + " | ".join(f"K = {k}" for k in IMPULSE_STAGES) + " | Match |\n|---|---|" + "---:|" * len(IMPULSE_STAGES) + ":---:|\n"
+| Phase | Apod. | """
+            + " | ".join(f"K = {k}" for k in IMPULSE_STAGES)
+            + " | Match |\n|---|---|"
+            + "---:|" * len(IMPULSE_STAGES)
+            + ":---:|\n"
+        )
         for base_hz, phase, apod, recs in families:
             devs = [recs[(phase, apod, k)]["design_dev"] for k in IMPULSE_STAGES]
             ok = max(devs) <= DESIGN_IMPULSE_TOL
             label = _apod_label(apod, base_hz)
             if not ok:
                 failures.append(f"Cascade vs design (every stage): {phase}/{label}")
-            text += f"| {phase} | {label} | " + " | ".join(f"{d:.1e}" for d in devs) + f" | {'yes' if ok else '**NO**'} |\n"
+            text += (
+                f"| {phase} | {label} | " + " | ".join(f"{d:.1e}" for d in devs) + f" | {'yes' if ok else '**NO**'} |\n"
+            )
 
     text += """
 ### Stage 0 (K = 1) against the design
@@ -317,8 +351,8 @@ K = 1..4 are the PCM tiers (88.2k..705.6k), K = 6 is DSD64 and K = 9 is DSD512.
         )
     text += f"""
 Worst image rejection over all {len(impulse)} combinations ({len(PHASES)} phases x {len(APODS)} apodizations x K in {IMPULSE_STAGES}): \
-**{min(m['worst_image_db'] for m in impulse.values()):.1f} dB**; largest DC-gain deviation \
-{max(abs(m['dc_gain_db']) for m in impulse.values()):.2e} dB.
+**{min(m["worst_image_db"] for m in impulse.values()):.1f} dB**; largest DC-gain deviation \
+{max(abs(m["dc_gain_db"]) for m in impulse.values()):.2e} dB.
 
 ---
 

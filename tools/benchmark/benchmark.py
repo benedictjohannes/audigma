@@ -50,10 +50,20 @@ PIPELINE_INPUTS = [("pcm44", "PCM 44.1 kHz"), ("pcm96", "PCM 96 kHz"), ("dsd64",
 PIPELINE_OUTPUTS = [("pcm384", "PCM 384 kHz"), ("dsd256", "DSD256"), ("dsd512", "DSD512")]
 # Lightest and heaviest combination of the chain.
 PIPELINE_CONFIGS = [
-    {"key": "light", "phase": "linear", "apodization": "off", "order": 5,
-     "title": "Linear Phase, Apodization Off, (DSD output) 5th-Order Modulator"},
-    {"key": "heavy", "phase": "minimum", "apodization": "20000", "order": 7,
-     "title": "Minimum Phase, Apodization 20kHz, (DSD output) 7th-Order Modulator"},
+    {
+        "key": "light",
+        "phase": "linear",
+        "apodization": "off",
+        "order": 5,
+        "title": "Linear Phase, Apodization Off, (DSD output) 5th-Order Modulator",
+    },
+    {
+        "key": "heavy",
+        "phase": "minimum",
+        "apodization": "20000",
+        "order": 7,
+        "title": "Minimum Phase, Apodization 20kHz, (DSD output) 7th-Order Modulator",
+    },
 ]
 
 
@@ -159,13 +169,20 @@ def run_pipeline(harness_bin, pin, blocks):
                     harness_bin,
                     f"pipe_{cfg['key']}_{in_key}_{out_key}",
                     [
-                        "--mode", "benchmark-pipeline",
-                        "--input", in_key,
-                        "--output", out_key,
-                        "--phase", cfg["phase"],
-                        "--apodization", cfg["apodization"],
-                        "--order", str(cfg["order"]),
-                    ] + extra,
+                        "--mode",
+                        "benchmark-pipeline",
+                        "--input",
+                        in_key,
+                        "--output",
+                        out_key,
+                        "--phase",
+                        cfg["phase"],
+                        "--apodization",
+                        cfg["apodization"],
+                        "--order",
+                        str(cfg["order"]),
+                    ]
+                    + extra,
                 )
                 meta["config"] = cfg["key"]
                 rows.append(meta)
@@ -192,12 +209,23 @@ def build_pipeline_lookup(compare_pipeline):
     return {(r["config"], r["input"], r["output"]): r for r in compare_pipeline or []}
 
 
-def render_markdown(tag, env_info, modulator, pipeline, bench_stats,
-                    compare_tag=None, compare_modulator=None, compare_pipeline=None,
-                    compare_stats=None, compare_env=None):
+def render_markdown(
+    tag,
+    env_info,
+    modulator,
+    pipeline,
+    bench_stats,
+    compare_tag=None,
+    compare_modulator=None,
+    compare_pipeline=None,
+    compare_stats=None,
+    compare_env=None,
+):
     bench_blocks = bench_stats.get("blocks", 20000)
     tag_suffix = "" if tag == "reference" else f" (`{tag}`)"
-    tag_badge = "> **Tag:** `reference` (Official Reference Baseline)  \n" if tag == "reference" else f"> **Tag:** `{tag}`  \n"
+    tag_badge = (
+        "> **Tag:** `reference` (Official Reference Baseline)  \n" if tag == "reference" else f"> **Tag:** `{tag}`  \n"
+    )
 
     compare_header_line = ""
     has_comparison = bool(compare_tag and compare_modulator)
@@ -211,12 +239,12 @@ def render_markdown(tag, env_info, modulator, pipeline, bench_stats,
     space2 = "  "
     report = f"""# audigma — Benchmark Measurements{tag_suffix}
 
-> **Generated:** `{bench_stats.get('measured_at', 'unknown')}`{space2}
-> **Evaluated on:** `{env_info.get('cpu', 'unknown')}` running `{env_info.get('os', 'unknown')}`{space2}
-> **Rust compiler:** `{env_info.get('rustc', 'unknown')}`{space2}
-> **Hardware FTZ/DAZ:** `{env_info.get('ftz_daz_status', 'unknown')}`{space2}
+> **Generated:** `{bench_stats.get("measured_at", "unknown")}`{space2}
+> **Evaluated on:** `{env_info.get("cpu", "unknown")}` running `{env_info.get("os", "unknown")}`{space2}
+> **Rust compiler:** `{env_info.get("rustc", "unknown")}`{space2}
+> **Hardware FTZ/DAZ:** `{env_info.get("ftz_daz_status", "unknown")}`{space2}
 > **Harness:** `crates/audigma-measurements` (`measure_harness`), analysed by `tools/benchmark/benchmark.py`{space2}
-{tag_badge}> **Benchmark placement:** `{placement}` (measured `{bench_stats.get('measured_at', 'unknown')}`){space2}
+{tag_badge}> **Benchmark placement:** `{placement}` (measured `{bench_stats.get("measured_at", "unknown")}`){space2}
 {compare_header_line}> **DSP Quality Report:** [../measurements/README.md](../measurements/README.md)
 
 ## What the numbers show
@@ -294,7 +322,7 @@ The modulator applies only to DSD output and constitutes the heaviest stage of t
 
 ## Full Pipeline Benchmarks
 
-This section shows the production worker benchmark as executed by `audigma run` on a single calling thread (one channel, no worker hand-off), using blocks of {pipeline[0]['baseband_block_frames'] if pipeline else 256} baseband frames matching the live loop.
+This section shows the production worker benchmark as executed by `audigma run` on a single calling thread (one channel, no worker hand-off), using blocks of {pipeline[0]["baseband_block_frames"] if pipeline else 256} baseband frames matching the live loop.
 
 Per audio block, the pipeline executes the following stages:
 - **DSD Unpack & Decimation:** Raw DSD decoded to its intermediate PCM rate (176.4 kHz for DSD64). *Decimation is not applied for PCM input.*
@@ -315,7 +343,10 @@ The two tables below evaluate the lightest and heaviest combinations of the pipe
         report += "|---|---:|" + "---:|" * len(PIPELINE_OUTPUTS) + "\n"
         rows = {(r["input"], r["output"]): r for r in pipeline if r["config"] == cfg["key"]}
         for in_key, _ in PIPELINE_INPUTS:
-            budget = next((rows[(in_key, o)]["audio_block_duration_micros"] for o, _ in PIPELINE_OUTPUTS if (in_key, o) in rows), None)
+            budget = next(
+                (rows[(in_key, o)]["audio_block_duration_micros"] for o, _ in PIPELINE_OUTPUTS if (in_key, o) in rows),
+                None,
+            )
             line = f"| {in_labels[in_key]} | {budget:.1f} |" if budget is not None else f"| {in_labels[in_key]} | — |"
             for out_key, _ in PIPELINE_OUTPUTS:
                 r = rows.get((in_key, out_key))

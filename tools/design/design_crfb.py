@@ -527,7 +527,8 @@ def select_presets(sweep):
     chosen = {}
     for preset, anchors in TARGET_ANCHORS.items():
         passing = [
-            p for p in sweep
+            p
+            for p in sweep
             if p["H_inf"] <= H_INF_BASELINE
             and all(meets(q, anchors) for q in window(by_h, p["H_inf"]))
             and p["max_stable_input_dbfs"] >= baseline["max_stable_input_dbfs"]
@@ -647,16 +648,25 @@ def preset_design(designs, order, rate, preset):
     cell = designs[str(order)][rate]
     pick = cell["presets"][preset]
     return {
-        "name": rate, "order": order, "f_bit_hz": cell["f_bit_hz"], "osr": cell["osr"], "H_inf": pick["H_inf"],
-        "c": [1.0] * (order - 1), **pick["coefficients"],
+        "name": rate,
+        "order": order,
+        "f_bit_hz": cell["f_bit_hz"],
+        "osr": cell["osr"],
+        "H_inf": pick["H_inf"],
+        "c": [1.0] * (order - 1),
+        **pick["coefficients"],
         "max_stable_input_dbfs": pick["max_stable_input_dbfs"],
     }
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2),
-                    help="worker processes (each needs up to ~0.5 GB at DSD512)")
+    ap.add_argument(
+        "--jobs",
+        type=int,
+        default=max(1, (os.cpu_count() or 2) // 2),
+        help="worker processes (each needs up to ~0.5 GB at DSD512)",
+    )
     ap.add_argument("--out", type=Path, default=DESIGNS_PATH)
     args = ap.parse_args()
 

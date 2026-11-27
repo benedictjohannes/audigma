@@ -104,26 +104,53 @@ def _run_one(harness_bin, order, rate_str, sid, tones, margin, dither, long, dc_
     meta, bin_out = run_harness(
         harness_bin,
         stem,
-        ["--mode", "chain", "--rate", rate_str, "--order", str(order), "--samples", str(n),
-         "--tones", _tones_arg(tones), "--margin-db", f"{margin:g}", "--dither", dither,
-         "--dc-blocker", "on" if dc_blocker else "off"],
+        [
+            "--mode",
+            "chain",
+            "--rate",
+            rate_str,
+            "--order",
+            str(order),
+            "--samples",
+            str(n),
+            "--tones",
+            _tones_arg(tones),
+            "--margin-db",
+            f"{margin:g}",
+            "--dither",
+            dither,
+            "--dc-blocker",
+            "on" if dc_blocker else "off",
+        ],
         with_bin=True,
         ntf=ntf,
     )
     bits = np.unpackbits(np.fromfile(bin_out, dtype=np.uint8))[:n]
     bin_out.unlink()
-    m = analyze_components(np.where(bits == 1, 1.0, -1.0), meta["f_bit_hz"],
-                           [t["k_bin"] for t in meta["tones"] if t["f_hz"] > 0], ref_db=meta["gain_db"])
+    m = analyze_components(
+        np.where(bits == 1, 1.0, -1.0),
+        meta["f_bit_hz"],
+        [t["k_bin"] for t in meta["tones"] if t["f_hz"] > 0],
+        ref_db=meta["gain_db"],
+    )
     expected = [t["level_dbfs"] for t in meta["tones"] if t["f_hz"] > 0]
     tone_hz = [t["f_hz"] for t in meta["tones"] if t["f_hz"] > 0]
     flat_tol = CHAIN_FLATNESS_DB[quality_tier(rate_str)]
-    tols = [_level_tolerance_db(x, lv, LEVEL_TOL_DB if f <= LEVEL_CHECK_MAX_HZ else flat_tol)
-            for f, x, lv in zip(tone_hz, m["tone_lobe_snr_db"], expected)]
+    tols = [
+        _level_tolerance_db(x, lv, LEVEL_TOL_DB if f <= LEVEL_CHECK_MAX_HZ else flat_tol)
+        for f, x, lv in zip(tone_hz, m["tone_lobe_snr_db"], expected)
+    ]
     devs = [a - b for a, b in zip(m["tone_levels_db"], expected)]
     return {
-        "order": order, "rate": rate_str, "id": sid, "dither": dither, "margin": margin, "samples": n,
+        "order": order,
+        "rate": rate_str,
+        "id": sid,
+        "dither": dither,
+        "margin": margin,
+        "samples": n,
         "dc_blocker": meta["dc_blocker"],
-        "gain_db": meta["gain_db"], "limit_dbfs": meta["limit_dbfs"],
+        "gain_db": meta["gain_db"],
+        "limit_dbfs": meta["limit_dbfs"],
         "overloads": meta["overload_count"] + meta["warmup_overloads"],
         "peak_state": max(meta["max_state"]),
         "level_error_db": max((abs(d) for d in devs), default=0.0),
@@ -153,9 +180,11 @@ def run(harness_bin, oracle_results):
         for rate_str, _, _ in DIRECT_RATES:
             r0 = res[(order, rate_str, "1k_0", "tpdf", PRODUCTION_MARGIN_DB)]
             r60 = res[(order, rate_str, "1k_-60", "tpdf", PRODUCTION_MARGIN_DB)]
-            print(f"  [Order {order}] {rate_str.upper():10s}: SNR @0 dBFS {r0['snr_db']:6.1f} dB, "
-                  f"THD {r0['thd_db']:7.1f} dB, DR(A) {-r60['thdn_a_db']:6.1f} dB, "
-                  f"ultrasonic {r0['ultrasonic_db']['20-100k']:6.1f} dB")
+            print(
+                f"  [Order {order}] {rate_str.upper():10s}: SNR @0 dBFS {r0['snr_db']:6.1f} dB, "
+                f"THD {r0['thd_db']:7.1f} dB, DR(A) {-r60['thdn_a_db']:6.1f} dB, "
+                f"ultrasonic {r0['ultrasonic_db']['20-100k']:6.1f} dB"
+            )
     return {"rows": res, "floors": floors, "prominence_noise": (prom_med, prom_max)}
 
 
@@ -194,6 +223,7 @@ TIER_ANCHORS = {"A": ("audibility",), "B": ("audibility", "transparency")}
 def quality_metrics(recs, dr_rec, floor):
     """Worst levels over production records `recs` (DR (A) from `dr_rec`, the -60 dBFS tone); levels within
     FLOOR_MARGIN_DB of the analysis floor count as that bound."""
+
     def bounded(x):
         return max(x, floor + FLOOR_MARGIN_DB)
 
@@ -240,10 +270,14 @@ def render(sig):
     # Invariants: no overload at any production level (including 0 dBFS at M = 0), level staging exact.
     for r in rows.values():
         if r["overloads"]:
-            failures.append(f"Signal: overload at order {r['order']} {r['rate']} {r['id']} ({r['dither']}, M={r['margin']:g})")
+            failures.append(
+                f"Signal: overload at order {r['order']} {r['rate']} {r['id']} ({r['dither']}, M={r['margin']:g})"
+            )
         for f, d, tol in zip(r["tone_hz"], r["level_dev_db"], r["level_tol_db"]):
             if abs(d) > tol:
-                failures.append(f"Signal: level error {d:+.4f} dB at {f / 1e3:.2f} kHz (tolerance {tol:.4f}) at order {r['order']} {r['rate']} {r['id']}")
+                failures.append(
+                    f"Signal: level error {d:+.4f} dB at {f / 1e3:.2f} kHz (tolerance {tol:.4f}) at order {r['order']} {r['rate']} {r['id']}"
+                )
 
     text = f"""
 ---
@@ -270,13 +304,17 @@ Invariant checks: no overload at any stimulus (including 0 dBFS at `M = 0`, i.e.
 measured tone level (tones up to {LEVEL_CHECK_MAX_HZ / 1e3:g} kHz) within {LEVEL_TOL_DB} dB of the requested PCM level (plus the
 reading error the tone bin allows: 3 sigma of the noise inside the tone lobe, and a coherent in-bin component up to
 {TRANSPARENCY_SPUR_DBFS:.0f} dBFS, the transparency spur limit; both matter only at the lowest levels; worst error over the checked records:
-{max(abs(d) for r in rows.values() for f, d in zip(r['tone_hz'], r['level_dev_db']) if f <= LEVEL_CHECK_MAX_HZ):.4f} dB).
+{max(abs(d) for r in rows.values() for f, d in zip(r["tone_hz"], r["level_dev_db"]) if f <= LEVEL_CHECK_MAX_HZ):.4f} dB).
 Tones above {LEVEL_CHECK_MAX_HZ / 1e3:g} kHz (CCIF 19/20 kHz) are held to the chain flatness requirement instead (§8.6).
 """
 
     def production(order, rate):
         """The production records (dither on, DC blocker on) of one rate and order."""
-        return [r for r in rows.values() if r["order"] == order and r["rate"] == rate and r["dither"] == "tpdf" and r["dc_blocker"]]
+        return [
+            r
+            for r in rows.values()
+            if r["order"] == order and r["rate"] == rate and r["dither"] == "tpdf" and r["dc_blocker"]
+        ]
 
     text += f"""
 ### Quality requirements (`Design.md` §8.6)
@@ -285,7 +323,7 @@ Two anchors. **Audibility:** with 0 dBFS at ~120 dB SPL peak, noise and every di
 hearing: DR (A) >= {AUDIBILITY_DR_A_DB:.0f} dB and every in-band spur <= {AUDIBILITY_SPUR_DBFS:.0f} dBFS. **24-bit transparency:** the chain is not the
 bottleneck for 24-bit sources (TPDF-dithered 24-bit noise is -141.5 dBFS): in-band noise, harmonic and IMD levels and every spur
 <= {TRANSPARENCY_NOISE_DBFS:.0f} dBFS at every stimulus. Tier A (DSD64, both families) must meet audibility, tier B (DSD128 and above) both. Tones
-above {LEVEL_CHECK_MAX_HZ / 1e3:g} kHz must be within {CHAIN_FLATNESS_DB['A']} dB (A) / {CHAIN_FLATNESS_DB['B']} dB (B) of the requested level. Spurs are gated in absolute
+above {LEVEL_CHECK_MAX_HZ / 1e3:g} kHz must be within {CHAIN_FLATNESS_DB["A"]} dB (A) / {CHAIN_FLATNESS_DB["B"]} dB (B) of the requested level. Spurs are gated in absolute
 dBFS (a spur's audibility does not depend on the test tone, and silence and DC have no tone to refer to); THD and IMD are
 ratios and stay in dBc in the tables below. Worst values are over every production record (dither on, DC blocker on: the
 level sweep, silence, DC, SMPTE, CCIF); levels within {FLOOR_MARGIN_DB:g} dB of the analysis floor count as that bound.
@@ -307,7 +345,9 @@ level sweep, silence, DC, SMPTE, CCIF); levels within {FLOOR_MARGIN_DB:g} dB of 
                 verdict = "**FAIL** (" + "; ".join(misses) + ")"
                 failures.append(f"Signal: quality requirement at order {order} {rate}: " + "; ".join(misses))
             if exception and not (misses and verdict.startswith("**EXCEPTION")):
-                failures.append(f"Signal: exception {(order, rate)} no longer needed or does not apply; update TIER_EXCEPTIONS")
+                failures.append(
+                    f"Signal: exception {(order, rate)} no longer needed or does not apply; update TIER_EXCEPTIONS"
+                )
             text += (
                 f"| {order} | `{rate.upper()}` | {tier} | {_fmt_ratio(0.0, -q['dr'], fl)} | {q['spur']:.1f} | {_fmt_level(q['noise'], fl)} | "
                 f"{_fmt_level(q['dist'], fl)} | {max(q['hf']):.4f} | {verdict} |\n"
@@ -322,7 +362,12 @@ level sweep, silence, DC, SMPTE, CCIF); levels within {FLOOR_MARGIN_DB:g} dB of 
     for order in ORDERS:
         for rate, _, fam in DIRECT_RATES:
             fl = floors[(order, rate)]
-            s, r0, rl, r60 = get(order, rate, "silence"), get(order, rate, "1k_0"), get(order, rate, "1k_L", margin=0.0), get(order, rate, "1k_-60")
+            s, r0, rl, r60 = (
+                get(order, rate, "silence"),
+                get(order, rate, "1k_0"),
+                get(order, rate, "1k_L", margin=0.0),
+                get(order, rate, "1k_-60"),
+            )
             text += (
                 f"| {order} | `{rate.upper()}` | {fam} | {r0['limit_dbfs']:.2f} | {r0['gain_db']:.2f} | "
                 f"{_fmt_level(s['noise_db'], fl)} | {_fmt_level(s['noise_a_db'], fl)} | "
@@ -331,13 +376,19 @@ level sweep, silence, DC, SMPTE, CCIF); levels within {FLOOR_MARGIN_DB:g} dB of 
             )
 
     for order in ORDERS:
-        text += f"""
+        text += (
+            f"""
 ### Level sweep, {order}th order (1 kHz, dither on)
 
 SINAD (dB) per PCM level. The first row is 0 dBFS with `M = 0` (sine peak at `L`). Constant noise with falling level shows
 up as SINAD falling 1:1; a level-dependent noise floor or distortion would bend it.
 
-| Level (dBFS) | """ + " | ".join(f"`{r.upper()}`" for r, _, _ in DIRECT_RATES) + " |\n|---:|" + "---:|" * len(DIRECT_RATES) + "\n"
+| Level (dBFS) | """
+            + " | ".join(f"`{r.upper()}`" for r, _, _ in DIRECT_RATES)
+            + " |\n|---:|"
+            + "---:|" * len(DIRECT_RATES)
+            + "\n"
+        )
         for sid, label in [("1k_L", "0 (M = 0)")] + [(f"1k_{db:g}", f"{db:g}") for db in SWEEP_DBFS]:
             cells = []
             for rate, _, _ in DIRECT_RATES:
@@ -347,10 +398,16 @@ up as SINAD falling 1:1; a level-dependent noise floor or distortion would bend 
                 cells.append(_fmt_ratio(r["tone_levels_db"][0], nd, fl))
             text += f"| {label} | " + " | ".join(cells) + " |\n"
 
-        text += f"""
+        text += (
+            f"""
 Worst spur per level ({order}th order, dither on): prominence above the local noise (dB) / absolute level (dBFS).
 
-| Level (dBFS) | """ + " | ".join(f"`{r.upper()}`" for r, _, _ in DIRECT_RATES) + " |\n|---:|" + "---:|" * len(DIRECT_RATES) + "\n"
+| Level (dBFS) | """
+            + " | ".join(f"`{r.upper()}`" for r, _, _ in DIRECT_RATES)
+            + " |\n|---:|"
+            + "---:|" * len(DIRECT_RATES)
+            + "\n"
+        )
         sids = [("1k_L", "0 (M = 0)", 0.0)] + [(f"1k_{db:g}", f"{db:g}", M) for db in SWEEP_DBFS]
         sids += [("silence", "silence", M)] + [(f"dc_{db:g}", f"DC {db:g}", M) for db in DC_DBFS]
         for sid, label, margin in sids:
@@ -375,7 +432,11 @@ highest prominence over the stimuli -120/-100/-60 dBFS 1 kHz, silence and DC -40
         for rate, _, _ in DIRECT_RATES:
             fl = floors[(order, rate)]
             on, off = get(order, rate, "1k_-6"), get(order, rate, "1k_-6", "none")
-            delta = (on["noise_db"] - off["noise_db"]) if min(on["noise_db"], off["noise_db"]) >= fl + FLOOR_MARGIN_DB else None
+            delta = (
+                (on["noise_db"] - off["noise_db"])
+                if min(on["noise_db"], off["noise_db"]) >= fl + FLOOR_MARGIN_DB
+                else None
+            )
 
             def worst(dither):
                 r = max((get(order, rate, s, dither) for s in low), key=lambda x: x["spur_prominence_db"])
@@ -408,7 +469,9 @@ median, max {prom_max:.1f} dB) means no tone above the noise.
                 )
                 # Invariant: the blocker removes the DC (residual at least DC_REMOVED_DB below the input offset).
                 if on["dc_db"] > db - DC_REMOVED_DB:
-                    failures.append(f"Signal: DC blocker left {on['dc_db']:.1f} dBFS of a {db:g} dBFS offset at order {order} {rate}")
+                    failures.append(
+                        f"Signal: DC blocker left {on['dc_db']:.1f} dBFS of a {db:g} dBFS offset at order {order} {rate}"
+                    )
 
     text += """
 ### Two-tone intermodulation (0 dBFS peak, dither on)
@@ -468,7 +531,11 @@ Positive SNR/DR deltas favour 48k; "at floor" means one side is within 10 dB of 
             fa, fb = floors[(order, base)], floors[(order, f"{base}_48")]
             ok = min(a0["noise_db"] - fa, b0["noise_db"] - fb) >= FLOOR_MARGIN_DB
             ok60 = min(a6["thdn_a_db"] - fa, b6["thdn_a_db"] - fb) >= FLOOR_MARGIN_DB
-            snr = f"{(b0['tone_levels_db'][0] - b0['noise_db']) - (a0['tone_levels_db'][0] - a0['noise_db']):+.1f}" if ok else "at floor"
+            snr = (
+                f"{(b0['tone_levels_db'][0] - b0['noise_db']) - (a0['tone_levels_db'][0] - a0['noise_db']):+.1f}"
+                if ok
+                else "at floor"
+            )
             dr = f"{a6['thdn_a_db'] - b6['thdn_a_db']:+.1f}" if ok60 else "at floor"
             text += (
                 f"| {order} | {base.upper()} | {snr} | {dr} | {b0['thd_db'] - a0['thd_db']:+.1f} | "
