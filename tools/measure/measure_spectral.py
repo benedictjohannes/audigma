@@ -20,6 +20,9 @@ Writes one report per measurement family to docs/measurements/ plus an index (RE
   (Design.md §8.6).
 - presets.md: every `[resampler] modulator_ntf` preset (the other reports use the default): bit-exact against
   tools/design/crfb_designs.json, stability at its L, production-chain quality against the preset's target anchors.
+- remodulation.md: same-rate DSD -> DSD through the production chain (DSD decode, gain L - M, DC blocker, cascade,
+  modulator) with DSD sources from 50% modulation up to 100% (all ones, square wave): overloads, modulator input peak
+  re L, remodulated tone level against the requested level and the PCM chain.
 Usage:
     uv run tools/measure/measure_spectral.py                       # all spectral families + index
     uv run tools/measure/measure_spectral.py --only resampler      # one family; the index is not updated
@@ -42,6 +45,7 @@ from spectral import (  # noqa: E402
     direct,
     oracle,
     presets,
+    remodulation,
     report,
     resampler,
     signal,
@@ -51,7 +55,7 @@ from spectral import (  # noqa: E402
 from spectral.common import TMP_DIR, ensure_harness_binary  # noqa: E402
 from spectral.environment import get_system_environment  # noqa: E402
 
-SPECTRAL_FAMILIES = ["modulator", "cascade", "resampler", "signal", "presets"]
+SPECTRAL_FAMILIES = ["modulator", "cascade", "resampler", "signal", "presets", "remodulation"]
 
 
 def main():
@@ -154,6 +158,18 @@ def main():
         headlines["presets"] = (
             f"{len(pre)} preset cells: bit-exact against the pinned designs, stable at L; {shortfalls} documented target "
             f"shortfall(s) (Design.md §8.6); {len(failures['presets'])} failing check(s)"
+        )
+
+    if "remodulation" in families or full:
+        rem = remodulation.run(harness_bin)
+        rem_sec = remodulation.render(rem)
+        report.write_family("remodulation", [rem_sec])
+        failures["remodulation"] = rem_sec.failures
+        real_over, ext_over, ext_n, worst = remodulation.overload_summary(rem)
+        headlines["remodulation"] = (
+            f"Same-rate DSD at L - M: {real_over} realistic source record(s) overload (worst modulator input "
+            f"{worst:+.2f} dB re L); 100% sources overload in {ext_over} of {ext_n} records; "
+            f"{len(failures['remodulation'])} failing check(s)"
         )
 
     # Benchmark orchestration moved to tools/benchmark/benchmark.py

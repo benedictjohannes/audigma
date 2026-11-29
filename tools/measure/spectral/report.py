@@ -20,6 +20,10 @@ FAMILIES = {
         "NTF presets",
         "`[resampler] modulator_ntf` presets: per preset, order and rate, bit-exact against the pinned design, stability at L, quality against the preset's target.",
     ),
+    "remodulation": (
+        "Remodulation",
+        "Same-rate DSD -> DSD through the production chain (DSD decode, gain L - M, DC blocker, cascade, modulator): DSD sources from 50% to 100% modulation, overloads, modulator input peak re L, tone level against PCM.",
+    ),
 }
 
 

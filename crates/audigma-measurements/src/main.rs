@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::Write;
 use std::time::Instant;
 
+mod dsd_chain;
 mod linear_modes;
 mod pipeline_benchmark;
 
@@ -234,8 +235,18 @@ impl PeakTracker {
     fn process(&mut self, modulator: &mut Modulator, input: &[f64], out_bytes: &mut [u8]) {
         let overloads_before = modulator.overload_count();
         modulator.process_tile_bytes(input, out_bytes).unwrap();
-        self.compare &= modulator.overload_count() == overloads_before;
-        for (chunk, bytes) in input.chunks(8).zip(out_bytes.iter()) {
+        self.track(
+            input,
+            out_bytes,
+            modulator.overload_count() != overloads_before,
+        );
+    }
+
+    /// Runs the shadow per-sample path on `input` and compares its bits with `bytes`, the production tile path's
+    /// output for the same input (`overloaded`: that tile path overloaded on it).
+    fn track(&mut self, input: &[f64], bytes: &[u8], overloaded: bool) {
+        self.compare &= !overloaded;
+        for (chunk, &expected) in input.chunks(8).zip(bytes) {
             let mut byte = 0u8;
             for &u in chunk {
                 byte = (byte << 1) | self.shadow.step_sample(u).unwrap();
@@ -245,7 +256,7 @@ impl PeakTracker {
             }
             if self.compare {
                 assert_eq!(
-                    byte, *bytes,
+                    byte, expected,
                     "shadow per-sample path differs from the production tile path"
                 );
             }
@@ -319,6 +330,10 @@ fn main() {
     }
 
     if pipeline_benchmark::dispatch(&raw_args) {
+        return;
+    }
+
+    if dsd_chain::dispatch(&raw_args) {
         return;
     }
 
