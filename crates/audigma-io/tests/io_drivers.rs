@@ -98,15 +98,16 @@ fn test_file_audio_input_dsf_reading_and_decimation() {
 }
 
 #[test]
-fn test_offline_pipeline_dsf_to_dsf_passthrough() {
+fn test_offline_pipeline_dsf_to_dsf_same_rate_remodulation() {
     let temp_dir = tempfile::tempdir().unwrap();
     let in_dsf_path = temp_dir.path().join("in_dsd256.dsf");
     let out_dsf_path = temp_dir.path().join("out_dsd256.dsf");
 
     let bit_rate = audigma_dsp::DsdBitRateHz::DSD256;
     let num_bytes = 8192; // 2 blocks
-    let left_bytes: Vec<u8> = (0..num_bytes).map(|i| (i % 256) as u8).collect();
-    let right_bytes: Vec<u8> = (0..num_bytes).map(|i| ((i + 13) % 256) as u8).collect();
+    // DSD idle pattern: a valid zero-signal stream.
+    let left_bytes: Vec<u8> = vec![0x69; num_bytes];
+    let right_bytes: Vec<u8> = vec![0x69; num_bytes];
 
     let dsf_file_bytes = audigma_format::dsf::pack_stereo_dsf_file(
         bit_rate,
@@ -121,6 +122,7 @@ fn test_offline_pipeline_dsf_to_dsf_passthrough() {
     let mut file_in = audigma_io::file::FileAudioInput::open(&in_dsf_path).expect("open dsf");
     let file_out = audigma_io::file::FileAudioOutput::create(&out_dsf_path).expect("create dsf");
 
+    // The default offline target is DSD256: same rate as the input, remodulated.
     let settings =
         audigma_settings::Settings::default_offline(audigma_settings::OutputContainer::Dsf);
     let pipeline = audigma_engine::OfflinePipeline::prepare(settings, file_in.info().sample_rate)
@@ -128,10 +130,9 @@ fn test_offline_pipeline_dsf_to_dsf_passthrough() {
 
     let report = pipeline
         .run(&mut file_in, Box::new(file_out))
-        .expect("run passthrough");
+        .expect("run remodulation");
 
     assert_eq!(report.target_format, audigma_dsp::config::TargetFormat::Dsd);
-    assert_eq!(report.total_input_frames, (num_bytes * 8) as u64);
     assert_eq!(report.overload_count, 0);
 
     // Read back output DSF file
@@ -139,8 +140,9 @@ fn test_offline_pipeline_dsf_to_dsf_passthrough() {
     let (header, out_l, out_r) =
         audigma_format::dsf::parse_stereo_dsf_file(&out_bytes).expect("valid out dsf");
     assert_eq!(header.bit_rate, bit_rate);
-    assert_eq!(out_l, left_bytes);
-    assert_eq!(out_r, right_bytes);
+    assert_eq!(header.sample_count_per_channel, report.total_output_frames);
+    assert_eq!(out_l.len() as u64 * 8, report.total_output_frames);
+    assert_eq!(out_r.len() as u64 * 8, report.total_output_frames);
 }
 
 #[test]

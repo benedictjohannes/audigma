@@ -24,15 +24,12 @@ use crate::loop_timing::{LoopProbe, LoopTimingMonitor, LoopTimingTelemetry};
 use crate::pipeline_topology::PipelineTopology;
 use crate::processor::TileProcessor;
 use crate::traits::{AudioInput, AudioOutput, EngineError};
-use crate::transport::{
-    is_dsd_passthrough_eligible, pack_and_write_stereo_dsd, process_live_dsd_passthrough_tile,
-    write_output_all,
-};
+use crate::transport::{pack_and_write_stereo_dsd, write_output_all};
 use crate::worker::{
     InputDspConfig, InputResampling, InputTileControls, TargetDsdConfig, WorkerSetup,
 };
 use audigma_dsp::PcmQuantizer;
-use audigma_dsp::config::{DspConfiguration, SampleFormat, TargetRateSpec};
+use audigma_dsp::config::{SampleFormat, TargetRateSpec};
 use audigma_dsp::ftz::ScopedFtzDaz;
 use audigma_dsp::rates::PcmRateHz;
 use audigma_format::dop::DopPacker;
@@ -1352,11 +1349,6 @@ impl LivePipeline {
         let staging_len = (cascade_tile_len * 4 * num_channels.max(2)).max(16384);
         let mut transport_staging = vec![0u8; staging_len];
 
-        // Pre-allocate DSD passthrough staging buffers for zero-allocation bit-exact transfer
-        let passthrough_bytes = (cascade_tile_len / 8).max(4096);
-        let mut dsd_passthrough_l = vec![0u8; passthrough_bytes];
-        let mut dsd_passthrough_r = vec![0u8; passthrough_bytes];
-
         // Pre-allocate the high-rate PCM output staging buffer so the streaming
         // loop never allocates per tile.
         let pcm_bytes_per_sample = pcm_quantizer.as_ref().map_or(4, |q| q.bytes_per_sample());
@@ -1539,51 +1531,6 @@ impl LivePipeline {
             let (preamp_db, profile_headroom_db, dsd_gain_db) = control.live_gains();
             let dsd_gain_delta_db = built_dsd_gain_db.map_or(0.0, |built| dsd_gain_db - built);
             let total_gain_db = preamp_db + profile_headroom_db + dsd_gain_delta_db + user_vol;
-
-            // Automatic Opportunistic Bit-Exact DSD Passthrough (Design.md §1.6). Not while
-            // a gain change is still ramping: the processed path finishes it first.
-            let dsp_cfg_for_passthrough = DspConfiguration {
-                user_volume_db: user_vol,
-                preamp_db,
-                profile_headroom_db,
-                ..self.plan.dsp_config.clone()
-            };
-            let can_passthrough = is_dsd
-                && !is_muted
-                && gain_slew.is_settled()
-                && is_dsd_passthrough_eligible(
-                    input.info(),
-                    &target_spec,
-                    &dsp_cfg_for_passthrough,
-                );
-
-            if can_passthrough && !switching && !lifecycle.is_draining() {
-                // Passthrough fuses read and write; it is not instrumented, and the
-                // baseline must not carry across it.
-                loop_probe.reset_baseline();
-                let dsd_bytes_to_read = (TILE_BASEBAND_FRAMES * mult) / 8;
-                if let Some(frames) = process_live_dsd_passthrough_tile(
-                    input,
-                    output,
-                    carrier,
-                    &mut dop_packer,
-                    &mut dsd_passthrough_l[..dsd_bytes_to_read],
-                    &mut dsd_passthrough_r[..dsd_bytes_to_read],
-                    &mut transport_staging,
-                )? {
-                    if is_idle {
-                        is_idle = false;
-                        processor.reset_output()?;
-                        let _ = lifecycle.start();
-                    }
-                    empty_since = None;
-                    consecutive_empty_tiles = 0;
-                    total_input_frames += frames as u64;
-                    total_output_frames += frames as u64;
-                    sync_telemetry!(false);
-                    continue;
-                }
-            }
 
             // Read/split only: channel DSP begins in the workers, not the input driver.
             // Planned drains inject PCM zeros after DSD decoding, preserving the

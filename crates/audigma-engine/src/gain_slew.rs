@@ -131,11 +131,6 @@ impl GainSlew {
         self.fade = (self.fade + fade_step * frames as f64).clamp(0.0, 1.0);
         ramp
     }
-
-    /// Whether the last ramp ended at its targets (no gain change in progress).
-    pub fn is_settled(&self) -> bool {
-        self.gain_db == Some(self.target_db) && self.fade == self.fade_target
-    }
 }
 
 #[cfg(test)]
@@ -160,6 +155,21 @@ mod tests {
         out
     }
 
+    /// Whether the next ramp (taken from a copy, so `slew` is untouched) is constant at the
+    /// target gain and fade: no gain change is in progress.
+    fn settled(slew: &GainSlew, target_db: f64, muted: bool, rate_hz: f64) -> bool {
+        let silent = muted || target_db <= SILENCE_DB;
+        let target = DspConfiguration::db_to_linear(target_db.max(SILENCE_DB));
+        let ramp = slew.clone().next(target_db, muted, 1, rate_hz);
+        ramp == GainRamp {
+            start: target,
+            ratio: 1.0,
+            target,
+            fade_start: if silent { 0.0 } else { 1.0 },
+            fade_step: 0.0,
+        }
+    }
+
     #[test]
     fn constant_ramp_is_a_plain_multiply() {
         let mut s = [0.3, -0.7];
@@ -172,7 +182,7 @@ mod tests {
         let mut slew = GainSlew::new();
         let out = run(&mut slew, -6.0, false, 1);
         assert!(out.iter().all(|&g| (db(g) + 6.0).abs() < 1e-9));
-        assert!(slew.is_settled());
+        assert!(settled(&slew, -6.0, false, RATE));
     }
 
     #[test]
@@ -190,7 +200,7 @@ mod tests {
             .position(|&g| (db(g) + 20.0).abs() < 1e-9)
             .unwrap();
         assert!((9599..=9601).contains(&reached), "{reached}");
-        assert!(slew.is_settled());
+        assert!(settled(&slew, -20.0, false, RATE));
     }
 
     #[test]
@@ -200,9 +210,9 @@ mod tests {
             slew.next(0.0, false, 1, rate);
             let frames = (0.03 * rate) as usize; // 3 dB at 100 dB/s
             slew.next(-3.0, false, frames - 1, rate);
-            assert!(!slew.is_settled(), "{rate}");
+            assert!(!settled(&slew, -3.0, false, rate), "{rate}");
             slew.next(-3.0, false, 1, rate);
-            assert!(slew.is_settled(), "{rate}");
+            assert!(settled(&slew, -3.0, false, rate), "{rate}");
         }
     }
 
@@ -214,7 +224,7 @@ mod tests {
         let out = run(&mut slew, 0.0, true, 2);
         assert!(out[0] > 0.99 && out[fade_frames / 2] > 0.4 && out[fade_frames / 2] < 0.6);
         assert!(out[fade_frames + 1..].iter().all(|&g| g.abs() < 1e-12));
-        assert!(slew.is_settled());
+        assert!(settled(&slew, 0.0, true, RATE));
         let back = run(&mut slew, 0.0, false, 2);
         assert_eq!(back[0], 0.0);
         assert!(

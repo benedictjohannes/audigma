@@ -15,7 +15,6 @@ use crate::pipeline_topology::PipelineTopology;
 use crate::processor::TileProcessor;
 use crate::tail::TailManager;
 use crate::traits::{AudioInput, AudioOutput, DsdDecodeConfig, EngineError};
-use crate::transport::{is_dsd_passthrough_eligible, transfer_offline_dsd_passthrough};
 use crate::worker::{InputDspConfig, InputResampling};
 use audigma_dsp::DSD_IDLE_BYTE;
 use audigma_dsp::PcmQuantizer;
@@ -576,8 +575,8 @@ impl OfflinePipeline {
     /// Layers a runtime user-volume attenuation (dB) on top of `[gain] preamp_db`.
     ///
     /// Mirrors the daemon's live `set volume`: the value participates in
-    /// `total_configured_gain_db()`, feeds the two-pass gain solver, and disables
-    /// bit-exact DSD passthrough when non-zero. Must be called before `run`.
+    /// `total_configured_gain_db()` and feeds the two-pass gain solver. Must be called
+    /// before `run`.
     pub fn with_user_volume_db(mut self, db: f64) -> Self {
         self.plan.dsp_config.user_volume_db = db;
         self
@@ -595,37 +594,6 @@ impl OfflinePipeline {
         let input_rate = input.info().sample_rate;
         let target_spec = self.plan.stream_spec.target;
         let is_dsd = matches!(target_spec, TargetRateSpec::Dsd { .. });
-
-        if is_dsd_passthrough_eligible(input.info(), &target_spec, &self.plan.dsp_config) {
-            // Automatic Opportunistic Bit-Exact DSD Passthrough (Design.md §1.6):
-            // The input is DSD, target matches input rate, and software volume attenuation is unity (100%).
-            // Direct bit-exact transfer bypassing decimation, filtering, and remodulation.
-            let mut container_writer = ContainerWriter::new(
-                &self.settings,
-                &self.plan.dsp_config,
-                &target_spec,
-                self.container,
-                output,
-                input.metadata().cloned(),
-            )?;
-            let total_input_frames = transfer_offline_dsd_passthrough(input, |l, r| {
-                container_writer.write_stereo_dsd(l, r)
-            })?;
-            let (total_output_frames, total_bytes_written) = container_writer.finalize()?;
-            let elapsed_ms = start_time.elapsed().as_millis() as u64;
-
-            return Ok(OfflineReport {
-                input_rate,
-                target_format: TargetFormat::Dsd,
-                total_input_frames,
-                total_output_frames,
-                total_bytes_written,
-                overload_count: 0,
-                applied_gain_db: 0.0,
-                measured_peak_dbfs: None,
-                elapsed_ms,
-            });
-        }
 
         let peak_mode = self
             .settings

@@ -454,15 +454,6 @@ impl DspConfiguration {
         10.0_f64.powf(db / 20.0)
     }
 
-    /// Returns `true` if software volume attenuation and preamp are at unity (0.0 dBFS within 1e-6 tolerance).
-    ///
-    /// When unity gain is satisfied and stream rates match, opportunistic bit-exact
-    /// DSD passthrough is eligible (`Design.md §1.6`).
-    #[inline]
-    pub fn is_volume_unity(&self) -> bool {
-        self.user_volume_db.abs() < 1e-6 && self.preamp_db.abs() < 1e-6
-    }
-
     /// Computes the effective linear multiplier from a total configured gain in dB.
     ///
     /// If `is_muted` is true or `total_gain_db` is at or below the digital silence threshold
@@ -657,26 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn test_volume_unity_and_linear_gain_computation() {
-        let mut cfg = DspConfiguration::new(
-            FilterPhase::Linear,
-            Apodization::Off,
-            0.0,
-            0.0,
-            OverloadPolicy::Error,
-        );
-        assert!(cfg.is_volume_unity());
-
-        cfg.user_volume_db = -0.5;
-        assert!(!cfg.is_volume_unity());
-
-        cfg.user_volume_db = 0.0;
-        cfg.preamp_db = -1.0;
-        assert!(!cfg.is_volume_unity());
-
-        cfg.preamp_db = 0.0;
-        assert!(cfg.is_volume_unity());
-
+    fn test_linear_gain_computation() {
         // compute_linear_gain tests
         assert_eq!(DspConfiguration::compute_linear_gain(0.0, false), 1.0);
         assert_eq!(DspConfiguration::compute_linear_gain(0.0, true), 0.0);

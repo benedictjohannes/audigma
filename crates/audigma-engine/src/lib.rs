@@ -58,10 +58,7 @@ pub use traits::{
     AudioInput, AudioOutput, DecoderInput, DeviceLost, DsdDecodeConfig, EngineError,
     HardwareVolumeBridge, MockAudioInput, SeekableSink, StreamSink, VolumeUpdate,
 };
-pub use transport::{
-    is_dsd_passthrough_eligible, pack_and_write_stereo_dsd, process_live_dsd_passthrough_tile,
-    transfer_offline_dsd_passthrough, write_output_all,
-};
+pub use transport::{pack_and_write_stereo_dsd, write_output_all};
 pub use worker::{
     ChannelWorkerPool, InputDspConfig, InputResampling, InputTileControls, TargetDsdConfig,
     ThreadInitHook, WaitFn, Waiter, WakeFn, WorkerSetup,

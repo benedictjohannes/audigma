@@ -1,13 +1,8 @@
 //! Parity test suite ensuring `OfflinePipeline` and `LivePipeline` share identical rate planning,
-//! stage resolution, gain staging, carrier format derivation, and passthrough eligibility.
+//! stage resolution, gain staging, and carrier format derivation.
 
-use audigma_dsp::config::{
-    Apodization, DspConfiguration, FilterPhase, OverloadPolicy, TargetRateSpec,
-};
-use audigma_dsp::rates::{DsdBitRateHz, PcmRateHz};
-use audigma_engine::pipeline_topology::is_dsd_passthrough_eligible;
+use audigma_dsp::rates::PcmRateHz;
 use audigma_engine::{IdleCarrierFormat, LivePipeline, OfflinePipeline};
-use audigma_format::decoder::AudioStreamInfo;
 use audigma_settings::Settings;
 
 fn make_test_settings(target_spec_str: &str, transport: Option<&str>) -> Settings {
@@ -204,31 +199,4 @@ fn test_parity_carrier_format_derivation() {
         IdleCarrierFormat::from_settings(&s_pcm, &topo_pcm.target_spec),
         IdleCarrierFormat::Pcm
     );
-}
-
-#[test]
-fn test_parity_dsd_passthrough_shared_rules() {
-    let bit_rate = DsdBitRateHz::DSD256;
-    let target = TargetRateSpec::Dsd { bit_rate };
-
-    let dsd_info = AudioStreamInfo::new_dsd(bit_rate, 2, None);
-    let mut dsp_cfg = DspConfiguration::new(
-        FilterPhase::Linear,
-        Apodization::Off,
-        0.0,
-        0.0,
-        OverloadPolicy::MuteRecover,
-    );
-
-    // At unity gain (preamp=0, volume=0), matching DSD is eligible in both
-    assert!(is_dsd_passthrough_eligible(&dsd_info, &target, &dsp_cfg));
-
-    // Non-zero volume disables passthrough in both
-    dsp_cfg.user_volume_db = -6.0;
-    assert!(!is_dsd_passthrough_eligible(&dsd_info, &target, &dsp_cfg));
-
-    // Preamp attenuation disables passthrough in both
-    dsp_cfg.user_volume_db = 0.0;
-    dsp_cfg.preamp_db = -3.0;
-    assert!(!is_dsd_passthrough_eligible(&dsd_info, &target, &dsp_cfg));
 }

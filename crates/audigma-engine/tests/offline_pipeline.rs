@@ -1,7 +1,10 @@
+use audigma_dsp::DsdMultiplier;
 use audigma_dsp::config::TargetFormat;
-use audigma_dsp::rates::DsdMultiplier;
-use audigma_dsp::{DsdBitRateHz, PcmRateHz};
-use audigma_engine::traits::{AudioInput, MockAudioInput, SeekableSink, StreamSink};
+use audigma_dsp::{
+    DitherType, DsdBitRateHz, HalfBandDecimationCascade, Modulator, ModulatorNtf, OverloadPolicy,
+    PcmRateHz, max_stable_input_dbfs,
+};
+use audigma_engine::traits::{MockAudioInput, SeekableSink, StreamSink};
 use audigma_engine::{EngineError, OfflinePipeline};
 use audigma_format::AudioStreamInfo;
 use audigma_settings::{OutputContainer, PeakAnalysisMode, Settings};
@@ -285,41 +288,184 @@ fn test_offline_pipeline_cross_family_192k_to_dsd256() {
     assert_eq!(header.bit_rate.get(), 11_289_600);
 }
 
+/// A 1 kHz-ish sine at `level_dbfs`, modulated to DSD at `bit_rate` with a production modulator.
+///
+/// The period is a whole number of bits, a multiple of 64, so it is also a whole number of
+/// samples at every decimated rate the decoder below uses. Returns the MSB-first bytes.
+fn modulate_sine_to_dsd(
+    bit_rate: DsdBitRateHz,
+    level_dbfs: f64,
+    period_bits: usize,
+    total_bits: usize,
+) -> Vec<u8> {
+    // The shipped modulator with the highest stable input level at this rate.
+    let (order, ntf, limit) = (1..=u8::MAX)
+        .flat_map(|order| {
+            ModulatorNtf::ALL.into_iter().filter_map(move |ntf| {
+                max_stable_input_dbfs(order, bit_rate, ntf)
+                    .ok()
+                    .map(|l| (order, ntf, l))
+            })
+        })
+        .fold(None::<(u8, ModulatorNtf, f64)>, |best, c| match best {
+            Some(b) if b.2 >= c.2 => Some(b),
+            _ => Some(c),
+        })
+        .expect("a shipped modulator at this rate");
+    assert!(limit >= level_dbfs, "source level exceeds modulator limit");
+    let mut modulator = Modulator::new(
+        order,
+        ntf,
+        bit_rate,
+        DitherType::Tpdf,
+        OverloadPolicy::MuteRecover,
+    )
+    .expect("source modulator");
+    modulator.set_dither_seed(54_321);
+
+    let amp = 10.0_f64.powf(level_dbfs / 20.0);
+    let mut bytes = vec![0u8; total_bits / 8];
+    let mut scratch = vec![0.0; 32_768];
+    let mut offset = 0usize;
+    for chunk in bytes.chunks_mut(scratch.len() / 8) {
+        let samples = &mut scratch[..chunk.len() * 8];
+        for (i, s) in samples.iter_mut().enumerate() {
+            let phase = ((offset + i) % period_bits) as f64 / period_bits as f64;
+            *s = amp * (2.0 * PI * phase).sin();
+        }
+        modulator.process_tile_bytes(samples, chunk).unwrap();
+        offset += samples.len();
+    }
+    bytes
+}
+
+/// Decodes MSB-first DSD bytes with the production decimation cascade down to `pcm_rate`
+/// and returns the amplitude (dBFS) of the tone with `period_bits` bits per cycle.
+///
+/// The first `skip_bits` are discarded (filter and DC-blocker settling); the rest is trimmed to
+/// a whole number of tone periods, so the single-bin DFT has no leakage from the tone itself.
+fn dsd_tone_level_dbfs(
+    bytes: &[u8],
+    bit_rate: DsdBitRateHz,
+    pcm_rate: PcmRateHz,
+    period_bits: usize,
+    skip_bits: usize,
+) -> f64 {
+    let stages = bit_rate
+        .power_of_two_decimation_stages_to(pcm_rate)
+        .expect("decimation stages") as usize;
+    let divider = 1usize << stages;
+    let bits: Vec<f64> = bytes
+        .iter()
+        .flat_map(|&b| {
+            (0..8)
+                .rev()
+                .map(move |i| if (b >> i) & 1 == 1 { 1.0 } else { -1.0 })
+        })
+        .collect();
+    let mut cascade = HalfBandDecimationCascade::new(stages, bits.len());
+    let mut pcm = vec![0.0; bits.len() / divider];
+    let n = cascade.process_tile(&bits, &mut pcm).unwrap();
+    pcm.truncate(n);
+
+    let period = period_bits / divider;
+    assert_eq!(period * divider, period_bits);
+    let skip = skip_bits / divider;
+    let cycles = (pcm.len() - skip) / period;
+    assert!(
+        cycles >= 100,
+        "measurement window too short: {cycles} cycles"
+    );
+    let window = &pcm[pcm.len() - cycles * period..];
+    let (mut re, mut im) = (0.0, 0.0);
+    for (i, &x) in window.iter().enumerate() {
+        let a = 2.0 * PI * (i % period) as f64 / period as f64;
+        re += x * a.cos();
+        im += x * a.sin();
+    }
+    let amplitude = 2.0 * re.hypot(im) / window.len() as f64;
+    20.0 * amplitude.log10()
+}
+
+/// Same-rate DSD -> DSD runs the processed path at every volume: no bit-exact shortcut at 0 dB,
+/// so the tone level is `source + L - M` at 0 dB and 1 dB lower at -1 dB, with no step between.
+fn check_same_rate_remodulation(bit_rate: DsdBitRateHz) {
+    const LEVEL_DBFS: f64 = -6.0;
+    // Tolerance: source and output are decoded by the same cascade, so its 1 kHz response
+    // cancels; what is left is the remodulator's in-band noise and the DFT estimate's noise
+    // (both measured below 0.001 dB). 0.05 dB is far above that and far below the 1 dB step.
+    const TOLERANCE_DB: f64 = 0.05;
+
+    let rate_hz = bit_rate.get() as usize;
+    let period_bits = (rate_hz / 1000 / 64) * 64;
+    // 0.2 s of audio, a whole number of periods and of tile bytes.
+    let total_bits = (rate_hz / 5 / period_bits) * period_bits;
+    let total_bits = total_bits.div_ceil(32_768) * 32_768;
+    let skip_bits = total_bits / 4;
+    let source = modulate_sine_to_dsd(bit_rate, LEVEL_DBFS, period_bits, total_bits);
+
+    let run = |volume_db: f64| {
+        let info = AudioStreamInfo::new_dsd(bit_rate, 2, Some(total_bits as u64));
+        let pcm_rate = info.sample_rate;
+        let mut input = MockAudioInput::new_dsd(info, source.clone(), source.clone(), true);
+        let mut out_buffer = Cursor::new(Vec::new());
+
+        let mut settings = Settings::default_offline(OutputContainer::Dsf);
+        settings.target.as_mut().unwrap().dsd_rate = bit_rate.dsd_multiplier();
+        let pipeline = OfflinePipeline::prepare_for_input(settings, &input, None)
+            .expect("prepare failed")
+            .with_user_volume_db(volume_db);
+        let dsp = pipeline.plan().dsp_config.clone();
+        let report = pipeline
+            .run(&mut input, Box::new(SeekableSink(&mut out_buffer)))
+            .expect("same-rate DSD run failed");
+
+        assert_eq!(report.target_format, TargetFormat::Dsd);
+        assert_eq!(report.overload_count, 0);
+
+        let dsf_bytes = out_buffer.into_inner();
+        let (header, out_l, _) =
+            audigma_format::dsf::parse_stereo_dsf_file(&dsf_bytes).expect("valid DSF file");
+        assert_eq!(header.bit_rate, bit_rate);
+        let level = dsd_tone_level_dbfs(&out_l, bit_rate, pcm_rate, period_bits, skip_bits);
+        (level, dsp)
+    };
+
+    let source_level = {
+        let pcm_rate = AudioStreamInfo::new_dsd(bit_rate, 2, None).sample_rate;
+        dsd_tone_level_dbfs(&source, bit_rate, pcm_rate, period_bits, skip_bits)
+    };
+    assert!(
+        (source_level - LEVEL_DBFS).abs() < TOLERANCE_DB,
+        "source decodes to {source_level} dBFS"
+    );
+
+    let (level_0db, dsp) = run(0.0);
+    let (level_minus_1db, _) = run(-1.0);
+    let expected_0db = source_level + dsp.profile_headroom_db + dsp.preamp_db;
+    println!(
+        "{bit_rate}: source {source_level:.4} dBFS, L-M {:.4} dB, 0 dB: {level_0db:.4} \
+         (expected {expected_0db:.4}), -1 dB: {level_minus_1db:.4}",
+        dsp.profile_headroom_db
+    );
+    assert!(
+        (level_0db - expected_0db).abs() < TOLERANCE_DB,
+        "0 dB: {level_0db} vs expected {expected_0db}"
+    );
+    assert!(
+        (level_0db - level_minus_1db - 1.0).abs() < TOLERANCE_DB,
+        "-1 dB step: {level_0db} -> {level_minus_1db}"
+    );
+}
+
 #[test]
-fn test_offline_pipeline_dsd_automatic_passthrough_bit_exact() {
-    let dsd_rate = DsdBitRateHz::new(11_289_600).unwrap(); // DSD256
-    let num_bytes = 8192; // 2 blocks of 4096
-    let left_bytes: Vec<u8> = (0..num_bytes).map(|i| (i % 256) as u8).collect();
-    let right_bytes: Vec<u8> = (0..num_bytes).map(|i| ((i + 42) % 256) as u8).collect();
+fn test_offline_pipeline_dsd64_to_dsd64_remodulates_with_headroom_gain() {
+    check_same_rate_remodulation(DsdBitRateHz::DSD64);
+}
 
-    let info = AudioStreamInfo::new_dsd(dsd_rate, 2, Some((num_bytes * 8) as u64));
-    let mut input = MockAudioInput::new_dsd(info, left_bytes.clone(), right_bytes.clone(), true);
-    let mut out_buffer = Cursor::new(Vec::new());
-
-    let settings = Settings::default_offline(OutputContainer::Dsf);
-    let in_pcm_rate = input.info().sample_rate;
-    let pipeline = OfflinePipeline::prepare(settings, in_pcm_rate).expect("prepare failed");
-
-    let report = pipeline
-        .run(&mut input, Box::new(SeekableSink(&mut out_buffer)))
-        .expect("passthrough run failed");
-
-    assert_eq!(report.target_format, TargetFormat::Dsd);
-    assert_eq!(report.total_input_frames, (num_bytes * 8) as u64);
-    assert_eq!(report.total_output_frames, (num_bytes * 8) as u64);
-    assert_eq!(report.overload_count, 0);
-
-    let dsf_bytes = out_buffer.into_inner();
-    let (header, out_l, out_r) =
-        audigma_format::dsf::parse_stereo_dsf_file(&dsf_bytes).expect("valid DSF file");
-    assert_eq!(header.bit_rate, dsd_rate);
-    assert_eq!(header.sample_count_per_channel, (num_bytes * 8) as u64);
-
-    // Verify bit-exact payload match!
-    assert_eq!(out_l.len(), left_bytes.len());
-    assert_eq!(out_r.len(), right_bytes.len());
-    assert_eq!(out_l, left_bytes);
-    assert_eq!(out_r, right_bytes);
+#[test]
+fn test_offline_pipeline_dsd256_to_dsd256_remodulates_with_headroom_gain() {
+    check_same_rate_remodulation(DsdBitRateHz::DSD256);
 }
 
 #[test]

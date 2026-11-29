@@ -225,13 +225,6 @@ impl LoopProbe {
         self.last_emit_end = Some(Instant::now());
         result
     }
-
-    /// Drops the previous-emit baseline (stream restart, device reopen).
-    #[inline]
-    pub fn reset_baseline(&mut self) {
-        self.last_emit_end = None;
-        self.last_buffered_us = None;
-    }
 }
 
 /// Number of recent poll intervals whose empty-poll counts still explain a stall. A stall is
@@ -572,15 +565,12 @@ mod tests {
     }
 
     #[test]
-    fn no_headroom_without_delay_and_reset_clears_baseline() {
+    fn no_headroom_without_delay() {
         let t = Arc::new(LoopTimingTelemetry::new());
         let mut p = LoopProbe::new(Arc::clone(&t));
         let mut out = FakeOut(None);
         p.timed_emit(&mut out, |o| o.write_all(&[0]).unwrap());
         p.timed_emit(&mut out, |o| o.write_all(&[0]).unwrap());
         assert_eq!(t.take_interval().headroom_min_us, None);
-        p.reset_baseline();
-        p.timed_emit(&mut out, |o| o.write_all(&[0]).unwrap());
-        assert_eq!(t.take_interval().feed_gap_max_us, 0);
     }
 }

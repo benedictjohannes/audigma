@@ -1,4 +1,4 @@
-//! Pipeline topology resolution, rate planning, and passthrough eligibility (`Design.md §1.3`, `§1.6`).
+//! Pipeline topology resolution and rate planning (`Design.md §1.3`).
 
 use audigma_dsp::config::{DspConfiguration, TargetRateSpec};
 use audigma_dsp::rates::PcmRateHz;
@@ -167,14 +167,11 @@ impl PipelineTopology {
     }
 }
 
-pub use crate::transport::is_dsd_passthrough_eligible;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use audigma_dsp::config::{Apodization, FilterPhase, OverloadPolicy, SampleFormat};
+    use audigma_dsp::config::SampleFormat;
     use audigma_dsp::rates::{DsdBitRateHz, PcmRateHz};
-    use audigma_format::decoder::AudioStreamInfo;
 
     #[test]
     fn test_topology_same_family_dsd() {
@@ -365,48 +362,6 @@ mod tests {
         };
         let err = PipelineTopology::resolve(in_rate, target).unwrap_err();
         assert!(err.to_string().contains("exceeds DSD bit rate"));
-    }
-
-    #[test]
-    fn test_dsd_passthrough_eligibility() {
-        let bit_rate = DsdBitRateHz::DSD64;
-        let target = TargetRateSpec::Dsd { bit_rate };
-        let dsd_info = AudioStreamInfo::new_dsd(bit_rate, 2, None);
-        let pcm_info = AudioStreamInfo::new_pcm(PcmRateHz::PCM_44100, 2, None, Some(16));
-
-        let mut dsp_cfg = DspConfiguration::new(
-            FilterPhase::Linear,
-            Apodization::Off,
-            0.0,
-            0.0,
-            OverloadPolicy::Error,
-        );
-
-        // Matching DSD at unity volume
-        assert!(is_dsd_passthrough_eligible(&dsd_info, &target, &dsp_cfg));
-
-        // PCM input is not eligible
-        assert!(!is_dsd_passthrough_eligible(&pcm_info, &target, &dsp_cfg));
-
-        // Non-unity user volume disables passthrough
-        dsp_cfg.user_volume_db = -3.0;
-        assert!(!is_dsd_passthrough_eligible(&dsd_info, &target, &dsp_cfg));
-
-        // Non-unity preamp disables passthrough
-        dsp_cfg.user_volume_db = 0.0;
-        dsp_cfg.preamp_db = -1.0;
-        assert!(!is_dsd_passthrough_eligible(&dsd_info, &target, &dsp_cfg));
-
-        // Rate mismatch disables passthrough
-        dsp_cfg.preamp_db = 0.0;
-        let other_target = TargetRateSpec::Dsd {
-            bit_rate: DsdBitRateHz::DSD128,
-        };
-        assert!(!is_dsd_passthrough_eligible(
-            &dsd_info,
-            &other_target,
-            &dsp_cfg
-        ));
     }
 
     #[test]
