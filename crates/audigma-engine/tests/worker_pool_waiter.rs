@@ -2,6 +2,7 @@
 //! waiter does not affect the output.
 
 use audigma_dsp::config::{AppliedApodization, FilterPhase};
+use audigma_dsp::rates::PcmRateHz;
 use audigma_engine::worker::ChannelWorkerPool;
 use audigma_engine::{ThreadPlacement, Waiter, WorkerSetup};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -33,6 +34,7 @@ fn run(waiter: Waiter) -> Vec<Vec<f64>> {
         FilterPhase::Linear,
         AppliedApodization::Off,
         4,
+        PcmRateHz::PCM_44100,
         FRAMES,
         None,
         Some(WorkerSetup {

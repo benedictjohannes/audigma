@@ -29,7 +29,7 @@ use audigma_dsp::config::{
 use audigma_dsp::fir::HalfBandCascade;
 use audigma_dsp::ftz::ScopedFtzDaz;
 use audigma_dsp::modulator::Modulator;
-use audigma_dsp::rates::DsdBitRateHz;
+use audigma_dsp::rates::{DsdBitRateHz, PcmRateHz};
 use input::{InputBounds, InputProcessor};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -57,30 +57,57 @@ const CMD_INPUT_DSD_INTERP: u32 = 10;
 // it is still hot, rather than rereading the whole high-rate PCM tile later.
 const DSD_SUBTILE_SAMPLES: usize = 16_384;
 
-/// DC blocker ahead of the cascade (DSD targets only, `Design.md §4.1`) with its subtile scratch.
-struct DcStage {
-    blocker: DcBlocker,
+/// The PCM site ahead of the interpolation cascade, present for every target.
+///
+/// It runs per subtile, after the input stage and the slewed software gain, and hands the cascade
+/// either the input slice itself or the output of its stages. The DC blocker is its only stage
+/// today, and only for DSD targets (`Design.md §4.1`); PCM targets have none, so they allocate no
+/// scratch and pass the input through untouched.
+///
+/// Its stages are built for the cascade input rate (`PipelineTopology::intermediate_rate`), passed
+/// to [`PreCascade::new`]. For a DSD target that rate equals `bit_rate / 2^stages`, which
+/// `build_channel_states` verifies exactly before the blocker is built from it.
+struct PreCascade {
+    dc: Option<DcBlocker>,
+    /// Subtile output of the stages; allocated only when some stage needs it.
     scratch: Vec<f64>,
 }
 
-impl DcStage {
-    /// Returns `tile` with DC removed (in the scratch), or `tile` itself without a blocker.
+impl PreCascade {
+    fn new(rate: PcmRateHz, dc_blocker: bool, subtile_frames: usize) -> Self {
+        let dc = dc_blocker.then(|| DcBlocker::production(f64::from(rate.get())));
+        let scratch = if dc.is_some() {
+            vec![0.0; subtile_frames]
+        } else {
+            Vec::new()
+        };
+        Self { dc, scratch }
+    }
+
+    /// Returns the slice to feed the cascade for this subtile: `tile` itself when no stage is
+    /// active, otherwise the stages' output in the scratch.
     #[inline]
-    fn filter<'a>(dc: &'a mut Option<&mut DcStage>, tile: &'a [f64]) -> &'a [f64] {
-        match dc {
-            Some(stage) => {
-                let out = &mut stage.scratch[..tile.len()];
-                stage.blocker.process(tile, out);
+    fn process<'a>(&'a mut self, tile: &'a [f64]) -> &'a [f64] {
+        match &mut self.dc {
+            Some(blocker) => {
+                let out = &mut self.scratch[..tile.len()];
+                blocker.process(tile, out);
                 out
             }
             None => tile,
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Some(blocker) = &mut self.dc {
+            blocker.reset();
         }
     }
 }
 
 fn process_pcm_tile(
     cascade: &mut HalfBandCascade,
-    mut dc: Option<&mut DcStage>,
+    pre: &mut PreCascade,
     input: &[f64],
     output: &mut [f64],
     subtile_frames: usize,
@@ -90,7 +117,7 @@ fn process_pcm_tile(
         .chunks(subtile_frames)
         .zip(output.chunks_mut(subtile_samples))
     {
-        cascade.process_tile(DcStage::filter(&mut dc, tile), out)?;
+        cascade.process_tile(pre.process(tile), out)?;
     }
     Ok(())
 }
@@ -98,7 +125,7 @@ fn process_pcm_tile(
 fn process_dsd_tile(
     cascade: &mut HalfBandCascade,
     modulator: &mut Modulator,
-    mut dc: Option<&mut DcStage>,
+    pre: &mut PreCascade,
     input: &[f64],
     pcm: &mut [f64],
     dsd: &mut [u8],
@@ -107,7 +134,7 @@ fn process_dsd_tile(
     // Preserve the original validation/error ordering: the FIR advances through
     // the entire tile even if the modulator rejects an unaligned input length.
     if !pcm.len().is_multiple_of(8) {
-        process_pcm_tile(cascade, dc, input, pcm, subtile_frames)?;
+        process_pcm_tile(cascade, pre, input, pcm, subtile_frames)?;
         return Ok(modulator.process_tile_bytes(pcm, dsd)?);
     }
     if input.is_empty() {
@@ -121,7 +148,7 @@ fn process_dsd_tile(
         .zip(pcm.chunks_mut(subtile_samples))
         .zip(dsd.chunks_mut(subtile_samples / 8))
     {
-        cascade.process_tile(DcStage::filter(&mut dc, tile), out_pcm)?;
+        cascade.process_tile(pre.process(tile), out_pcm)?;
         // On OverloadPolicy::Error, finish the FIR but stop advancing the
         // modulator. Both states and the PCM view then match whole-tile execution.
         if result.is_ok() {
@@ -237,8 +264,7 @@ struct WorkerSlot {
 /// Everything one channel worker owns that depends on the active rate and filter.
 struct ChannelState {
     cascade: HalfBandCascade,
-    /// Present exactly when `modulator` is (DSD targets).
-    dc: Option<DcStage>,
+    pre: PreCascade,
     modulator: Option<Modulator>,
     input_processor: Option<InputProcessor>,
     buffers: Arc<WorkerBuffers>,
@@ -256,9 +282,7 @@ impl ChannelState {
         let result = match cmd {
             CMD_RESET | CMD_RESET_OUTPUT => {
                 self.cascade.reset();
-                if let Some(ref mut dc) = self.dc {
-                    dc.blocker.reset();
-                }
+                self.pre.reset();
                 if let Some(ref mut m) = self.modulator {
                     m.reset();
                 }
@@ -283,7 +307,7 @@ impl ChannelState {
                     let result = process_dsd_tile(
                         &mut self.cascade,
                         m,
-                        self.dc.as_mut(),
+                        &mut self.pre,
                         in_slice,
                         pcm_out,
                         dsd_out,
@@ -296,7 +320,7 @@ impl ChannelState {
                 } else {
                     process_pcm_tile(
                         &mut self.cascade,
-                        self.dc.as_mut(),
+                        &mut self.pre,
                         in_slice,
                         pcm_out,
                         subtile_frames,
@@ -334,7 +358,7 @@ impl ChannelState {
                         let result = process_dsd_tile(
                             &mut self.cascade,
                             m,
-                            self.dc.as_mut(),
+                            &mut self.pre,
                             prepared,
                             pcm_out,
                             &mut dsd_buf[..dsd_bytes],
@@ -347,7 +371,7 @@ impl ChannelState {
                     } else {
                         process_pcm_tile(
                             &mut self.cascade,
-                            self.dc.as_mut(),
+                            &mut self.pre,
                             prepared,
                             pcm_out,
                             subtile_frames,
@@ -436,6 +460,7 @@ fn build_channel_states(
     phase: FilterPhase,
     apodization: AppliedApodization,
     stages: usize,
+    cascade_input_rate: PcmRateHz,
     tile_baseband_frames: usize,
     target_dsd: Option<&TargetDsdConfig>,
     input_config: Option<InputDspConfig>,
@@ -472,6 +497,22 @@ fn build_channel_states(
     };
     let cascade_probe = HalfBandCascade::new(phase, apodization, stages, subtile_frames);
     let mult = cascade_probe.rate_multiplier();
+    // The cascade runs at f_bit / mult; the blocker is built from the passed rate, so it must be
+    // exactly that (an exact division, not a rounded one).
+    if let Some(dsd_cfg) = target_dsd {
+        let bit_rate = dsd_cfg.bit_rate.get() as u64;
+        let mult = mult as u64;
+        if !bit_rate.is_multiple_of(mult) || bit_rate / mult != u64::from(cascade_input_rate.get())
+        {
+            return Err(EngineError::InvalidTopology {
+                message: format!(
+                    "cascade input rate {} Hz does not equal DSD bit rate {} Hz / {mult}",
+                    cascade_input_rate.get(),
+                    bit_rate
+                ),
+            });
+        }
+    }
     let group_delay_output_samples = cascade_probe.total_group_delay_output_samples();
     let cascade_tile_len =
         output_frames
@@ -517,14 +558,10 @@ fn build_channel_states(
             .zip(input_bounds)
             .map(|(config, bounds)| InputProcessor::new(tile_baseband_frames, config, bounds))
             .transpose()?;
-        // The cascade runs at f_bit / mult, so that is the blocker's baseband rate.
-        let dc = target_dsd.map(|dsd_cfg| DcStage {
-            blocker: DcBlocker::production(dsd_cfg.bit_rate.get() as f64 / mult as f64),
-            scratch: vec![0.0; subtile_frames],
-        });
+        let pre = PreCascade::new(cascade_input_rate, target_dsd.is_some(), subtile_frames);
         states.push(ChannelState {
             cascade,
-            dc,
+            pre,
             modulator,
             input_processor,
             buffers,
@@ -609,6 +646,7 @@ impl ChannelWorkerPool {
         phase: FilterPhase,
         apodization: AppliedApodization,
         stages: usize,
+        cascade_input_rate: PcmRateHz,
         tile_baseband_frames: usize,
         target_dsd: Option<TargetDsdConfig>,
         worker_setup: Option<WorkerSetup>,
@@ -618,6 +656,7 @@ impl ChannelWorkerPool {
             phase,
             apodization,
             stages,
+            cascade_input_rate,
             tile_baseband_frames,
             target_dsd,
             None,
@@ -634,6 +673,7 @@ impl ChannelWorkerPool {
         phase: FilterPhase,
         apodization: AppliedApodization,
         stages: usize,
+        cascade_input_rate: PcmRateHz,
         tile_baseband_frames: usize,
         target_dsd: Option<TargetDsdConfig>,
         input_config: Option<InputDspConfig>,
@@ -644,6 +684,7 @@ impl ChannelWorkerPool {
             phase,
             apodization,
             stages,
+            cascade_input_rate,
             tile_baseband_frames,
             target_dsd.as_ref(),
             input_config,
@@ -843,6 +884,7 @@ impl ChannelWorkerPool {
         phase: FilterPhase,
         apodization: AppliedApodization,
         stages: usize,
+        cascade_input_rate: PcmRateHz,
         tile_baseband_frames: usize,
         target_dsd: Option<TargetDsdConfig>,
         input_config: Option<InputDspConfig>,
@@ -853,6 +895,7 @@ impl ChannelWorkerPool {
             phase,
             apodization,
             stages,
+            cascade_input_rate,
             tile_baseband_frames,
             target_dsd.as_ref(),
             input_config,
@@ -1414,7 +1457,7 @@ mod tests {
                         let actual = process_dsd_tile(
                             &mut tiled,
                             &mut actual_mod,
-                            None,
+                            &mut PreCascade::new(PcmRateHz::PCM_44100, false, subtile_frames),
                             &input,
                             actual_pcm,
                             actual_dsd,
@@ -1461,7 +1504,7 @@ mod tests {
                     process_dsd_tile(
                         &mut tiled,
                         &mut actual_mod,
-                        None,
+                        &mut PreCascade::new(PcmRateHz::PCM_44100, false, subtile_frames),
                         &input,
                         &mut actual_pcm[..96 * mult],
                         &mut actual_dsd[..96 * mult / 8],
@@ -1482,6 +1525,7 @@ mod tests {
                 FilterPhase::Linear,
                 AppliedApodization::Off,
                 9,
+                PcmRateHz::PCM_44100,
                 0,
                 None,
                 None
@@ -1511,6 +1555,7 @@ mod tests {
             FilterPhase::Linear,
             AppliedApodization::Off,
             STAGES,
+            PcmRateHz(BIT_RATE.get() >> STAGES),
             FRAMES,
             Some(dsd_cfg.clone()),
             None,
@@ -1617,6 +1662,7 @@ mod tests {
             FilterPhase::Linear,
             AppliedApodization::Off,
             STAGES,
+            PcmRateHz(BIT_RATE.get() >> STAGES),
             FRAMES,
             Some(dsd_cfg.clone()),
             None,
@@ -1703,6 +1749,7 @@ mod tests {
             FilterPhase::Linear,
             AppliedApodization::Off,
             STAGES,
+            PcmRateHz::PCM_44100,
             FRAMES,
             None,
             None,
@@ -1736,6 +1783,7 @@ mod tests {
             FilterPhase::Linear,
             AppliedApodization::Off,
             STAGES,
+            PcmRateHz::PCM_44100,
             FRAMES,
             None,
             None,
@@ -1764,6 +1812,7 @@ mod tests {
             FilterPhase::Linear,
             AppliedApodization::Off,
             2,
+            PcmRateHz::PCM_44100,
             128,
             None,
             None,
@@ -1773,6 +1822,41 @@ mod tests {
                 assert!(message.contains("requires at least 1 channel"));
             }
             _ => panic!("expected InvalidTopology"),
+        }
+    }
+
+    #[test]
+    fn test_cascade_input_rate_must_match_dsd_bit_rate() {
+        let dsd = || TargetDsdConfig {
+            bit_rate: DsdBitRateHz::DSD64,
+            modulator_order: 5,
+            modulator_ntf: ModulatorNtf::Reference,
+            dither: DitherType::Tpdf,
+            overload_policy: OverloadPolicy::MuteRecover,
+            seed_base: 1,
+        };
+        let build = |stages, rate| {
+            ChannelWorkerPool::new(
+                1,
+                FilterPhase::Linear,
+                AppliedApodization::Off,
+                stages,
+                rate,
+                128,
+                Some(dsd()),
+                None,
+            )
+        };
+        assert!(build(6, PcmRateHz::PCM_44100).is_ok());
+        for (stages, rate) in [
+            (6, PcmRateHz::PCM_48000),
+            (5, PcmRateHz::PCM_44100),
+            (0, PcmRateHz(2_822_401)),
+        ] {
+            assert!(matches!(
+                build(stages, rate),
+                Err(EngineError::InvalidTopology { .. })
+            ));
         }
     }
 }

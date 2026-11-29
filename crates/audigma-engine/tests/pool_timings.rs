@@ -2,6 +2,7 @@
 //! across `reconfigure`, none for reset/reconfigure commands.
 
 use audigma_dsp::config::{AppliedApodization, FilterPhase};
+use audigma_dsp::rates::PcmRateHz;
 use audigma_engine::timing::{MaxSlot, TimingTracker};
 use audigma_engine::worker::ChannelWorkerPool;
 
@@ -15,6 +16,7 @@ fn pool_records_one_sample_per_worker_and_dispatch_per_tile() {
         FilterPhase::Linear,
         AppliedApodization::Off,
         2,
+        PcmRateHz::PCM_44100,
         FRAMES,
         None,
         None,
@@ -42,6 +44,7 @@ fn pool_records_one_sample_per_worker_and_dispatch_per_tile() {
         FilterPhase::Linear,
         AppliedApodization::Off,
         3,
+        PcmRateHz::PCM_44100,
         FRAMES,
         None,
         None,

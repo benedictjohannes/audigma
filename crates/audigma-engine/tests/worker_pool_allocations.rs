@@ -55,6 +55,7 @@ fn test_dsd_subtiles_allocate_nothing_in_steady_state() {
             FilterPhase::Linear,
             AppliedApodization::Off,
             9,
+            PcmRateHz::PCM_44100,
             512,
             Some(TargetDsdConfig {
                 bit_rate: DsdBitRateHz::DSD512,
@@ -98,6 +99,7 @@ fn check_input_dsp_allocations() {
             FilterPhase::Linear,
             AppliedApodization::Off,
             9,
+            PcmRateHz::PCM_48000,
             512,
             Some(TargetDsdConfig {
                 bit_rate: DsdBitRateHz::DSD512_48,

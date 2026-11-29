@@ -401,6 +401,8 @@ pub fn run(
         plan.dsp_config.phase,
         apodization,
         stages,
+        // The stimulus above is generated at `input_rate`, which is where the cascade starts.
+        input_rate,
         BLOCK_FRAMES,
         target_dsd,
         // Unpinned, but with the platform waiter: the pool must block the way production does.

@@ -4,7 +4,7 @@
 use audigma_dsp::config::{
     AppliedApodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy,
 };
-use audigma_dsp::rates::DsdBitRateHz;
+use audigma_dsp::rates::{DsdBitRateHz, PcmRateHz};
 use audigma_engine::worker::{ChannelWorkerPool, TargetDsdConfig};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +17,13 @@ struct Cfg {
     stages: usize,
     dsd: Option<DsdBitRateHz>,
     apodization: AppliedApodization,
+}
+
+/// Rate the cascade runs at: `bit_rate / 2^stages` for a DSD target, otherwise a plain 44.1 kHz.
+fn cascade_rate(cfg: &Cfg) -> PcmRateHz {
+    cfg.dsd.map_or(PcmRateHz::PCM_44100, |rate| {
+        PcmRateHz(rate.get() >> cfg.stages)
+    })
 }
 
 fn dsd_cfg(rate: DsdBitRateHz) -> TargetDsdConfig {
@@ -36,6 +43,7 @@ fn build(cfg: &Cfg, hook: Option<audigma_engine::ThreadInitHook>) -> ChannelWork
         FilterPhase::Linear,
         cfg.apodization,
         cfg.stages,
+        cascade_rate(cfg),
         FRAMES,
         cfg.dsd.map(dsd_cfg),
         hook.map(|hook| audigma_engine::WorkerSetup {
@@ -52,6 +60,7 @@ fn reconfigure(pool: &mut ChannelWorkerPool, cfg: &Cfg) {
         FilterPhase::Linear,
         cfg.apodization,
         cfg.stages,
+        cascade_rate(cfg),
         FRAMES,
         cfg.dsd.map(dsd_cfg),
         None,
@@ -167,6 +176,7 @@ fn each_worker_receives_its_own_placement_and_non_spinning_pool_still_works() {
         FilterPhase::Linear,
         AppliedApodization::Off,
         6,
+        PcmRateHz::PCM_44100,
         FRAMES,
         None,
         Some(WorkerSetup {
@@ -212,6 +222,7 @@ fn build_with(
         FilterPhase::Linear,
         AppliedApodization::Off,
         6,
+        PcmRateHz::PCM_44100,
         FRAMES,
         None,
         Some(setup),

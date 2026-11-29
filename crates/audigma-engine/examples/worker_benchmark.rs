@@ -192,6 +192,7 @@ fn main() {
             FilterPhase::Linear,
             applied,
             stages,
+            PcmRateHz::new(baseband_fs).expect("baseband rate"),
             frames,
             Some(config.clone()),
             setup,

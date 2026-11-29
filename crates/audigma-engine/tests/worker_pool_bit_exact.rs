@@ -7,7 +7,7 @@ use audigma_dsp::config::{
 };
 use audigma_dsp::fir::HalfBandCascade;
 use audigma_dsp::modulator::Modulator;
-use audigma_dsp::rates::DsdBitRateHz;
+use audigma_dsp::rates::{DsdBitRateHz, PcmRateHz};
 use audigma_engine::worker::{ChannelWorkerPool, TargetDsdConfig};
 use std::f64::consts::PI;
 
@@ -79,9 +79,17 @@ fn test_dsd_subtiles_partial_tiles_modes_and_reset() {
                     overload_policy: OverloadPolicy::MuteRecover,
                     seed_base: 424242,
                 };
-                let mut pool =
-                    ChannelWorkerPool::new(1, phase, apodization, 9, 512, Some(config), None)
-                        .unwrap();
+                let mut pool = ChannelWorkerPool::new(
+                    1,
+                    phase,
+                    apodization,
+                    9,
+                    PcmRateHz(rate.get() >> 9),
+                    512,
+                    Some(config),
+                    None,
+                )
+                .unwrap();
                 let mut cascade = HalfBandCascade::new(phase, apodization, 9, 512);
                 let mut modulator = Modulator::new(
                     order,
@@ -148,6 +156,7 @@ fn test_worker_pool_stereo_pcm_bit_exact() {
         FilterPhase::Linear,
         AppliedApodization::Off,
         STAGES,
+        PcmRateHz::PCM_44100,
         FRAMES,
         None,
         None,
@@ -205,6 +214,7 @@ fn test_worker_pool_7_1_surround_channels() {
         FilterPhase::Linear,
         AppliedApodization::Off,
         STAGES,
+        PcmRateHz::PCM_44100,
         FRAMES,
         None,
         None,
@@ -251,6 +261,7 @@ fn verify_stereo_dsd_bit_exact(
         FilterPhase::Linear,
         AppliedApodization::Off,
         stages,
+        PcmRateHz(bit_rate.get() >> stages),
         FRAMES,
         Some(dsd_cfg.clone()),
         None,

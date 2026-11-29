@@ -4,7 +4,7 @@
 use audigma_dsp::config::{
     AppliedApodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy,
 };
-use audigma_dsp::rates::DsdBitRateHz;
+use audigma_dsp::rates::{DsdBitRateHz, PcmRateHz};
 use audigma_engine::timing::{MaxSlot, TimingTracker};
 use audigma_engine::worker::{ChannelWorkerPool, TargetDsdConfig};
 use audigma_engine::{ThreadInitHook, WorkerSetup};
@@ -13,6 +13,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const CHANNELS: usize = 5;
 const FRAMES: usize = 256;
+
+/// Cascade input rate for `stages` stages at the `dsd_cfg` bit rate (`bit_rate / 2^stages`);
+/// PCM pools in this file use the same value as a plain baseband rate.
+fn cascade_rate(stages: usize) -> PcmRateHz {
+    PcmRateHz(DsdBitRateHz::DSD64.get() >> stages)
+}
 
 fn dsd_cfg() -> TargetDsdConfig {
     TargetDsdConfig {
@@ -31,6 +37,7 @@ fn build(workers: Option<usize>, dsd: bool, hook: Option<ThreadInitHook>) -> Cha
         FilterPhase::Linear,
         AppliedApodization::Off,
         6,
+        cascade_rate(6),
         FRAMES,
         dsd.then(dsd_cfg),
         Some(WorkerSetup {
@@ -114,6 +121,7 @@ fn reconfigure_with_fewer_workers_matches_fresh_pool_and_keeps_threads() {
         FilterPhase::Linear,
         AppliedApodization::Off,
         7,
+        cascade_rate(7),
         FRAMES,
         Some(dsd_cfg()),
         None,
@@ -125,6 +133,7 @@ fn reconfigure_with_fewer_workers_matches_fresh_pool_and_keeps_threads() {
         FilterPhase::Linear,
         AppliedApodization::Off,
         7,
+        cascade_rate(7),
         FRAMES,
         Some(dsd_cfg()),
         None,
@@ -176,6 +185,7 @@ fn inline_mode_matches_threaded_pool_and_reconfigures() {
         FilterPhase::Linear,
         AppliedApodization::Off,
         7,
+        cascade_rate(7),
         FRAMES,
         Some(dsd_cfg()),
         None,
@@ -187,6 +197,7 @@ fn inline_mode_matches_threaded_pool_and_reconfigures() {
         FilterPhase::Linear,
         AppliedApodization::Off,
         7,
+        cascade_rate(7),
         FRAMES,
         Some(dsd_cfg()),
         Some(WorkerSetup {
