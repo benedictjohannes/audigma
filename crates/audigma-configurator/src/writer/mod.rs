@@ -341,10 +341,103 @@ fn to_edit(v: &toml::Value) -> toml_edit::Value {
     }
 }
 
-/// The value of an existing item, for comparison with the draft's.
+/// The draft value as a document item. A table becomes a header table and an array whose
+/// elements are all tables (and that is not empty) an array of tables; everything else is a
+/// value, so arrays of scalars and empty arrays stay inline.
+///
+/// Inside a table the scalar keys come before the sub-tables: a key written after a sub-table
+/// header would belong to that sub-table.
+fn to_item(v: &toml::Value) -> Item {
+    match v {
+        toml::Value::Table(t) => Item::Table(to_table(t)),
+        toml::Value::Array(a) if !a.is_empty() && a.iter().all(toml::Value::is_table) => {
+            let mut aot = toml_edit::ArrayOfTables::new();
+            for t in a.iter().filter_map(toml::Value::as_table) {
+                aot.push(to_table(t));
+            }
+            Item::ArrayOfTables(aot)
+        }
+        _ => Item::Value(to_edit(v)),
+    }
+}
+
+fn to_table(t: &toml::Table) -> Table {
+    let mut out = Table::new();
+    out.decor_mut().set_prefix("\n");
+    let mut has_scalar = false;
+    for (k, x) in t {
+        if matches!(to_item(x), Item::Value(_)) {
+            out.insert(k, to_item(x));
+            has_scalar = true;
+        }
+    }
+    for (k, x) in t {
+        let item = to_item(x);
+        if !matches!(item, Item::Value(_)) {
+            out.insert(k, item);
+        }
+    }
+    // Without keys of its own only the sub-table headers print.
+    out.set_implicit(!has_scalar && !t.is_empty());
+    out
+}
+
+/// The comment/blank prefix in front of `name`: the key's for a value, the header's for a table
+/// (the first one for an array of tables).
+fn item_prefix(cur: &mut dyn TableLike, name: &str) -> String {
+    match cur.get(name) {
+        Some(Item::Table(t)) => prefix_of(Some(t.decor())),
+        Some(Item::ArrayOfTables(a)) => prefix_of(a.iter().next().map(Table::decor)),
+        _ => cur
+            .key_mut(name)
+            .map(|k| prefix_of(Some(k.leaf_decor())))
+            .unwrap_or_default(),
+    }
+}
+
+fn set_item_prefix(cur: &mut dyn TableLike, name: &str, prefix: String) {
+    match cur.get_mut(name) {
+        Some(Item::Table(t)) => t.decor_mut().set_prefix(prefix),
+        Some(Item::ArrayOfTables(a)) => {
+            if let Some(t) = a.iter_mut().next() {
+                t.decor_mut().set_prefix(prefix);
+            }
+        }
+        _ => {
+            if let Some(mut k) = cur.key_mut(name) {
+                k.leaf_decor_mut().set_prefix(prefix);
+            }
+        }
+    }
+}
+
+/// The first header position of an item, so a replacement keeps its place in the file.
+fn item_position(item: &Item) -> Option<isize> {
+    match item {
+        Item::Table(t) => t.position(),
+        Item::ArrayOfTables(a) => a.iter().next().and_then(Table::position),
+        _ => None,
+    }
+}
+
+fn set_item_position(item: &mut Item, pos: isize) {
+    match item {
+        Item::Table(t) => t.set_position(Some(pos)),
+        Item::ArrayOfTables(a) => {
+            if let Some(t) = a.iter_mut().next() {
+                t.set_position(Some(pos));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The value of an existing item (inline value, table or array of tables), for comparison with
+/// the draft's. It is read back through a one-key document, so headers count like inline forms.
 fn old_value(item: &Item) -> Option<toml::Value> {
-    let text = item.as_value()?.to_string();
-    let t: toml::Table = format!("v = {}", text.trim()).parse().ok()?;
+    let mut doc = DocumentMut::new();
+    doc.insert("v", item.clone());
+    let t: toml::Table = doc.to_string().parse().ok()?;
     t.get("v").cloned()
 }
 
@@ -377,20 +470,37 @@ fn set_key(doc: &mut DocumentMut, path: &str, v: &toml::Value) {
             None => return,
         }
     }
-    match cur.get_mut(leaf) {
-        Some(item) => {
-            if old_value(item).is_some_and(|o| same_value(&o, v)) {
-                return;
-            }
-            let mut new = to_edit(v);
-            if let Some(old) = item.as_value() {
-                *new.decor_mut() = old.decor().clone();
-            }
-            *item = Item::Value(new);
+    if cur.get(leaf).is_some() {
+        if cur
+            .get(leaf)
+            .and_then(old_value)
+            .is_some_and(|o| same_value(&o, v))
+        {
+            return;
         }
-        None => {
-            cur.insert(leaf, Item::Value(to_edit(v)));
+        let mut new = to_item(v);
+        let old_pos = cur.get(leaf).and_then(item_position);
+        let old_prefix = item_prefix(cur, leaf);
+        let old_is_value = cur.get(leaf).is_some_and(Item::is_value);
+        if let (Item::Value(nv), Some(Item::Value(ov))) = (&mut new, cur.get(leaf)) {
+            *nv.decor_mut() = ov.decor().clone();
         }
+        let new_is_value = new.is_value();
+        if let Some(pos) = old_pos {
+            set_item_position(&mut new, pos);
+        }
+        if let Some(slot) = cur.get_mut(leaf) {
+            *slot = new;
+        }
+        if !(old_is_value && new_is_value) {
+            // The key leaves its inline form: its prefix moves to the header (or back).
+            if old_is_value && let Some(mut k) = cur.key_mut(leaf) {
+                k.leaf_decor_mut().clear();
+            }
+            set_item_prefix(cur, leaf, old_prefix);
+        }
+    } else {
+        cur.insert(leaf, to_item(v));
     }
     // A section that gained a key must print its header.
     if let Some(t) = doc.get_mut(parts[0]).and_then(Item::as_table_mut) {
@@ -429,10 +539,7 @@ fn remove_key(doc: &mut DocumentMut, path: &str) -> bool {
     let Some(idx) = names.iter().position(|n| n == leaf) else {
         return false;
     };
-    let notes: String = cur
-        .key(leaf)
-        .map(|k| prefix_of(Some(k.leaf_decor())))
-        .unwrap_or_default()
+    let notes: String = item_prefix(cur, leaf)
         .split_inclusive('\n')
         .filter(|l| l.trim_start().starts_with('#') && !is_generated(l))
         .collect();
@@ -442,15 +549,8 @@ fn remove_key(doc: &mut DocumentMut, path: &str) -> bool {
     }
     match names.get(idx + 1) {
         Some(next) => {
-            if cur.get(next).is_some_and(Item::is_table) {
-                if let Some(t) = cur.get_mut(next).and_then(Item::as_table_mut) {
-                    let old = prefix_of(Some(t.decor()));
-                    t.decor_mut().set_prefix(format!("{notes}{old}"));
-                }
-            } else if let Some(mut k) = cur.key_mut(next) {
-                let old = prefix_of(Some(k.leaf_decor()));
-                k.leaf_decor_mut().set_prefix(format!("{notes}{old}"));
-            }
+            let old = item_prefix(cur, next);
+            set_item_prefix(cur, next, format!("{notes}{old}"));
         }
         None => {
             let old = doc.trailing().as_str().unwrap_or("").to_string();
@@ -646,3 +746,6 @@ fn walk(table: &mut Table, path: &str, catalog: &Catalog, level: CommentLevel) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
