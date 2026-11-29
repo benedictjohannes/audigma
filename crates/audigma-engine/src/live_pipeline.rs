@@ -169,6 +169,24 @@ impl DaemonVolumeMode {
             _ => Self::Software,
         }
     }
+
+    /// The user volume (dB) applied as PCM gain. Only software mode scales the signal:
+    /// hardware mode drives the DAC mixer instead, and `none` keeps the output at 0 dB. The
+    /// volume is still stored in every mode (IPC, persisted state), it just has no effect here.
+    #[inline]
+    pub fn digital_volume_db(self, volume_db: f64) -> f64 {
+        match self {
+            Self::Software => volume_db,
+            Self::Hardware | Self::None => 0.0,
+        }
+    }
+
+    /// Whether mute silences the PCM signal. Hardware mode mutes the DAC mixer instead; `none`
+    /// has no mixer, so mute still works there.
+    #[inline]
+    pub fn mutes_digitally(self) -> bool {
+        self != Self::Hardware
+    }
 }
 
 impl std::fmt::Display for DaemonVolumeMode {
@@ -1523,11 +1541,8 @@ impl LivePipeline {
                 }
             }
 
-            let user_vol = match vol_mode {
-                DaemonVolumeMode::Hardware | DaemonVolumeMode::None => 0.0,
-                DaemonVolumeMode::Software => target_db,
-            };
-            let is_digital_muted = is_muted && vol_mode != DaemonVolumeMode::Hardware;
+            let user_vol = vol_mode.digital_volume_db(target_db);
+            let is_digital_muted = is_muted && vol_mode.mutes_digitally();
             let (preamp_db, profile_headroom_db, dsd_gain_db) = control.live_gains();
             let dsd_gain_delta_db = built_dsd_gain_db.map_or(0.0, |built| dsd_gain_db - built);
             let total_gain_db = preamp_db + profile_headroom_db + dsd_gain_delta_db + user_vol;

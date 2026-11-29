@@ -320,12 +320,11 @@ pub fn run_run(args: RunArgs) -> Result<(), CliError> {
 
     // Restore the saved volume and mute state, then keep saving changes until the daemon exits.
     // Done before the control socket is bound so the restored level is never raced by a client.
-    // Read once at process start; skipped when `volume_control = "none"`, where volume is ignored.
-    let volume_controlled = initial
-        .output
-        .as_ref()
-        .is_none_or(|o| o.volume_control() != audigma_settings::VolumeControlMode::None);
-    let _persister = (initial.runtime_config().persist_volume && volume_controlled)
+    // Read once at process start. Independent of `volume_control`: under `"none"` the volume is
+    // kept (and saved) but not applied, while mute still is (`DaemonVolumeMode`).
+    let _persister = initial
+        .runtime_config()
+        .persist_state
         .then(|| crate::persist::start(&instance, &control))
         .flatten();
 

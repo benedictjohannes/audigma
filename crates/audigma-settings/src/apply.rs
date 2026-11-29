@@ -513,7 +513,7 @@ fn runtime(o: &RuntimeConfig, n: &RuntimeConfig, w: &mut Walk) {
         loop_cpu: _,
         dsp_cpus: _,
         systray: _,
-        persist_volume: _,
+        persist_state: _,
     } = o;
     w.key("runtime.dsp_threads", Restart, o.dsp_threads, n.dsp_threads);
     w.key("runtime.realtime", Restart, o.realtime, n.realtime);
@@ -539,10 +539,10 @@ fn runtime(o: &RuntimeConfig, n: &RuntimeConfig, w: &mut Walk) {
     w.key("runtime.dsp_cpus", Restart, &o.dsp_cpus, &n.dsp_cpus);
     w.key("runtime.systray", Restart, o.systray, n.systray);
     w.key(
-        "runtime.persist_volume",
+        "runtime.persist_state",
         Restart,
-        o.persist_volume,
-        n.persist_volume,
+        o.persist_state,
+        n.persist_state,
     );
 }
 

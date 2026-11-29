@@ -1,5 +1,10 @@
-//! Per-instance persistence of the user volume and mute state (`[runtime] persist_volume`,
+//! Per-instance persistence of the user volume and mute state (`[runtime] persist_state`,
 //! `Design.md` §6.3).
+//!
+//! Independent of `[output] volume_control`: the state is restored and saved in every mode.
+//! Whether the restored volume takes effect is the volume mode's decision
+//! (`DaemonVolumeMode::digital_volume_db`), exactly as for an IPC volume change, so the file
+//! stays whole and a later mode change finds the user's last volume.
 //!
 //! The daemon restores `<state dir>/<instance>.state.toml` once at startup and a poller thread
 //! saves it again whenever the volume or mute state changes. Polling the control atomics keeps
@@ -203,7 +208,7 @@ pub fn start(instance: &Instance, control: &DaemonControlHandle) -> Option<Persi
         tracing::warn!(
             target: "audigma::daemon",
             event = audigma_log::VOLUME_PERSIST,
-            "neither $XDG_STATE_HOME nor $HOME is set; volume is not persisted"
+            "neither $XDG_STATE_HOME nor $HOME is set; volume and mute are not persisted"
         );
         return None;
     };
@@ -252,7 +257,7 @@ fn start_at(path: PathBuf, control: &DaemonControlHandle, poll: Duration) -> Opt
                 target: "audigma::daemon",
                 event = audigma_log::VOLUME_PERSIST,
                 error = %e,
-                "cannot start the volume persister; volume is not persisted"
+                "cannot start the state persister; volume and mute are not persisted"
             );
             None
         }
@@ -302,7 +307,7 @@ fn run_poller(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use audigma_engine::DaemonOutputFormat;
+    use audigma_engine::{DaemonOutputFormat, DaemonVolumeMode};
 
     fn handle() -> DaemonControlHandle {
         DaemonControlHandle::new(44_100, DaemonOutputFormat::Pcm, 192_000, "sinc", 0.0)
@@ -451,6 +456,46 @@ mod tests {
         assert_eq!(second.get_volume(), -7.5);
         assert_eq!(second.get_volume_percent(), None);
         assert!(second.is_muted());
+    }
+
+    #[test]
+    fn restore_in_every_volume_mode_keeps_the_volume_and_applies_it_only_in_software() {
+        for (mode, applied_db, muted_digitally) in [
+            (DaemonVolumeMode::Software, -12.0, true),
+            (DaemonVolumeMode::Hardware, 0.0, false),
+            (DaemonVolumeMode::None, 0.0, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = state_path(dir.path(), "default");
+            let saved = SavedState {
+                volume: Volume::Db(-12.0),
+                muted: true,
+            };
+            save(&path, saved).unwrap();
+
+            let control = handle();
+            control.set_volume_mode(mode);
+            let persister = start_at(path.clone(), &control, NEVER).unwrap();
+            assert_eq!(snapshot(&control), saved, "{mode:?}");
+            let mode = control.get_volume_mode();
+            assert_eq!(mode.digital_volume_db(control.get_volume()), applied_db);
+            assert_eq!(
+                control.is_muted() && mode.mutes_digitally(),
+                muted_digitally
+            );
+
+            // A mute change is saved in every mode, the stored volume with it.
+            control.set_muted(false);
+            drop(persister);
+            assert_eq!(
+                load(&path).unwrap(),
+                Some(SavedState {
+                    volume: Volume::Db(-12.0),
+                    muted: false,
+                }),
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]

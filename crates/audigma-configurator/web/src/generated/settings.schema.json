@@ -650,7 +650,7 @@
           "format": "uint32",
           "minimum": 0
         },
-        "persist_volume": {
+        "persist_state": {
           "type": "boolean",
           "default": true
         },
