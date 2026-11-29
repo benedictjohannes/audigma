@@ -12,8 +12,10 @@ use thiserror::Error;
 mod apply;
 #[cfg(feature = "meta")]
 pub mod meta;
+mod name;
 
 pub use apply::{ApplyTier, Change};
+pub use name::is_valid_instance_name;
 
 /// Supported schema version (`schema_version = 1`).
 pub const SCHEMA_VERSION_V1: u32 = 1;

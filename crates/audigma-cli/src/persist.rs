@@ -112,7 +112,7 @@ fn state_dir_with(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     }
 }
 
-/// State file of `instance` inside `dir`. Instance names are validated (`is_valid_instance_name`),
+/// State file of `instance` inside `dir`. Instance names are validated (`audigma_settings::is_valid_instance_name`),
 /// so they are safe as a file stem.
 pub fn state_path(dir: &Path, instance: &str) -> PathBuf {
     dir.join(format!("{instance}.state.toml"))

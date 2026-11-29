@@ -15,6 +15,7 @@
 use crate::live_config::{ApplySource, DaemonConfig};
 use audigma_configurator::live::{ApplyReport, ConfigDocument, ConfigError, SaveOutcome};
 use audigma_engine::DaemonControlHandle;
+use audigma_settings::is_valid_instance_name;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -105,15 +106,6 @@ pub enum IpcError {
 
     #[error("invalid instance name '{0}': use 1-32 characters from [A-Za-z0-9_-]")]
     InvalidInstanceName(String),
-}
-
-/// Returns true for `[A-Za-z0-9_-]{1,32}`: valid in file names and pipe names alike, and short
-/// enough for `sun_path` limits.
-pub(crate) fn is_valid_instance_name(name: &str) -> bool {
-    (1..=32).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Identity of a daemon instance. Opaque to callers: no paths are exposed.

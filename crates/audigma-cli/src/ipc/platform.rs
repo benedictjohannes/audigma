@@ -18,7 +18,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{Instance, IpcError, is_valid_instance_name};
+use super::{Instance, IpcError};
+use audigma_settings::is_valid_instance_name;
 
 pub(super) type Listener = UnixListener;
 pub(super) type Stream = UnixStream;
