@@ -1,5 +1,5 @@
-//! Linear-path measurement modes of `measure_harness`: the real half-band cascade and the
-//! polyphase resamplers, driven through the production types (`Design.md §8`).
+//! Linear-path measurement modes of `measure_harness`: the real half-band cascade, the polyphase
+//! resamplers and the parametric EQ, driven through the production types (`Design.md §8`).
 //!
 //! Nothing here re-implements DSP. The constants that shape the analysis (tap counts, phase
 //! counts, resampling ratio) are read back from `audigma_dsp` so the analysis cannot drift from
@@ -12,15 +12,27 @@
 //! - `cascade-tone`: coherent tones through the same cascade (cross-check of the impulse response).
 //! - `src-tone`: coherent tones through `PolyphaseResampler` (rational or ASRC, optional drift).
 //! - `src-tables`: the bank a `PolyphaseResampler` builds for `--src-mode/--in-hz/--out-hz`, row-major.
+//! - `eq-impulse`: unit impulse through `CompiledEq::process` (per channel, in blocks) for `--filters`
+//!   (+ `--overlay`) at `--rate-hz`; the JSON adds the chain's preamp, peak and its own `|H|` at
+//!   log-spaced FFT bins (method check).
 
 use std::f64::consts::PI;
 use std::fs::File;
 use std::io::Write;
 
-use audigma_dsp::{Apodization, FilterPhase, HalfBandCascade, PcmRateHz, PolyphaseResampler};
+use audigma_dsp::{
+    Apodization, CompiledEq, EQ_MAX_SECTIONS_PER_CHANNEL, EqFilter, EqFilterType, FilterPhase,
+    HalfBandCascade, PcmRateHz, PolyphaseResampler, PreampMode, SvfState,
+};
 
 /// Modes handled by this module.
-pub const MODES: &[&str] = &["cascade-impulse", "cascade-tone", "src-tone", "src-tables"];
+pub const MODES: &[&str] = &[
+    "cascade-impulse",
+    "cascade-tone",
+    "src-tone",
+    "src-tables",
+    "eq-impulse",
+];
 
 const TILE_BASEBAND: usize = 64;
 /// Baseband frames of steady-state signal fed before recording (well beyond any filter delay).
@@ -29,6 +41,15 @@ const TONE_AMPLITUDE: f64 = 0.5;
 /// Output frames discarded by `src-tone` before recording (far above the resampler's taps).
 const SRC_WARMUP_OUTPUT: usize = 4096;
 const SRC_CHUNK_INPUT: usize = 256;
+/// `eq-impulse`: frames per `CompiledEq::process` call (an engine subtile is of this order).
+const EQ_BLOCK: usize = 1024;
+/// `eq-impulse --frames auto`: the response is recorded until a whole block stays below this, then up to
+/// the next power of two (FFT size). At most [`EQ_MAX_FRAMES`].
+const EQ_TAIL_LEVEL: f64 = 1e-15;
+const EQ_MIN_FRAMES: usize = 16_384;
+const EQ_MAX_FRAMES: usize = 1 << 23;
+/// `eq-impulse`: FFT bins at which the chain's own `|H|` is written for the method check.
+const EQ_CHECK_BINS: usize = 512;
 
 struct Args {
     mode: String,
@@ -45,6 +66,13 @@ struct Args {
     n_out: usize,
     out_bin: Option<String>,
     out_json: Option<String>,
+    eq_rate_hz: u32,
+    eq_filters: Vec<EqFilter>,
+    eq_overlay: Option<Vec<EqFilter>>,
+    eq_positions: Vec<String>,
+    eq_preamp: PreampMode,
+    /// `None` = auto.
+    eq_frames: Option<usize>,
 }
 
 fn parse(args: &[String]) -> Args {
@@ -63,6 +91,12 @@ fn parse(args: &[String]) -> Args {
         n_out: 131_072,
         out_bin: None,
         out_json: None,
+        eq_rate_hz: 48_000,
+        eq_filters: Vec::new(),
+        eq_overlay: None,
+        eq_positions: vec!["FL".to_string()],
+        eq_preamp: PreampMode::Auto,
+        eq_frames: None,
     };
     let mut i = 1;
     while i < args.len() {
@@ -104,6 +138,22 @@ fn parse(args: &[String]) -> Args {
             "--n-out" => a.n_out = val.parse().expect("Invalid n-out"),
             "--out-bin" => a.out_bin = Some(val),
             "--out-json" => a.out_json = Some(val),
+            "--rate-hz" => a.eq_rate_hz = val.parse().expect("Invalid rate-hz"),
+            "--filters" => a.eq_filters = parse_filters(&val),
+            "--overlay" => a.eq_overlay = Some(parse_filters(&val)),
+            "--positions" => a.eq_positions = val.split(',').map(str::to_string).collect(),
+            "--preamp" => {
+                a.eq_preamp = match val.as_str() {
+                    "auto" => PreampMode::Auto,
+                    db => PreampMode::Fixed(db.parse().expect("Invalid preamp")),
+                }
+            }
+            "--frames" => {
+                a.eq_frames = match val.as_str() {
+                    "auto" => None,
+                    n => Some(n.parse().expect("Invalid frames")),
+                }
+            }
             other => panic!("Unknown argument: {other}"),
         }
         i += 1;
@@ -126,6 +176,7 @@ pub fn dispatch(args: &[String]) -> bool {
         "cascade-tone" => cascade_tone(&a),
         "src-tone" => src_tone(&a),
         "src-tables" => src_tables(&a),
+        "eq-impulse" => eq_impulse(&a),
         _ => unreachable!(),
     }
     true
@@ -335,4 +386,147 @@ fn make_src(a: &Args) -> PolyphaseResampler {
     } else {
         PolyphaseResampler::new_rational(in_rate, out_rate).expect("unsupported ratio")
     }
+}
+
+/// Parses `type:freq_hz:q[:gain_db][@POS+POS]`, filters separated by `,` (an empty string is no filter).
+fn parse_filters(spec: &str) -> Vec<EqFilter> {
+    spec.split(',')
+        .filter(|s| !s.is_empty())
+        .map(|item| {
+            let (params, channels) = match item.split_once('@') {
+                Some((p, c)) => (p, Some(c.split('+').map(str::to_string).collect())),
+                None => (item, None),
+            };
+            let fields: Vec<&str> = params.split(':').collect();
+            assert!(
+                fields.len() == 3 || fields.len() == 4,
+                "filter `{item}`: expected type:freq_hz:q[:gain_db]"
+            );
+            EqFilter {
+                filter_type: EqFilterType::from_name(fields[0])
+                    .unwrap_or_else(|| panic!("Unknown filter type: {}", fields[0])),
+                freq_hz: fields[1].parse().expect("Invalid freq_hz"),
+                q: fields[2].parse().expect("Invalid q"),
+                gain_db: fields.get(3).map(|g| g.parse().expect("Invalid gain_db")),
+                channels,
+            }
+        })
+        .collect()
+}
+
+fn eq_impulse(a: &Args) {
+    let rate = PcmRateHz::new(a.eq_rate_hz).expect("unsupported --rate-hz");
+    let fs = f64::from(rate.get());
+    let eq = CompiledEq::compile(
+        &a.eq_filters,
+        a.eq_overlay.as_deref(),
+        &a.eq_positions,
+        rate,
+        a.eq_preamp,
+    )
+    .unwrap_or_else(|e| panic!("EQ compile failed: {e}"));
+    let channels = a.eq_positions.len();
+
+    // One response per channel, recorded block by block through the production processing path.
+    let mut out: Vec<Vec<f64>> = vec![Vec::new(); channels];
+    let mut states = vec![[SvfState::ZERO; EQ_MAX_SECTIONS_PER_CHANNEL]; channels];
+    let mut block = [0.0f64; EQ_BLOCK];
+    let mut frames = 0;
+    loop {
+        let mut block_peak = 0.0f64;
+        for (ch, response) in out.iter_mut().enumerate() {
+            block.fill(0.0);
+            if frames == 0 {
+                block[0] = 1.0;
+            }
+            if let Some(eq) = &eq {
+                eq.process(ch, &mut states[ch], &mut block);
+            }
+            block_peak = block_peak.max(block.iter().fold(0.0, |m, x| m.max(x.abs())));
+            response.extend_from_slice(&block);
+        }
+        frames += EQ_BLOCK;
+        let done = match a.eq_frames {
+            Some(n) => frames >= n,
+            None => {
+                frames >= EQ_MAX_FRAMES
+                    || (frames >= EQ_MIN_FRAMES
+                        && block_peak < EQ_TAIL_LEVEL
+                        && frames.is_power_of_two())
+            }
+        };
+        if done {
+            break;
+        }
+    }
+    let frames = a.eq_frames.unwrap_or(frames);
+    let mut all = Vec::with_capacity(channels * frames);
+    for response in &out {
+        all.extend_from_slice(&response[..frames]);
+    }
+    write_f64(&a.out_bin, &all);
+
+    // The chain's own |H| at log-spaced bins of a `frames`-point FFT (exact bin frequencies).
+    let half = frames / 2;
+    let mut bins: Vec<usize> = (0..EQ_CHECK_BINS)
+        .map(|i| {
+            (half as f64)
+                .powf(i as f64 / (EQ_CHECK_BINS - 1) as f64)
+                .round() as usize
+        })
+        .collect();
+    bins.dedup();
+    let check_mag: Vec<String> = (0..channels)
+        .map(|ch| {
+            let mags: Vec<String> = bins
+                .iter()
+                .map(|&k| {
+                    let f = k as f64 * fs / frames as f64;
+                    let m = eq.as_ref().map_or(1.0, |eq| eq.magnitude(ch, f));
+                    format!("{m:.17e}")
+                })
+                .collect();
+            format!("[{}]", mags.join(","))
+        })
+        .collect();
+    let filter_json = |filters: &[EqFilter]| {
+        let items: Vec<String> = filters
+            .iter()
+            .map(|f| {
+                format!(
+                    r#"{{"type":"{}","freq_hz":{},"q":{},"gain_db":{},"design_freq_hz":{},"clamped":{}}}"#,
+                    f.filter_type,
+                    f.freq_hz,
+                    f.q,
+                    f.gain_db.map_or("null".to_string(), |g| g.to_string()),
+                    f.design_freq_hz(rate),
+                    f.is_clamped_at(rate)
+                )
+            })
+            .collect();
+        format!("[{}]", items.join(","))
+    };
+    let positions: Vec<String> = a.eq_positions.iter().map(|p| format!(r#""{p}""#)).collect();
+    write_json(
+        &a.out_json,
+        &format!(
+            r#"{{"mode":"eq-impulse","rate_hz":{},"positions":[{}],"frames":{},"compiled":{},"preamp_db":{},"peak_gain_db":{},"overlay_active":{},"filters":{},"overlay":{},"check_bins":[{}],"check_mag":[{}]}}"#,
+            rate.get(),
+            positions.join(","),
+            frames,
+            eq.is_some(),
+            eq.as_ref().map_or(0.0, CompiledEq::preamp_db),
+            eq.as_ref().map_or(0.0, CompiledEq::peak_gain_db),
+            eq.as_ref().is_some_and(CompiledEq::overlay_active),
+            filter_json(&a.eq_filters),
+            a.eq_overlay
+                .as_deref()
+                .map_or("null".to_string(), filter_json),
+            bins.iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            check_mag.join(",")
+        ),
+    );
 }

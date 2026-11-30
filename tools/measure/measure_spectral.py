@@ -23,6 +23,8 @@ Writes one report per measurement family to docs/measurements/ plus an index (RE
 - remodulation.md: same-rate DSD -> DSD through the production chain (DSD decode, gain L - M, DC blocker, cascade,
   modulator) with DSD sources from 50% modulation up to 100% (all ones, square wave): overloads, modulator input peak
   re L, remodulated tone level against the requested level and the PCM chain.
+- equalizer.md: the parametric EQ's realised sections (CompiledEq, impulse through the processing path) against the scipy analog
+  prototype at the six cascade input rates, the method check against the library's |H|, and the auto-preamp.
 Usage:
     uv run tools/measure/measure_spectral.py                       # all spectral families + index
     uv run tools/measure/measure_spectral.py --only resampler      # one family; the index is not updated
@@ -44,6 +46,7 @@ from spectral import (  # noqa: E402
     compliance,
     direct,
     oracle,
+    parametric_eq,
     presets,
     remodulation,
     report,
@@ -55,7 +58,7 @@ from spectral import (  # noqa: E402
 from spectral.common import TMP_DIR, ensure_harness_binary  # noqa: E402
 from spectral.environment import get_system_environment  # noqa: E402
 
-SPECTRAL_FAMILIES = ["modulator", "cascade", "resampler", "signal", "presets", "remodulation"]
+SPECTRAL_FAMILIES = ["modulator", "cascade", "resampler", "signal", "presets", "remodulation", "equalizer"]
 
 
 def main():
@@ -171,6 +174,13 @@ def main():
             f"{worst:+.2f} dB re L); 100% sources overload in {ext_over} of {ext_n} records; "
             f"{len(failures['remodulation'])} failing check(s)"
         )
+
+    if "equalizer" in families or full:
+        eq = parametric_eq.run(harness_bin)
+        eq_sec = parametric_eq.render(eq)
+        report.write_family("equalizer", [eq_sec])
+        failures["equalizer"] = eq_sec.failures
+        headlines["equalizer"] = parametric_eq.headline(eq, failures["equalizer"])
 
     # Benchmark orchestration moved to tools/benchmark/benchmark.py
     if full:

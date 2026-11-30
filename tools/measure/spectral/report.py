@@ -24,6 +24,10 @@ FAMILIES = {
         "Remodulation",
         "Same-rate DSD -> DSD through the production chain (DSD decode, gain L - M, DC blocker, cascade, modulator): DSD sources from 50% to 100% modulation, overloads, modulator input peak re L, tone level against PCM.",
     ),
+    "equalizer": (
+        "Parametric EQ",
+        "Parametric EQ sections as realised (`CompiledEq`, impulse through the processing path) against the analog prototype at the six cascade input rates; method check; auto-preamp.",
+    ),
 }
 
 
