@@ -20,6 +20,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use audigma_io::{AlsaProbeReport, PipeWireProbeReport};
 use audigma_settings::Settings;
@@ -292,6 +293,7 @@ fn route(sh: &Arc<Shared>, req: &Request) -> Response {
         ("POST", ["api", "apply"]) => live_apply(sh, false),
         ("POST", ["api", "apply-save"]) => live_apply(sh, true),
         ("POST", ["api", "quit"]) => {
+            sh.session().live_auto_flush();
             sh.finish(EndReason::Quit);
             let mut r = Response::empty(202);
             r.then_shutdown = true;
@@ -377,7 +379,7 @@ fn put_draft(sh: &Shared, req: &Request) -> Response {
     let mut s = sh.session();
     match s.edit(&edit) {
         Ok(()) => {
-            s.live_auto();
+            s.live_edited(Instant::now());
             ok(&s.draft_view())
         }
         Err(e) if e.path.is_some() => json_err(422, &e),

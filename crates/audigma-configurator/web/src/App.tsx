@@ -22,7 +22,7 @@ import { useBenchmark } from "./lib/bench";
 import { Catalog, flatten, modeForUseCase, type Values } from "./lib/catalog";
 import { ApiFailure, api, followJob } from "./lib/client";
 import { downloadText } from "./lib/download";
-import { savedTitle, unsavedTitle } from "./lib/live";
+import { refetchUnlessStale, savedTitle, unsavedTitle } from "./lib/live";
 import { headerNotice, type StopReason } from "./lib/notice";
 import { usePage } from "./lib/route";
 import { applyTheme, currentTheme, storeTheme, type Theme } from "./lib/theme";
@@ -131,11 +131,20 @@ export function App() {
   // this page is on its way (its answer is newer than a fetch started before it).
   const sending = useRef(false);
   sending.current = applying;
+  const edits = useRef(0);
   const isLive = live !== null;
+  const refetch = useCallback(() => {
+    refetchUnlessStale(
+      edits,
+      () => sending.current,
+      () => api.draft(),
+      setDraft,
+    ).catch(fail);
+  }, [fail]);
   useEffect(() => {
     if (!isLive) return;
     const back = () => {
-      if (document.visibilityState === "visible" && !sending.current) refresh();
+      if (document.visibilityState === "visible") refetch();
     };
     window.addEventListener("focus", back);
     document.addEventListener("visibilitychange", back);
@@ -143,12 +152,22 @@ export function App() {
       window.removeEventListener("focus", back);
       document.removeEventListener("visibilitychange", back);
     };
-  }, [isLive, refresh]);
+  }, [isLive, refetch]);
+
+  // Live: an auto-apply waits for the edits to settle; ask again shortly to see its outcome.
+  const autoPending = live?.auto.pending === true;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a newer draft restarts the wait
+  useEffect(() => {
+    if (!autoPending) return;
+    const id = window.setTimeout(refetch, 250);
+    return () => window.clearTimeout(id);
+  }, [autoPending, draft, refetch]);
 
   /** Sends one change; the response replaces the draft view. A refusal shows on its key. */
   const edit = useCallback(
     async (s: Values, unset: string[]): Promise<boolean> => {
       const keys = [...Object.keys(s), ...unset];
+      edits.current += 1;
       setApplying(true);
       try {
         const d = await api.edit({ set: s, unset });
@@ -178,7 +197,10 @@ export function App() {
 
   // Changes that were neither saved nor downloaded.
   const sig = draft ? JSON.stringify(draft.values) : "";
-  const dirty = live ? live.unapplied : (draft?.touched.length ?? 0) > 0 && sig !== cleanSig;
+  // A waiting auto-apply is flushed by Quit, so with no held keys quitting loses nothing.
+  const dirty = live
+    ? live.unapplied && !(live.auto.pending && live.held.length === 0)
+    : (draft?.touched.length ?? 0) > 0 && sig !== cleanSig;
   const quit = async () => {
     const lost = live
       ? "Quit without applying? Your unapplied changes will be lost; what you applied keeps running."
@@ -415,7 +437,7 @@ export function App() {
           live && (
             <AutoApply
               enabled={live.auto.enabled}
-              busy={applying}
+              busy={applying || live.auto.pending}
               disabled={stopped}
               onToggle={(v) => void toggleAuto(v)}
             />

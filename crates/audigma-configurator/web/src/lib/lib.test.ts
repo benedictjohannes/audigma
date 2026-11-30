@@ -3,7 +3,7 @@ import vectors from "../../../../audigma-settings/meta/condition-vectors.json";
 import type { Condition, ConfigValue, LiveApplied, SaveResponse } from "../generated/types";
 import { evalCondition } from "./condition";
 import { diffLines, diffStats } from "./diff";
-import { keyList, savedTitle, unsavedTitle } from "./live";
+import { keyList, refetchUnlessStale, savedTitle, unsavedTitle } from "./live";
 import { parseInline, parseMarkdown } from "./markdown";
 import { headerNotice, type StopReason } from "./notice";
 import { pageFromHash } from "./route";
@@ -148,4 +148,34 @@ test("a finished save is titled by what it did", () => {
   expect(savedTitle(null, file(false, true))).toBe("Created the file.");
   expect(savedTitle(null, file(true, false))).toBe("Nothing to write.");
   expect(savedTitle(null, file(false, false))).toBe("Saved.");
+});
+
+const refetched = async (
+  during: (edits: { current: number }) => void,
+  sending = false,
+): Promise<string | null> => {
+  const edits = { current: 0 };
+  const shown: string[] = [];
+  await refetchUnlessStale(
+    edits,
+    () => sending,
+    async () => {
+      during(edits);
+      return "fetched";
+    },
+    (v) => shown.push(v),
+  );
+  return shown[0] ?? null;
+};
+
+test("a refetch keeps a fresh answer", async () => {
+  expect(await refetched(() => {})).toBe("fetched");
+});
+
+test("a refetch drops an answer an edit overtook", async () => {
+  expect(await refetched((e) => (e.current += 1))).toBeNull();
+});
+
+test("a refetch is skipped while an edit is in flight", async () => {
+  expect(await refetched(() => {}, true)).toBeNull();
 });

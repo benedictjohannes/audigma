@@ -377,10 +377,14 @@
               "type": "null"
             }
           ]
+        },
+        "pending": {
+          "type": "boolean"
         }
       },
       "required": [
         "enabled",
+        "pending",
         "last"
       ]
     },

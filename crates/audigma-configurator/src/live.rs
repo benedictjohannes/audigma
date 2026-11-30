@@ -15,6 +15,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use audigma_engine::ConfigState;
 use audigma_settings::{ApplyTier, Change, Settings, SettingsError};
@@ -237,6 +238,11 @@ fn is_held(tier: ApplyTier) -> bool {
     tier > AUTO_CEILING && tier != ApplyTier::Restart
 }
 
+/// How long auto-apply waits after the last accepted edit before it applies. A burst of edits
+/// (a slider, a dragged EQ band) becomes one apply: each apply bumps the revision and, for
+/// `live` keys, starts a crossfade, so an apply per step would pile them up.
+pub const AUTO_APPLY_DELAY: Duration = Duration::from_millis(200);
+
 /// What an automatic apply did.
 #[derive(Debug, Clone)]
 pub enum AutoOutcome {
@@ -254,6 +260,10 @@ pub struct LiveEditor {
     /// The daemon's document as the editor last knew it to be (loaded, or applied by it).
     base: Settings,
     info: ConfigDocument,
+    /// How long [`LiveEditor::auto_edited`] waits; zero applies at once.
+    delay: Duration,
+    /// When the waiting automatic apply is due.
+    pending: Option<Instant>,
 }
 
 impl LiveEditor {
@@ -262,7 +272,14 @@ impl LiveEditor {
         let info = link.get()?;
         let base = Settings::from_toml_str(&info.desired_toml)?;
         let draft = Draft::new(base.clone());
-        Ok((Self { link, base, info }, draft))
+        let editor = Self {
+            link,
+            base,
+            info,
+            delay: AUTO_APPLY_DELAY,
+            pending: None,
+        };
+        Ok((editor, draft))
     }
 
     /// The transport, for a watcher that must not hold the editor's lock.
@@ -338,6 +355,50 @@ impl LiveEditor {
         }
     }
 
+    /// Sets the wait; `Duration::ZERO` applies at once.
+    pub fn set_auto_delay(&mut self, delay: Duration) {
+        self.delay = delay;
+    }
+
+    /// An accepted edit with auto-apply on. With a zero delay this is [`LiveEditor::auto_apply`]
+    /// now (`Some(outcome)`); otherwise the deadline moves to `now + delay` and nothing is sent
+    /// (`None`), so a burst of edits (a slider, a dragged EQ band) is one apply: each apply
+    /// bumps the revision and, for `live` keys, starts a crossfade.
+    pub fn auto_edited(&mut self, draft: &Draft, now: Instant) -> Option<AutoOutcome> {
+        if self.delay.is_zero() {
+            self.pending = None;
+            return Some(self.auto_apply(draft));
+        }
+        self.pending = Some(now + self.delay);
+        None
+    }
+
+    /// Runs the waiting apply once its deadline has passed (`now >= deadline`); `None` otherwise.
+    /// One attempt per deadline: a refused or conflicting apply waits for the next edit.
+    pub fn auto_due(&mut self, draft: &Draft, now: Instant) -> Option<AutoOutcome> {
+        if self.pending.is_none_or(|due| now < due) {
+            return None;
+        }
+        self.pending = None;
+        Some(self.auto_apply(draft))
+    }
+
+    /// Runs the waiting apply now, if there is one.
+    pub fn auto_flush(&mut self, draft: &Draft) -> Option<AutoOutcome> {
+        self.pending.take()?;
+        Some(self.auto_apply(draft))
+    }
+
+    /// An apply is waiting.
+    pub fn auto_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// When the waiting apply is due (for a loop that sleeps until then).
+    pub fn auto_deadline(&self) -> Option<Instant> {
+        self.pending
+    }
+
     /// Leaves `conflict`. `draft` is replaced by what ends up running (Merge, Discard) and is
     /// untouched when the apply fails. `Discard` applies nothing: `None`.
     pub fn resolve(
@@ -347,6 +408,7 @@ impl LiveEditor {
         how: Resolution,
         save: bool,
     ) -> Result<Option<Applied>, ApplyFailure> {
+        self.pending = None;
         match how {
             Resolution::Discard => {
                 *draft = Draft::new(conflict.theirs.clone());
@@ -376,6 +438,8 @@ impl LiveEditor {
         revision: u64,
         save: bool,
     ) -> Result<Applied, ApplyFailure> {
+        // The whole draft goes out, so a waiting auto-apply has nothing left to do.
+        self.pending = None;
         let report = self
             .push(draft, revision, false)
             .map_err(|e| self.refusal(draft, e))?;

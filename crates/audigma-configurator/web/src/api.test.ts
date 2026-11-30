@@ -135,7 +135,11 @@ test("a live draft carries the conflict a refused apply left on it", () => {
     unsaved_keys: [{ key: "gain.preamp_db", tier: "live", old: 0, new: -3 }],
     file_issue: null,
     pending_restart: ["runtime.systray"],
-    auto: { enabled: true, last: { state: "skipped", error: { error: "invalid", path: null } } },
+    auto: {
+      enabled: true,
+      pending: false,
+      last: { state: "skipped", error: { error: "invalid", path: null } },
+    },
     held: [{ key: "output.buffer_ms", tier: "session", old: 20, new: 40 }],
     unapplied: true,
     conflict: {

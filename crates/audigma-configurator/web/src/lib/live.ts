@@ -64,3 +64,20 @@ export function savedTitle(applied: LiveApplied | null, saved: SaveResponse | nu
     return saved.unchanged ? "Nothing to write." : saved.created ? "Created the file." : "Saved.";
   return "Saved.";
 }
+
+/**
+ * Fetches a fresh draft view for the page and applies it unless an edit of this page got in the
+ * way: skipped while an edit is in flight, and dropped when one started after the fetch was
+ * issued (its own answer is newer). `edits` counts edits started.
+ */
+export async function refetchUnlessStale<T>(
+  edits: { current: number },
+  sending: () => boolean,
+  fetch: () => Promise<T>,
+  apply: (view: T) => void,
+): Promise<void> {
+  if (sending()) return;
+  const issued = edits.current;
+  const view = await fetch();
+  if (edits.current === issued && !sending()) apply(view);
+}

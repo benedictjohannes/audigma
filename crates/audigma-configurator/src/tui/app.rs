@@ -970,6 +970,7 @@ impl App {
         if matches!(self.bench, Bench::Running { .. }) || self.discovering() {
             effects.push(Effect::CancelBenchmark);
         }
+        self.live_flush();
         let loses_work = if self.live.is_some() {
             self.live_unapplied()
         } else {

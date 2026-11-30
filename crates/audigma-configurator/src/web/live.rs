@@ -3,6 +3,7 @@
 //! them. The bookkeeping itself (base, revisions, conflicts) is [`crate::live::LiveEditor`].
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use audigma_engine::ConfigState;
 use audigma_settings::meta::ConfigValue;
@@ -47,6 +48,9 @@ pub struct LiveView {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct AutoView {
     pub enabled: bool,
+    /// An apply waits for the edits to settle; the page fetches the draft again shortly to see
+    /// its outcome.
+    pub pending: bool,
     pub last: Option<AutoLast>,
 }
 
@@ -295,6 +299,7 @@ impl Session {
             conflict: self.conflict.as_ref().map(ConflictView::from),
             auto: AutoView {
                 enabled: self.auto,
+                pending: editor.auto_pending(),
                 last: self.auto_last.clone(),
             },
             held: if self.auto {
@@ -323,14 +328,9 @@ impl Session {
         Ok(applied)
     }
 
-    /// Applies the edits the daemon has not seen, as far as auto-apply goes (`session`-tier
-    /// changes are held). Does nothing with auto-apply off. A conflict is stored for the page.
-    pub fn live_auto(&mut self) {
-        let Some(editor) = self.live.as_mut().filter(|_| self.auto) else {
-            return;
-        };
-        self.conflict = None;
-        match editor.auto_apply(&self.draft) {
+    /// Stores what an automatic apply did for the page. A conflict is kept for the page.
+    fn map_auto(&mut self, outcome: AutoOutcome) {
+        match outcome {
             AutoOutcome::Idle => self.auto_last = None,
             AutoOutcome::Applied(report) => {
                 self.auto_last = Some(AutoLast::Applied {
@@ -349,14 +349,62 @@ impl Session {
         }
     }
 
+    /// After an accepted edit: a stored conflict is stale, and with auto-apply on the apply
+    /// waits for the edits to settle (see [`LiveEditor::auto_edited`]).
+    pub fn live_edited(&mut self, now: Instant) {
+        let Some(editor) = self.live.as_mut().filter(|_| self.auto) else {
+            return;
+        };
+        self.conflict = None;
+        if let Some(outcome) = editor.auto_edited(&self.draft, now) {
+            self.map_auto(outcome);
+        }
+    }
+
+    /// Runs the waiting automatic apply once it is due.
+    pub fn live_auto_due(&mut self, now: Instant) {
+        let Some(editor) = self.live.as_mut().filter(|_| self.auto) else {
+            return;
+        };
+        if let Some(outcome) = editor.auto_due(&self.draft, now) {
+            self.map_auto(outcome);
+        }
+    }
+
+    /// Runs the waiting automatic apply now.
+    pub fn live_auto_flush(&mut self) {
+        let Some(editor) = self.live.as_mut() else {
+            return;
+        };
+        if let Some(outcome) = editor.auto_flush(&self.draft) {
+            self.map_auto(outcome);
+        }
+    }
+
+    /// Sets how long auto-apply waits after the last edit (no-op offline).
+    pub fn set_auto_delay(&mut self, delay: Duration) {
+        if let Some(editor) = self.live.as_mut() {
+            editor.set_auto_delay(delay);
+        }
+    }
+
     /// Turns auto-apply on or off; turning it on applies what is pending at once.
     pub fn set_auto(&mut self, enabled: bool) -> Result<(), LiveError> {
         if self.live.is_none() {
             return Err(not_live());
         }
+        if !enabled {
+            self.live_auto_flush();
+        }
         self.auto = enabled;
         self.auto_last = None;
-        self.live_auto();
+        if enabled {
+            self.conflict = None;
+            if let Some(editor) = self.live.as_mut() {
+                let outcome = editor.auto_apply(&self.draft);
+                self.map_auto(outcome);
+            }
+        }
         Ok(())
     }
 

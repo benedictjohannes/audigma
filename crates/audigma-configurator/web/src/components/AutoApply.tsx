@@ -4,7 +4,7 @@ import { Switch } from "./ui";
 /** Auto-apply's switch, with a spinner while an edit is on its way to the daemon. */
 export function AutoApply(p: {
   enabled: boolean;
-  /** An edit or the toggle is being sent. */
+  /** An edit or the toggle is being sent, or an auto-apply waits for the edits to settle. */
   busy: boolean;
   disabled: boolean;
   onToggle: (enabled: boolean) => void;

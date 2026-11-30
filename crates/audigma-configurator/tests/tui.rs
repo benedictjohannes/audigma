@@ -3,6 +3,7 @@
 #![cfg(feature = "tui")]
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use audigma_configurator::assist::benchmark::BenchmarkEvent;
 use audigma_configurator::assist::probe::ProbeReport;
@@ -913,7 +914,15 @@ use common::FakeDaemon;
 
 fn live_app() -> (Arc<FakeDaemon>, App) {
     let daemon = FakeDaemon::new();
-    let app = App::open_live(daemon.clone(), "default").unwrap();
+    let mut app = App::open_live(daemon.clone(), "default").unwrap();
+    app.set_auto_apply_delay(Duration::ZERO);
+    (daemon, app)
+}
+
+/// A live app whose auto-apply waits 200 ms after the last edit.
+fn debounced_app() -> (Arc<FakeDaemon>, App) {
+    let (daemon, mut app) = live_app();
+    app.set_auto_apply_delay(Duration::from_millis(200));
     (daemon, app)
 }
 
@@ -1200,4 +1209,56 @@ fn a_missing_config_file_says_so_instead_of_listing_keys() {
         "{shown}"
     );
     assert!(!shown.contains("Not in the config file ("), "{shown}");
+}
+
+#[test]
+fn a_live_edit_waits_for_the_delay_and_a_tick_applies_it() {
+    let (daemon, mut app) = debounced_app();
+    type_value(&mut app, "gain.preamp_db", "-2.0");
+    let now = Instant::now();
+    assert_eq!(daemon.running().1, 1);
+    app.tick(now);
+    assert_eq!(daemon.running().1, 1, "not due yet");
+    app.tick(now + Duration::from_millis(250));
+    assert_eq!(daemon.running().1, 2);
+    assert!(screen(&app, 80, 24).contains("Applied (applies live"));
+}
+
+#[test]
+fn the_poll_timeout_shrinks_towards_a_pending_apply() {
+    let (_daemon, mut app) = debounced_app();
+    let idle = Instant::now();
+    assert_eq!(app.poll_timeout(idle), Duration::from_millis(80));
+    type_value(&mut app, "gain.preamp_db", "-2.0");
+    let now = Instant::now();
+    assert!(app.poll_timeout(now) <= Duration::from_millis(80));
+    // The deadline is a little over `now - slack + 200 ms`: ten milliseconds before it,
+    // the wait is at most ten milliseconds plus the slack.
+    let near = now + Duration::from_millis(190);
+    assert!(app.poll_timeout(near) <= Duration::from_millis(30));
+    assert_eq!(
+        app.poll_timeout(now + Duration::from_secs(5)),
+        Duration::ZERO
+    );
+}
+
+#[test]
+fn turning_auto_apply_off_applies_the_waiting_edit() {
+    let (daemon, mut app) = debounced_app();
+    type_value(&mut app, "gain.preamp_db", "-2.0");
+    assert_eq!(daemon.running().1, 1);
+    press(&mut app, "t");
+    assert_eq!(daemon.running().1, 2);
+    assert!(running_toml(&daemon).contains("preamp_db = -2.0"));
+}
+
+#[test]
+fn quitting_applies_the_waiting_edit_and_does_not_ask() {
+    let (daemon, mut app) = debounced_app();
+    type_value(&mut app, "gain.preamp_db", "-2.0");
+    assert_eq!(daemon.running().1, 1);
+    press(&mut app, "q");
+    assert_eq!(daemon.running().1, 2);
+    assert!(app.popup.is_none());
+    assert!(app.quit);
 }

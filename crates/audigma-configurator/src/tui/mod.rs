@@ -9,7 +9,7 @@ mod view;
 
 use std::io;
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::time::Instant;
 
 use ratatui::crossterm::event::{self, Event};
 
@@ -40,11 +40,12 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Res
             return Ok(());
         }
         let mut effects = Vec::new();
-        if event::poll(Duration::from_millis(80))?
+        if event::poll(app.poll_timeout(Instant::now()))?
             && let Event::Key(key) = event::read()?
         {
             effects.extend(app.handle_key(key));
         }
+        app.tick(Instant::now());
         perform(effects, &mut probe_rx, &mut bench);
         if let Some(rx) = &probe_rx
             && let Ok(report) = rx.try_recv()

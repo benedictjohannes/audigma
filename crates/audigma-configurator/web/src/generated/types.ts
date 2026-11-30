@@ -395,6 +395,7 @@ unsaved_keys: ChangeView[]
 export interface AutoView {
 enabled: boolean
 last: (AutoLast | null)
+pending: boolean
 }
 export interface ApplyReportView {
 applied: (ApplyTier | null)

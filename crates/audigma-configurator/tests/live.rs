@@ -5,11 +5,11 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use audigma_configurator::assist::benchmark::BenchmarkHandle;
 use audigma_configurator::draft::Draft;
-use audigma_configurator::live::{ApplyFailure, LiveEditor, Resolution, Side};
+use audigma_configurator::live::{ApplyFailure, AutoOutcome, LiveEditor, Resolution, Side};
 use audigma_configurator::web::{Backend, EndReason, ServeOptions, Server, Session};
 use audigma_io::{AlsaProbeReport, PipeWireProbeReport};
 use audigma_settings::{ApplyTier, Settings};
@@ -310,9 +310,26 @@ struct Page {
 
 impl Page {
     fn open() -> Self {
+        let opts = ServeOptions {
+            auto_apply_delay: Duration::ZERO,
+            ..ServeOptions::default()
+        };
+        Self::with(&opts)
+    }
+
+    /// A page whose auto-apply waits 500 ms after the last edit.
+    fn debounced() -> Self {
+        let opts = ServeOptions {
+            auto_apply_delay: Duration::from_millis(500),
+            ..ServeOptions::default()
+        };
+        Self::with(&opts)
+    }
+
+    fn with(opts: &ServeOptions) -> Self {
         let daemon = FakeDaemon::new();
         let session = Session::open_live(daemon.clone(), "default").unwrap();
-        let server = Server::start(session, Arc::new(NoProbes), &ServeOptions::default()).unwrap();
+        let server = Server::start(session, Arc::new(NoProbes), opts).unwrap();
         Self { server, daemon }
     }
 
@@ -565,6 +582,7 @@ fn watched(unreachable: u32) -> (Arc<FakeDaemon>, Server) {
     let opts = ServeOptions {
         idle_timeout: None,
         liveness: Duration::from_millis(30),
+        auto_apply_delay: Duration::ZERO,
         ..ServeOptions::default()
     };
     (
@@ -596,4 +614,172 @@ fn a_daemon_that_answers_again_keeps_the_page_open() {
     assert_eq!(draft.status, 200, "{:?}", draft.body);
     server.stop();
     assert!(matches!(server.wait(), EndReason::Quit));
+}
+
+// ---- debounced auto-apply ----------------------------------------------------------------
+
+const WAIT: Duration = Duration::from_millis(200);
+
+fn debounced_editor() -> (Arc<FakeDaemon>, LiveEditor, Draft) {
+    let daemon = FakeDaemon::new();
+    let (mut editor, draft) = LiveEditor::connect(daemon.clone()).unwrap();
+    editor.set_auto_delay(WAIT);
+    (daemon, editor, draft)
+}
+
+fn ms(t0: Instant, n: u64) -> Instant {
+    t0 + Duration::from_millis(n)
+}
+
+#[test]
+fn an_auto_edit_waits_for_its_deadline_and_applies_once() {
+    let (daemon, mut editor, mut draft) = debounced_editor();
+    let t0 = Instant::now();
+    set(&mut draft, "gain.preamp_db", json!(-2.0));
+    assert!(editor.auto_edited(&draft, t0).is_none());
+    assert!(editor.auto_pending());
+    assert_eq!(editor.auto_deadline(), Some(ms(t0, 200)));
+    assert_eq!(daemon.running().1, 1);
+
+    assert!(editor.auto_due(&draft, ms(t0, 199)).is_none());
+    assert_eq!(daemon.running().1, 1);
+    let outcome = editor.auto_due(&draft, ms(t0, 200));
+    assert!(
+        matches!(outcome, Some(AutoOutcome::Applied(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(daemon.running().1, 2);
+    assert!(!editor.auto_pending());
+    assert!(editor.auto_due(&draft, ms(t0, 400)).is_none());
+    assert_eq!(daemon.running().1, 2);
+}
+
+#[test]
+fn a_burst_of_auto_edits_is_one_apply_of_the_last_value() {
+    let (daemon, mut editor, mut draft) = debounced_editor();
+    let t0 = Instant::now();
+    for (i, v) in [-1.0, -2.0, -3.0, -4.0, -5.0].into_iter().enumerate() {
+        set(&mut draft, "gain.preamp_db", json!(v));
+        assert!(editor.auto_edited(&draft, ms(t0, 40 * i as u64)).is_none());
+    }
+    assert!(
+        editor.auto_due(&draft, ms(t0, 300)).is_none(),
+        "due at +360"
+    );
+    assert_eq!(daemon.running().1, 1);
+    let outcome = editor.auto_due(&draft, ms(t0, 360));
+    assert!(
+        matches!(outcome, Some(AutoOutcome::Applied(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(daemon.running().1, 2);
+    assert_eq!(preamp(&daemon.running().0), -5.0);
+}
+
+#[test]
+fn an_explicit_apply_cancels_the_waiting_auto_apply() {
+    let (daemon, mut editor, mut draft) = debounced_editor();
+    let t0 = Instant::now();
+    set(&mut draft, "gain.preamp_db", json!(-2.0));
+    assert!(editor.auto_edited(&draft, t0).is_none());
+    editor.apply(&draft, false).unwrap();
+    assert_eq!(daemon.running().1, 2);
+    assert!(!editor.auto_pending());
+    assert!(editor.auto_due(&draft, ms(t0, 1000)).is_none());
+    assert_eq!(daemon.running().1, 2);
+}
+
+#[test]
+fn a_flush_applies_the_waiting_edit_at_once() {
+    let (daemon, mut editor, mut draft) = debounced_editor();
+    assert!(editor.auto_flush(&draft).is_none(), "nothing waits");
+    set(&mut draft, "gain.preamp_db", json!(-2.0));
+    assert!(editor.auto_edited(&draft, Instant::now()).is_none());
+    let outcome = editor.auto_flush(&draft);
+    assert!(
+        matches!(outcome, Some(AutoOutcome::Applied(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(daemon.running().1, 2);
+    assert!(!editor.auto_pending());
+    assert!(editor.auto_flush(&draft).is_none());
+}
+
+#[test]
+fn a_zero_delay_applies_an_auto_edit_at_once() {
+    let (daemon, mut editor, mut draft) = debounced_editor();
+    editor.set_auto_delay(Duration::ZERO);
+    set(&mut draft, "gain.preamp_db", json!(-2.0));
+    let outcome = editor.auto_edited(&draft, Instant::now());
+    assert!(
+        matches!(outcome, Some(AutoOutcome::Applied(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(daemon.running().1, 2);
+    assert!(!editor.auto_pending());
+}
+
+/// Polls `GET /api/draft` every 20 ms (up to 2 s) until the auto-apply is no longer pending.
+fn settled(page: &Page) -> Value {
+    for _ in 0..150 {
+        let draft = page.call("GET", "/api/draft", json!({}));
+        if draft.body["live"]["auto"]["pending"] == false {
+            return draft.body;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the auto-apply never ran");
+}
+
+fn put_preamp(page: &Page, db: f64) -> Reply {
+    let r = page.call("PUT", "/api/draft", json!({"set": {"gain.preamp_db": db}}));
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    r
+}
+
+#[test]
+fn the_page_applies_a_burst_of_edits_once_after_they_settle() {
+    let page = Page::debounced();
+    for db in [-1.0, -2.0, -3.0, -4.0, -5.0] {
+        let r = put_preamp(&page, db);
+        assert_eq!(r.body["live"]["auto"]["pending"], true);
+        assert_eq!(page.daemon.running().1, 1);
+    }
+    let draft = settled(&page);
+    assert_eq!(draft["live"]["auto"]["last"]["state"], "applied");
+    assert_eq!(page.daemon.running().1, 2);
+    assert_eq!(preamp(&page.daemon.running().0), -5.0);
+}
+
+#[test]
+fn turning_auto_apply_off_applies_the_waiting_edit_first() {
+    let page = Page::debounced();
+    put_preamp(&page, -2.0);
+    assert_eq!(page.daemon.running().1, 1);
+    let off = page.call("PUT", "/api/live/auto", json!({"enabled": false}));
+    assert_eq!(off.status, 200, "{:?}", off.body);
+    assert_eq!(off.body["live"]["auto"]["enabled"], false);
+    assert_eq!(off.body["live"]["auto"]["pending"], false);
+    assert_eq!(preamp(&page.daemon.running().0), -2.0);
+}
+
+#[test]
+fn quitting_applies_the_waiting_edit_first() {
+    let page = Page::debounced();
+    put_preamp(&page, -2.0);
+    assert_eq!(page.daemon.running().1, 1);
+    let quit = page.call("POST", "/api/quit", json!({}));
+    assert_eq!(quit.status, 202);
+    assert_eq!(preamp(&page.daemon.running().0), -2.0);
+}
+
+#[test]
+fn an_explicit_apply_cancels_the_waiting_page_apply() {
+    let page = Page::debounced();
+    put_preamp(&page, -2.0);
+    let applied = page.call("POST", "/api/apply", json!({}));
+    assert_eq!(applied.status, 200, "{:?}", applied.body);
+    assert_eq!(page.daemon.running().1, 2);
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(page.daemon.running().1, 2, "no second apply");
 }

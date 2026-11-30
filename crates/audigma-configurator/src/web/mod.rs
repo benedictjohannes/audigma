@@ -75,6 +75,8 @@ pub struct ServeOptions {
     pub idle_timeout: Option<Duration>,
     /// How often a live session asks its daemon whether it is still there.
     pub liveness: Duration,
+    /// How long a live session waits after the last edit before it applies.
+    pub auto_apply_delay: Duration,
 }
 
 impl Default for ServeOptions {
@@ -83,6 +85,7 @@ impl Default for ServeOptions {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             idle_timeout: Some(Duration::from_secs(30 * 60)),
             liveness: Duration::from_secs(5),
+            auto_apply_delay: crate::live::AUTO_APPLY_DELAY,
         }
     }
 }
@@ -160,6 +163,8 @@ impl Server {
         let addr = listener.local_addr()?;
         let token = random_token()?;
         let meta = crate::schema::meta_json();
+        let mut session = session;
+        session.set_auto_delay(opts.auto_apply_delay);
         let link = session.live_link();
         let shared = Arc::new(Shared {
             session: Arc::new(Mutex::new(session)),
@@ -175,6 +180,10 @@ impl Server {
         });
         let sh = Arc::clone(&shared);
         if let Some(link) = link {
+            let auto_sh = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("audigma-web-auto".into())
+                .spawn(move || auto_apply_due(&auto_sh))?;
             let (watch_sh, every) = (Arc::clone(&shared), opts.liveness);
             std::thread::Builder::new()
                 .name("audigma-web-live".into())
@@ -256,6 +265,16 @@ fn accept_loop(listener: &TcpListener, sh: &Arc<Shared>, idle: Option<Duration>)
     let deadline = Instant::now() + Duration::from_secs(5);
     while sh.session().busy && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Runs a live session's waiting automatic apply when it falls due. A thread of its own: its
+/// period is much shorter than the daemon check's, and the daemon check must not hold the
+/// session lock.
+fn auto_apply_due(sh: &Arc<Shared>) {
+    while !sh.shutdown.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(20));
+        sh.session().live_auto_due(Instant::now());
     }
 }
 

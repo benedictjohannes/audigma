@@ -5,6 +5,7 @@
 //! answer.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use audigma_settings::{ApplyTier, Change};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -143,6 +144,31 @@ impl App {
         self.live.as_ref()?.saved.as_ref()
     }
 
+    /// Sets how long auto-apply waits after the last edit (no-op offline).
+    pub fn set_auto_apply_delay(&mut self, delay: Duration) {
+        if let Some(live) = self.live.as_mut() {
+            live.editor.set_auto_delay(delay);
+        }
+    }
+
+    /// Runs the waiting automatic apply once it is due. The event loop calls it every pass.
+    pub fn tick(&mut self, now: Instant) {
+        let Some(live) = self.live.as_mut().filter(|l| l.auto) else {
+            return;
+        };
+        let outcome = live.editor.auto_due(&self.draft, now);
+        self.live_outcome(outcome);
+    }
+
+    /// How long the event loop may wait for a key: 80 ms, less when an apply is due sooner.
+    pub fn poll_timeout(&self, now: Instant) -> Duration {
+        const IDLE: Duration = Duration::from_millis(80);
+        match self.live.as_ref().and_then(|l| l.editor.auto_deadline()) {
+            Some(due) => IDLE.min(due.saturating_duration_since(now)),
+            None => IDLE,
+        }
+    }
+
     /// After an accepted edit: a stored conflict is stale, and with auto-apply on the edit goes
     /// to the daemon (`session`-tier changes are held).
     pub(super) fn live_edited(&mut self) {
@@ -153,7 +179,16 @@ impl App {
         if !live.auto {
             return;
         }
-        match live.editor.auto_apply(&self.draft) {
+        let outcome = live.editor.auto_edited(&self.draft, Instant::now());
+        self.live_outcome(outcome);
+    }
+
+    /// Stores what an automatic apply did, if one ran.
+    fn live_outcome(&mut self, outcome: Option<AutoOutcome>) {
+        let (Some(live), Some(outcome)) = (self.live.as_mut(), outcome) else {
+            return;
+        };
+        match outcome {
             AutoOutcome::Idle => live.last = None,
             AutoOutcome::Applied(report) => live.last = Some(Last::Applied(report)),
             AutoOutcome::Refused(e) => live.last = Some(Last::Skipped(e)),
@@ -164,14 +199,31 @@ impl App {
         }
     }
 
+    /// Runs the waiting automatic apply now (before auto-apply goes off, or Quit).
+    pub(super) fn live_flush(&mut self) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        let outcome = live.editor.auto_flush(&self.draft);
+        self.live_outcome(outcome);
+    }
+
     fn live_toggle(&mut self) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        if live.auto {
+            self.live_flush();
+        }
         let Some(live) = self.live.as_mut() else {
             return;
         };
         live.auto = !live.auto;
         live.last = None;
         if live.auto {
-            self.live_edited();
+            live.conflict = None;
+            let outcome = live.editor.auto_apply(&self.draft);
+            self.live_outcome(Some(outcome));
         }
     }
 
