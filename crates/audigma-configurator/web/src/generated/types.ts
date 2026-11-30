@@ -339,6 +339,8 @@ export type JobKind = ("validate" | "discover")
 
 export interface ApiResponses {
 draft: DraftView
+eq_current: EqCurrentResponse
+eq_preset_response: EqPresetResponse
 error: ApiError
 guided: GuidedResponse
 guided_state: GuidedState
@@ -460,6 +462,33 @@ throughput: boolean
 }
 export interface ValueTree {
 [k: string]: ConfigValue | ValueTree
+}
+export interface EqCurrentResponse {
+combined: (EqResponse | null)
+enabled: boolean
+freqs_hz: number[]
+overlay: (EqSlotPart | null)
+preamp_rate_hz: number
+primary: (EqSlotPart | null)
+}
+export interface EqResponse {
+channels: EqChannelCurve[]
+preamp_db: number
+skipped: string[]
+uniform: boolean
+}
+export interface EqChannelCurve {
+magnitude_db: number[]
+position: string
+}
+export interface EqSlotPart {
+preset: string
+response: EqResponse
+}
+export interface EqPresetResponse {
+freqs_hz: number[]
+preamp_rate_hz: number
+response: EqResponse
 }
 export interface GuidedResponse {
 benchmark_id: (number | null)

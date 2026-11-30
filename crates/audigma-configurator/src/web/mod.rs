@@ -10,6 +10,7 @@
 //! [`api::handle`] directly.
 
 pub mod api;
+pub mod eq;
 mod http;
 pub mod jobs;
 pub mod live;

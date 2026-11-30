@@ -12,6 +12,11 @@
 //! same prepare step as the save, but writing nothing, not stopping the server and not marking
 //! the session saved. It is allowed while a benchmark runs (the draft cannot change then and
 //! nothing is ended); errors come back exactly as from save (422 with `error`/`path`).
+//!
+//! `GET /api/eq/presets/{name}/response` and `GET /api/eq/current` are read-only: they compute
+//! EQ curves from the draft, unsaved edits included, and never change it. An unknown preset name
+//! is a 404. Curves share one 512-point log grid from 10 Hz to 20 kHz; the shown auto-preamp
+//! (`docs/processing/ParametricEq.md §5`) is computed at 384 kHz.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -21,6 +26,7 @@ use audigma_settings::Settings;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use super::eq::{self, EqCurrentResponse, EqPresetResponse};
 use super::http::{Request, Response};
 use super::jobs::{self, Job, JobKind};
 use super::live::{
@@ -180,6 +186,8 @@ pub struct ApiResponses {
     pub preview: PreviewResponse,
     pub live_preview: ApplyReportView,
     pub live_applied: LiveApplied,
+    pub eq_preset_response: EqPresetResponse,
+    pub eq_current: EqCurrentResponse,
     pub error: ApiError,
 }
 
@@ -268,6 +276,8 @@ fn route(sh: &Arc<Shared>, req: &Request) -> Response {
             j.cancel();
             Response::empty(202)
         }),
+        ("GET", ["api", "eq", "current"]) => eq_current(sh),
+        ("GET", ["api", "eq", "presets", name, "response"]) => eq_preset_response(sh, name),
         ("GET", ["api", "guided", "state"]) => ok(&sh.session().guided_state()),
         ("POST", ["api", "guided", "start"]) => guided_start(sh),
         ("POST", ["api", "guided", "answer"]) => guided_answer(sh, req),
@@ -319,6 +329,34 @@ fn is_known(path: &str) -> bool {
             | "/api/quit"
     ) || p.starts_with("/api/probe/")
         || p.starts_with("/api/benchmark/")
+        || p == "/api/eq/current"
+        || p.starts_with("/api/eq/presets/")
+}
+
+/// The draft's `[eq]` section and channel positions, cloned so the lock is not held while the
+/// responses are computed.
+fn eq_inputs(sh: &Shared) -> (audigma_settings::EqConfig, Vec<String>) {
+    let s = sh.session();
+    let settings = s.draft.settings();
+    let positions = settings
+        .input
+        .clone()
+        .unwrap_or_default()
+        .resolved_channel_positions();
+    (settings.eq_config().clone(), positions)
+}
+
+fn eq_current(sh: &Shared) -> Response {
+    let (config, positions) = eq_inputs(sh);
+    ok(&eq::current_response(&config, &positions))
+}
+
+fn eq_preset_response(sh: &Shared, name: &str) -> Response {
+    let (config, positions) = eq_inputs(sh);
+    match eq::preset_response(&config, &positions, name) {
+        Some(r) => ok(&r),
+        None => json_err(404, &ApiError::new(format!("no preset named `{name}`"))),
+    }
 }
 
 fn with_job(sh: &Shared, id: &str, f: impl FnOnce(&Arc<Job>) -> Response) -> Response {

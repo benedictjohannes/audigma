@@ -5,6 +5,12 @@
     "draft": {
       "$ref": "#/$defs/DraftView"
     },
+    "eq_current": {
+      "$ref": "#/$defs/EqCurrentResponse"
+    },
+    "eq_preset_response": {
+      "$ref": "#/$defs/EqPresetResponse"
+    },
     "error": {
       "$ref": "#/$defs/ApiError"
     },
@@ -59,6 +65,8 @@
     "preview",
     "live_preview",
     "live_applied",
+    "eq_preset_response",
+    "eq_current",
     "error"
   ],
   "$defs": {
@@ -949,6 +957,153 @@
         "device_check",
         "validation",
         "live"
+      ]
+    },
+    "EqChannelCurve": {
+      "type": "object",
+      "properties": {
+        "magnitude_db": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "position": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "position",
+        "magnitude_db"
+      ]
+    },
+    "EqCurrentResponse": {
+      "type": "object",
+      "properties": {
+        "combined": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EqResponse"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "freqs_hz": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "overlay": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EqSlotPart"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "preamp_rate_hz": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "primary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EqSlotPart"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "freqs_hz",
+        "preamp_rate_hz",
+        "enabled",
+        "primary",
+        "overlay",
+        "combined"
+      ]
+    },
+    "EqPresetResponse": {
+      "type": "object",
+      "properties": {
+        "freqs_hz": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "preamp_rate_hz": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "response": {
+          "$ref": "#/$defs/EqResponse"
+        }
+      },
+      "required": [
+        "freqs_hz",
+        "preamp_rate_hz",
+        "response"
+      ]
+    },
+    "EqResponse": {
+      "type": "object",
+      "properties": {
+        "channels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EqChannelCurve"
+          }
+        },
+        "preamp_db": {
+          "type": "number",
+          "format": "double"
+        },
+        "skipped": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "uniform": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "channels",
+        "uniform",
+        "preamp_db",
+        "skipped"
+      ]
+    },
+    "EqSlotPart": {
+      "type": "object",
+      "properties": {
+        "preset": {
+          "type": "string"
+        },
+        "response": {
+          "$ref": "#/$defs/EqResponse"
+        }
+      },
+      "required": [
+        "preset",
+        "response"
       ]
     },
     "Gates": {

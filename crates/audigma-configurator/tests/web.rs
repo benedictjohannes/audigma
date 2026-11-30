@@ -1056,3 +1056,128 @@ fn loading_is_refused_while_a_benchmark_runs() {
     t.call("DELETE", &format!("/api/benchmark/{id}"), "");
     events(&t, id);
 }
+
+const EQ_FILE: &str = r#"schema_version = 1
+
+[target]
+format = "pcm"
+pcm_rate_hz = 88200
+
+[eq]
+primary = "a"
+overlay = "a2"
+
+[eq.presets.a]
+[[eq.presets.a.filters]]
+type = "peaking"
+freq_hz = 1000.0
+gain_db = 6.0
+q = 1.0
+
+[eq.presets.a2]
+[[eq.presets.a2.filters]]
+type = "peaking"
+freq_hz = 1000.0
+gain_db = 6.0
+q = 1.0
+"#;
+
+fn eq_session(text: &str) -> (tempfile::TempDir, Session) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, text).unwrap();
+    let session = Session::open(&path).unwrap();
+    (dir, session)
+}
+
+fn db_curve(r: &Value, i: usize) -> f64 {
+    r["response"]["channels"][0]["magnitude_db"][i]
+        .as_f64()
+        .unwrap()
+}
+
+#[test]
+fn eq_preset_response_matches_the_dsp_function() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let r = t.get("/api/eq/presets/a/response");
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = r.json();
+    assert_eq!(r["freqs_hz"].as_array().unwrap().len(), 512);
+    assert_eq!(r["preamp_rate_hz"], 384_000);
+    assert_eq!(r["response"]["uniform"], true);
+    assert_eq!(r["response"]["skipped"], json!([]));
+    let mut f = audigma_dsp::EqFilter::new(audigma_dsp::EqFilterType::Peaking, 1000.0);
+    f.gain_db = Some(6.0);
+    f.q = 1.0;
+    for i in [0, 100, 300, 511] {
+        let hz = r["freqs_hz"][i].as_f64().unwrap();
+        let want = 20.0 * audigma_dsp::prototype_magnitude(&[f.clone()], "FL", hz).log10();
+        assert!((db_curve(&r, i) - want).abs() < 1e-12, "{i}");
+    }
+}
+
+#[test]
+fn eq_response_reflects_an_unsaved_draft_edit() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let before = t.get("/api/eq/presets/a/response").json();
+    let edited =
+        json!({ "filters": [{ "type": "peaking", "freq_hz": 1000.0, "gain_db": 3.0, "q": 1.0 }] });
+    let r = t.put_draft(json!({ "set": { "eq.presets.a": edited } }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let after = t.get("/api/eq/presets/a/response").json();
+    assert_ne!(before["response"], after["response"]);
+    assert!((after["response"]["preamp_db"].as_f64().unwrap() + 3.0).abs() < 0.05);
+}
+
+#[test]
+fn eq_endpoints_refuse_unknown_presets_and_wrong_methods() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let r = t.get("/api/eq/presets/nope/response");
+    assert_eq!(r.status, 404);
+    assert!(
+        r.json()["error"].as_str().unwrap().contains("`nope`"),
+        "{}",
+        r.body
+    );
+    assert_eq!(t.post("/api/eq/current", json!({})).status, 405);
+    assert_eq!(t.post("/api/eq/presets/a/response", json!({})).status, 405);
+}
+
+#[test]
+fn eq_current_drops_a_duplicate_overlay_and_handles_no_slots() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let c = t.get("/api/eq/current").json();
+    assert_eq!(c["enabled"], true);
+    assert_eq!(c["primary"]["preset"], "a");
+    assert_eq!(c["overlay"], Value::Null);
+    assert_eq!(c["combined"], c["primary"]["response"]);
+
+    let r = t.put_draft(json!({ "set": { "eq.primary": "off", "eq.overlay": "off" } }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let c = t.get("/api/eq/current").json();
+    assert_eq!(c["primary"], Value::Null);
+    assert_eq!(c["overlay"], Value::Null);
+    assert_eq!(c["combined"], Value::Null);
+}
+
+#[test]
+fn eq_response_lists_an_invalid_filter_as_skipped() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let edited = json!({ "filters": [
+        { "type": "peaking", "freq_hz": 1000.0, "gain_db": 6.0, "q": 1.0 },
+        { "type": "peaking", "freq_hz": 5.0, "gain_db": 6.0, "q": 1.0 },
+    ] });
+    let r = t.put_draft(json!({ "set": { "eq.presets.a": edited } }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = t.get("/api/eq/presets/a/response");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.json()["response"]["skipped"],
+        json!(["eq.presets.a.filters[1]"])
+    );
+}
