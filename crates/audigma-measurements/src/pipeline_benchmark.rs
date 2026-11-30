@@ -17,8 +17,9 @@ use std::io::Write;
 use std::time::Instant;
 
 use audigma_dsp::{
-    Apodization, DitherType, DsdBitRateHz, FilterPhase, ModulatorNtf, OverloadPolicy, PcmRateHz,
-    SampleFormat, TargetRateSpec,
+    Apodization, CompiledEq, DitherType, DsdBitRateHz, EQ_MAX_FILTERS_PER_PRESET,
+    EQ_MAX_SECTIONS_PER_CHANNEL, EqFilter, EqFilterType, FilterPhase, ModulatorNtf, OverloadPolicy,
+    PcmRateHz, PreampMode, SampleFormat, TargetRateSpec,
 };
 use audigma_engine::{
     DsdDecodeConfig, EqControls, FrameGain, GainRamp, InputDspConfig, InputResampling,
@@ -45,6 +46,56 @@ struct Args {
     blocks: usize,
     pin: bool,
     out_json: Option<String>,
+    eq: EqLoad,
+}
+
+/// EQ load of the timed tiles (`--eq`).
+#[derive(Clone, Copy, PartialEq)]
+enum EqLoad {
+    /// No chain: the production path without EQ.
+    None,
+    /// One chain of [`EQ_MAX_SECTIONS_PER_CHANNEL`] sections (a full primary and overlay).
+    Static,
+    /// Two such chains crossfading on every sample of every tile: the worst case, twice the
+    /// sections plus the mix.
+    Fade,
+}
+
+impl EqLoad {
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Static => "static",
+            Self::Fade => "fade",
+        }
+    }
+}
+
+/// A full chain (32 primary + 32 overlay peaking sections, none flat) at `rate`. `shift` moves the
+/// gains so two chains differ.
+fn full_chain(rate: PcmRateHz, shift: f64) -> CompiledEq {
+    let filters = |gain: f64, offset: f64| -> Vec<EqFilter> {
+        (0..EQ_MAX_FILTERS_PER_PRESET)
+            .map(|k| {
+                let freq = 30.0 * (16_000.0f64 / 30.0).powf((k as f64 + offset) / 32.0);
+                let mut f = EqFilter::new(EqFilterType::Peaking, freq);
+                f.gain_db = Some(if k % 2 == 0 { gain } else { -gain });
+                f.q = 1.0;
+                f
+            })
+            .collect()
+    };
+    let chain = CompiledEq::compile(
+        &filters(2.0 + shift, 0.0),
+        Some(&filters(1.5 + shift, 0.5)),
+        &["FL"],
+        rate,
+        PreampMode::Auto,
+    )
+    .expect("benchmark chain compiles")
+    .expect("benchmark chain is not flat");
+    assert_eq!(chain.chain(0).sections().len(), EQ_MAX_SECTIONS_PER_CHANNEL);
+    chain
 }
 
 fn parse(args: &[String]) -> Args {
@@ -57,6 +108,7 @@ fn parse(args: &[String]) -> Args {
         blocks: crate::DEFAULT_BENCH_BLOCKS,
         pin: false,
         out_json: None,
+        eq: EqLoad::None,
     };
     let mut i = 1;
     while i < args.len() {
@@ -93,6 +145,15 @@ fn parse(args: &[String]) -> Args {
                 assert!(a.blocks > 0, "--blocks must be positive");
             }
             "--pin" => a.pin = true,
+            "--eq" => {
+                i += 1;
+                a.eq = match args[i].as_str() {
+                    "none" => EqLoad::None,
+                    "static" => EqLoad::Static,
+                    "fade" => EqLoad::Fade,
+                    other => panic!("Unknown eq load: {other} (none|static|fade)"),
+                };
+            }
             "--out-json" => {
                 i += 1;
                 a.out_json = Some(args[i].clone());
@@ -244,6 +305,27 @@ fn run(a: &Args) {
         }
     };
     let gains = vec![FrameGain::Preserve; TILE_BASEBAND_FRAMES];
+    let eq_rate = processor.cascade_input_rate();
+    let (eq_a, eq_b) = match a.eq {
+        EqLoad::None => (None, None),
+        EqLoad::Static => (Some(full_chain(eq_rate, 0.0)), None),
+        EqLoad::Fade => (
+            Some(full_chain(eq_rate, 0.0)),
+            Some(full_chain(eq_rate, 0.5)),
+        ),
+    };
+    // A fade that started one sample before every tile: `0 < p < F` for every sample as long as
+    // a tile holds fewer than `F - 1` EQ samples, so both chains run and mix everywhere.
+    let eq_samples_per_tile = (TILE_BASEBAND_FRAMES as u64 * u64::from(eq_rate.get()))
+        .div_ceil(u64::from(input_rate.get()));
+    if a.eq == EqLoad::Fade {
+        assert!(eq_samples_per_tile + 1 < processor.eq_fade_samples() as u64);
+    }
+    let eq = match (&eq_a, &eq_b) {
+        (Some(chain), None) => EqControls::current(Some(chain)),
+        (Some(from), Some(to)) => EqControls::fading(Some(from), Some(to), -1),
+        _ => EqControls::none(),
+    };
 
     let mut process_tile = |tile: usize| {
         let tile = tile % LOOP_TILES;
@@ -255,7 +337,7 @@ fn run(a: &Args) {
                     frame_gains: &gains[..baseband],
                     gain: GainRamp::constant(1.0),
                     drift_ppm: 0.0,
-                    eq: EqControls::none(),
+                    eq,
                 };
                 processor
                     .process_input_pcm(&[black_box(block)], controls)
@@ -268,7 +350,7 @@ fn run(a: &Args) {
                     frame_gains: &gains[..baseband],
                     gain: GainRamp::constant(1.0),
                     drift_ppm: 0.0,
-                    eq: EqControls::none(),
+                    eq,
                 };
                 processor
                     .process_input_dsd(&[black_box(block)], controls)
@@ -334,7 +416,10 @@ fn run(a: &Args) {
   "max_micros": {:.3},
   "p99_percent_of_budget": {:.2},
   "p999_percent_of_budget": {:.2},
-  "placement": "{}"
+  "placement": "{}",
+  "eq": "{}",
+  "eq_rate_hz": {},
+  "eq_samples_per_tile": {}
 }}"#,
             a.input,
             a.output,
@@ -359,6 +444,9 @@ fn run(a: &Args) {
             percent_of_budget(p99_ns),
             percent_of_budget(p999_ns),
             pin_desc,
+            a.eq.name(),
+            eq_rate.get(),
+            eq_samples_per_tile,
         );
         let mut f = File::create(path).unwrap();
         f.write_all(json.as_bytes()).unwrap();
