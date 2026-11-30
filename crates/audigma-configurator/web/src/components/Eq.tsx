@@ -1,8 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { createEditQueue, pickSelection } from "../lib/eq";
+import { api } from "../lib/client";
+import {
+  type ChannelView,
+  createEditQueue,
+  fallbackView,
+  pickSelection,
+  positionsOf,
+  preampText,
+  previewCurves,
+  previewLegend,
+} from "../lib/eq";
 import { PresetChips, PresetEditor } from "./EqEditor";
+import { ChannelViewToggle, EqPlot, Legend, useLatest } from "./EqPlot";
 import { FieldRow, type FormProps } from "./Form";
-import { Alert } from "./ui";
+import { Alert, Tag } from "./ui";
 
 export type EqPageProps = Omit<FormProps, "controls" | "onReview" | "onSave" | "onEq">;
 
@@ -57,6 +68,7 @@ export function EqPage(fp: EqPageProps) {
           />
         ))}
       </ul>
+      <Preview set={fp.set} />
       <h3 className="px-1 pt-2 text-sm font-semibold">Presets</h3>
       <PresetChips {...ep} />
       {selected === null ? (
@@ -65,5 +77,38 @@ export function EqPage(fp: EqPageProps) {
         <PresetEditor key={selected} {...ep} name={selected} />
       )}
     </fieldset>
+  );
+}
+
+/** What is selected now (primary, overlay, combined), refetched on every draft change. */
+function Preview(p: { set: FormProps["set"] }) {
+  const current = useLatest(() => api.eqCurrent(), "", p.set);
+  const [view, setView] = useState<ChannelView>("all");
+  const combined = current?.combined ?? null;
+  const positions = combined ? positionsOf(combined) : [];
+  const shown = fallbackView(view, positions);
+  const bypassed = current !== null && !current.enabled;
+  return (
+    <section className="space-y-1 rounded-ant border border-line-soft bg-card p-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <h3 className="text-sm font-semibold">Now selected</h3>
+        {bypassed && <Tag tone="warning">bypassed</Tag>}
+        <ChannelViewToggle positions={positions} view={shown} onChange={setView} />
+        {current && combined && (
+          <span className="text-sm text-muted">
+            {preampText(combined.preamp_db, current.preamp_rate_hz)}
+          </span>
+        )}
+      </div>
+      <EqPlot
+        freqs={current?.freqs_hz ?? []}
+        curves={current ? previewCurves(current, shown) : []}
+        height={180}
+        greyed={bypassed}
+        message={current && combined === null ? "No preset selected" : undefined}
+        ariaLabel={combined ? "Frequency response of the selected presets" : "No preset selected"}
+      />
+      {current && <Legend entries={previewLegend(current, shown)} greyed={bypassed} />}
+    </section>
   );
 }

@@ -1,21 +1,27 @@
 import { Plus, X } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useState } from "react";
 import type { Issue } from "../generated/types";
 import type { Values } from "../lib/catalog";
 import { api } from "../lib/client";
 import {
   addFilter,
   addFilterRefusal,
+  type ChannelView,
+  channelLabel,
   channelsView,
   type DraftEdit,
   deleteBlocker,
   type EditQueue,
   errorsUnder,
   FILTER_TYPES,
+  fallbackView,
   hasGain,
+  type LegendEntry,
   type NumberField,
   type PresetValue,
   positionsOf,
+  preampText,
+  presetCurves,
   presetNameProblem,
   presetNames,
   presetTable,
@@ -31,6 +37,7 @@ import {
   under,
   uniqueName,
 } from "../lib/eq";
+import { ChannelViewToggle, EqPlot, Legend, useLatest } from "./EqPlot";
 import { ChannelToggles, StepperInput } from "./EqWidgets";
 import { control } from "./Form";
 import { Btn } from "./Navbar";
@@ -158,6 +165,21 @@ export function PresetEditor(p: EditorProps & { name: string }) {
   const prefix = `eq.presets.${name}`;
   const preset = presetValue(set, name);
   const response = useResponse(name, set);
+  const [view, setView] = useState<ChannelView>("all");
+  const shown = fallbackView(view, response.positions);
+  const curves = response.full ? presetCurves(response.full.response, shown) : [];
+  const legend: LegendEntry[] = curves.flatMap((c) =>
+    shown === "all" && c.position !== null
+      ? [
+          {
+            key: c.key,
+            label: channelLabel(response.positions, c.position),
+            color: c.color,
+            style: c.style,
+          },
+        ]
+      : [],
+  );
   const top = [
     ...under(p.issues, prefix)
       .filter((i) => !FILTER_ROW.test(i.path ?? ""))
@@ -230,6 +252,29 @@ export function PresetEditor(p: EditorProps & { name: string }) {
           {m}
         </Alert>
       ))}
+      <div className="space-y-1">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <ChannelViewToggle positions={response.positions} view={shown} onChange={setView} />
+          {response.full && (
+            <span className="text-sm text-muted">
+              {preampText(response.full.response.preamp_db, response.full.preamp_rate_hz)}
+            </span>
+          )}
+          {response.skipped.length > 0 && (
+            <span className="text-sm text-muted">
+              {response.skipped.length} filter{response.skipped.length === 1 ? "" : "s"} left out of
+              the curve
+            </span>
+          )}
+        </div>
+        <EqPlot
+          freqs={response.full?.freqs_hz ?? []}
+          curves={curves}
+          height={260}
+          ariaLabel={`Frequency response of preset ${name}`}
+        />
+        <Legend entries={legend} />
+      </div>
       <FilterTable
         {...p}
         preset={preset}
@@ -253,26 +298,15 @@ export function PresetEditor(p: EditorProps & { name: string }) {
   );
 }
 
-/** Positions and skipped filters of the selected preset's response; the newest request wins. */
+/** The selected preset's response, newest request wins; empty until the first answer. */
 function useResponse(name: string, set: Values) {
-  const [r, setR] = useState<{ name: string; positions: string[]; skipped: string[] } | null>(null);
-  const latest = useRef(0);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a new draft refetches the curve
-  useEffect(() => {
-    const id = ++latest.current;
-    api
-      .eqPresetResponse(name)
-      .then((x) => {
-        if (id === latest.current)
-          setR({
-            name,
-            positions: positionsOf(x.response),
-            skipped: x.response.skipped,
-          });
-      })
-      .catch(() => undefined);
-  }, [name, set]);
-  return r && r.name === name ? r : { positions: [], skipped: [] };
+  const r = useLatest(() => api.eqPresetResponse(name).then((full) => ({ name, full })), name, set);
+  const full = r && r.name === name ? r.full : null;
+  return {
+    full,
+    positions: full ? positionsOf(full.response) : [],
+    skipped: full ? full.response.skipped : [],
+  };
 }
 
 function NameInput(p: {

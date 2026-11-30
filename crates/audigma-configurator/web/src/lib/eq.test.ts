@@ -7,12 +7,15 @@ import {
   applyDraftEdit,
   type Curve,
   channelColor,
+  channelLabel,
   channelsView,
   clampValue,
   createEditQueue,
+  curvePath,
   type DraftEdit,
   dbOfY,
   dbRange,
+  dbTicks,
   deleteBlocker,
   EQ_FREQ_MAX,
   EQ_FREQ_MIN,
@@ -22,6 +25,7 @@ import {
   FILTER_TYPES,
   type FilterValue,
   FREQ_TICKS,
+  fallbackView,
   freqLabel,
   freqOfX,
   hasGain,
@@ -29,12 +33,14 @@ import {
   pickSelection,
   positionColor,
   positionsOf,
+  preampText,
   presetCurves,
   presetNameProblem,
   presetNames,
   presetTable,
   presetValue,
   previewCurves,
+  previewLegend,
   removeChannelToken,
   removeFilter,
   renameEdit,
@@ -387,13 +393,15 @@ describe("axes", () => {
     const r = (...v: number[]) => [{ magnitudeDb: v }];
     expect(dbRange([])).toEqual([-12, 12]);
     expect(dbRange(r(3, -3))).toEqual([-12, 12]);
-    expect(dbRange(r(12, -12))).toEqual([-12, 12]);
-    expect(dbRange(r(12.1))).toEqual([-12, 18]);
-    expect(dbRange(r(18))).toEqual([-12, 18]);
-    expect(dbRange(r(19))).toEqual([-12, 24]);
+    expect(dbRange(r(10))).toEqual([-12, 12]);
+    expect(dbRange(r(11.5))).toEqual([-12, 18]);
+    expect(dbRange(r(12, -12))).toEqual([-18, 18]);
+    expect(dbRange(r(17))).toEqual([-12, 18]);
+    expect(dbRange(r(18))).toEqual([-12, 24]);
     expect(dbRange(r(60))).toEqual([-12, 24]);
-    expect(dbRange(r(-13))).toEqual([-18, 12]);
-    expect(dbRange(r(-30))).toEqual([-30, 12]);
+    expect(dbRange(r(-10))).toEqual([-12, 12]);
+    expect(dbRange(r(-12))).toEqual([-18, 12]);
+    expect(dbRange(r(-30))).toEqual([-36, 12]);
     expect(dbRange(r(-120))).toEqual([-36, 12]);
     expect(dbRange([...r(20), ...r(-20)])).toEqual([-24, 24]);
   });
@@ -916,5 +924,143 @@ describe("createEditQueue coalescing", () => {
     await release();
     await b;
     expect(sent).toEqual([1, 2]);
+  });
+});
+
+describe("curvePath", () => {
+  const s = { x: (f: number) => f / 3, y: (db: number) => 10 - db };
+  test("M then L per point, rounded to 0.1", () => {
+    expect(curvePath([10, 20, 30], [0, 1.26, -3.04], s)).toBe("M3.3,10L6.7,8.7L10,13");
+  });
+  test("a non-finite point splits the path", () => {
+    expect(curvePath([3, 6, 9, 12], [0, Number.NaN, 1, 2], s)).toBe("M1,10M3,9L4,8");
+  });
+  test("empty input", () => {
+    expect(curvePath([], [], s)).toBe("");
+  });
+});
+
+describe("dbTicks", () => {
+  test("±12", () => {
+    expect(dbTicks(-12, 12)).toEqual([-12, -6, 0, 6, 12]);
+  });
+  test("−36..+24", () => {
+    expect(dbTicks(-36, 24)).toEqual([-36, -30, -24, -18, -12, -6, 0, 6, 12, 18, 24]);
+  });
+});
+
+describe("channelLabel", () => {
+  test("stereo uses L/R", () => {
+    expect(channelLabel(["FL", "FR"], "FL")).toBe("L");
+    expect(channelLabel(["FL", "FR"], "FR")).toBe("R");
+  });
+  test("other layouts use the token", () => {
+    expect(channelLabel(["FL", "FR", "FC"], "FL")).toBe("FL");
+    expect(channelLabel(["FR", "FL"], "FL")).toBe("FL");
+  });
+});
+
+describe("preampText", () => {
+  test("negative", () => {
+    expect(preampText(-3.46, 384000)).toBe("auto-preamp \u22123.5 dB at 384 kHz");
+  });
+  test("zero and negative zero", () => {
+    expect(preampText(0, 384000)).toBe("auto-preamp 0.0 dB at 384 kHz");
+    expect(preampText(-0, 384000)).toBe("auto-preamp 0.0 dB at 384 kHz");
+  });
+  test("fractional rate", () => {
+    expect(preampText(-1, 352800)).toBe("auto-preamp \u22121.0 dB at 352.8 kHz");
+  });
+});
+
+describe("previewLegend", () => {
+  const ch = (position: string) => ({ position, magnitude_db: [0] });
+  const uni: EqResponse = {
+    channels: [ch("FL"), ch("FR")],
+    uniform: true,
+    preamp_db: 0,
+    skipped: [],
+  };
+  const spec: EqResponse = { ...uni, uniform: false };
+  const base = { enabled: true, freqs_hz: [1], preamp_rate_hz: 384000 };
+  const cur = (o: Partial<EqCurrentResponse>): EqCurrentResponse => ({
+    ...base,
+    primary: null,
+    overlay: null,
+    combined: null,
+    ...o,
+  });
+  const brief = (l: { key: string; label: string; style: string }[]) =>
+    l.map((e) => `${e.key}|${e.label}|${e.style}`);
+  test("primary only", () => {
+    const l = previewLegend(
+      cur({ primary: { preset: "hd", response: uni }, combined: uni }),
+      "all",
+    );
+    expect(brief(l)).toEqual(["primary:all|primary hd|dashed", "combined:all|combined|solid"]);
+    expect(l.every((e) => e.color === channelColor(0))).toBe(true);
+  });
+  test("primary and overlay, uniform", () => {
+    const l = previewLegend(
+      cur({
+        primary: { preset: "a", response: uni },
+        overlay: { preset: "b", response: uni },
+        combined: uni,
+      }),
+      "all",
+    );
+    expect(brief(l)).toEqual([
+      "primary:all|primary a|dashed",
+      "overlay:all|overlay b|dotted",
+      "combined:all|combined|solid",
+    ]);
+  });
+  test("channel-specific in All lists the channels", () => {
+    const l = previewLegend(
+      cur({ primary: { preset: "a", response: spec }, combined: spec }),
+      "all",
+    );
+    expect(brief(l)).toEqual(["combined:FL|L|solid", "combined:FR|R|solid"]);
+    expect(l.map((e) => e.color)).toEqual([channelColor(0), channelColor(1)]);
+  });
+  test("single-channel view: three parts in the channel color", () => {
+    const l = previewLegend(
+      cur({
+        primary: { preset: "a", response: spec },
+        overlay: { preset: "b", response: uni },
+        combined: spec,
+      }),
+      "FR",
+    );
+    expect(brief(l)).toEqual([
+      "primary:FR|primary a|dashed",
+      "overlay:FR|overlay b|dotted",
+      "combined:FR|combined|solid",
+    ]);
+    expect(l.every((e) => e.color === channelColor(1))).toBe(true);
+  });
+  test("combined null is empty", () => {
+    expect(previewLegend(cur({}), "all")).toEqual([]);
+  });
+  test("keys match previewCurves", () => {
+    const c = cur({
+      primary: { preset: "a", response: uni },
+      overlay: { preset: "b", response: uni },
+      combined: uni,
+    });
+    for (const view of ["all", "FL"])
+      expect(previewLegend(c, view).map((e) => e.key)).toEqual(
+        previewCurves(c, view).map((x) => x.key),
+      );
+  });
+});
+
+describe("fallbackView", () => {
+  test("keeps all and present positions", () => {
+    expect(fallbackView("all", ["FL"])).toBe("all");
+    expect(fallbackView("FR", ["FL", "FR"])).toBe("FR");
+  });
+  test("falls back to all when gone", () => {
+    expect(fallbackView("FC", ["FL", "FR"])).toBe("all");
   });
 });

@@ -235,7 +235,7 @@ export function freqOfX(x: number, width: number): number {
 
 const DB_STEP = 6;
 
-/** Default [-12, 12], widened in 6 dB steps to cover the curves (cap +24 / -36). */
+/** Default [-12, 12], widened in 6 dB steps to keep the curves 1 dB inside (cap +24 / -36). */
 export function dbRange(curves: readonly { magnitudeDb: readonly number[] }[]): [number, number] {
   let max = Number.NEGATIVE_INFINITY;
   let min = Number.POSITIVE_INFINITY;
@@ -246,8 +246,8 @@ export function dbRange(curves: readonly { magnitudeDb: readonly number[] }[]): 
     }
   let hi = 12;
   let lo = -12;
-  if (max > hi) hi = Math.min(24, hi + Math.ceil((max - hi) / DB_STEP) * DB_STEP);
-  if (min < lo) lo = Math.max(-36, lo - Math.ceil((lo - min) / DB_STEP) * DB_STEP);
+  if (max + 1 > hi) hi = Math.min(24, hi + Math.ceil((max + 1 - hi) / DB_STEP) * DB_STEP);
+  if (min - 1 < lo) lo = Math.max(-36, lo - Math.ceil((lo - min + 1) / DB_STEP) * DB_STEP);
   return [lo, hi];
 }
 
@@ -263,6 +263,82 @@ export function dbOfY(y: number, lo: number, hi: number, height: number): number
 /** Tick labels: 20, 50, ..., "1k", "2k", ..., "20k". */
 export function freqLabel(f: number): string {
   return f >= 1000 ? `${f / 1000}k` : String(f);
+}
+
+export interface LegendEntry {
+  key: string;
+  label: string;
+  color: string;
+  style: CurveStyle;
+}
+
+/** SVG path `d` through the points; coordinates rounded to 0.1 px, a non-finite point starts a new subpath. */
+export function curvePath(
+  freqs: readonly number[],
+  magnitudeDb: readonly number[],
+  s: { x: (f: number) => number; y: (db: number) => number },
+): string {
+  const round = (v: number) => Math.round(v * 10) / 10;
+  let d = "";
+  let pen = false;
+  for (let i = 0; i < freqs.length; i++) {
+    const x = s.x(freqs[i] as number);
+    const y = s.y(magnitudeDb[i] as number);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      pen = false;
+      continue;
+    }
+    d += `${pen ? "L" : "M"}${round(x)},${round(y)}`;
+    pen = true;
+  }
+  return d;
+}
+
+/** Every 6 dB from `lo` to `hi` inclusive. */
+export function dbTicks(lo: number, hi: number): number[] {
+  const ticks: number[] = [];
+  for (let v = lo; v <= hi; v += DB_STEP) ticks.push(v);
+  return ticks;
+}
+
+/** `L` / `R` for exactly ["FL", "FR"], else the token. */
+export function channelLabel(positions: readonly string[], position: string): string {
+  const stereo = positions.length === 2 && positions[0] === "FL" && positions[1] === "FR";
+  if (stereo && position === "FL") return "L";
+  if (stereo && position === "FR") return "R";
+  return position;
+}
+
+/** "auto-preamp −3.5 dB at 384 kHz" (U+2212 minus; "0.0 dB" for 0 and -0). */
+export function preampText(db: number, rateHz: number): string {
+  const mag = Math.abs(db).toFixed(1);
+  const value = mag === "0.0" || db >= 0 ? mag : `\u2212${mag}`;
+  return `auto-preamp ${value} dB at ${rateHz / 1000} kHz`;
+}
+
+/** Legend entries matching `previewCurves(c, view)`. */
+export function previewLegend(c: EqCurrentResponse, view: ChannelView): LegendEntry[] {
+  const combined = c.combined;
+  if (combined === null) return [];
+  const positions = positionsOf(combined);
+  const names: Record<Part, string> = {
+    preset: "",
+    primary: `primary ${c.primary?.preset ?? ""}`,
+    overlay: `overlay ${c.overlay?.preset ?? ""}`,
+    combined: "combined",
+  };
+  return previewCurves(c, view).map((x) => ({
+    key: x.key,
+    label:
+      view === "all" && x.position !== null ? channelLabel(positions, x.position) : names[x.part],
+    color: x.color,
+    style: x.style,
+  }));
+}
+
+/** `view`, or "all" if that position is gone. */
+export function fallbackView(view: ChannelView, positions: readonly string[]): ChannelView {
+  return view === "all" || positions.includes(view) ? view : "all";
 }
 
 // ---- preset editing -------------------------------------------------------------------------
