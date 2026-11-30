@@ -11,6 +11,7 @@ use audigma_settings::{OutputContainer, Settings};
 use clap::Args;
 use serde_json::json;
 
+use super::eq::{EqArgs, eq_json, eq_lines, validate_offline};
 use crate::error::CliError;
 
 #[derive(Args, Debug)]
@@ -30,6 +31,9 @@ pub struct ConvertArgs {
     /// Emit JSON report at the end of conversion
     #[arg(long = "json")]
     pub json: bool,
+
+    #[command(flatten)]
+    pub eq: EqArgs,
 }
 
 pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
@@ -45,12 +49,13 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
             ))
         })?
     };
-    let settings = if let Some(ref cfg_path) = args.config {
+    let mut settings = if let Some(cfg_path) = &args.config {
         let content = std::fs::read_to_string(cfg_path)?;
         Settings::from_toml_str(&content)?
     } else {
         Settings::default_offline(container)
     };
+    args.eq.apply(&mut settings);
     if let Some(target) = settings.target.as_ref() {
         container.check_target(target)?;
     }
@@ -79,7 +84,8 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
         }
     }
 
-    settings.validate()?;
+    // Before any input or output file is opened or created.
+    validate_offline(&settings)?;
 
     // 2. Open AudioInput
     let mut input: Box<dyn AudioInput> = if args.input == "-" {
@@ -136,6 +142,7 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
         )?
         .with_container(container)
     };
+    let eq = pipeline.eq_explain();
     let report = pipeline.run(&mut *input, output)?;
 
     // 5. Output Report
@@ -152,6 +159,7 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
             "applied_gain_db": report.applied_gain_db,
             "overload_count": report.overload_count,
             "elapsed_ms": report.elapsed_ms,
+            "eq": eq.as_ref().map(eq_json),
         });
         eprintln!("{}", serde_json::to_string_pretty(&json_val).unwrap());
     } else {
@@ -165,6 +173,11 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
             "  Output: {:?} ({} frames/samples, {} bytes)",
             report.target_format, report.total_output_frames, report.total_bytes_written
         );
+        if let Some(eq) = &eq {
+            for line in eq_lines(Some(eq)) {
+                eprintln!("  {line}");
+            }
+        }
         if let Some(peak) = report.measured_peak_dbfs {
             eprintln!("  Pass 1 Measured Peak: {:.2} dBFS", peak);
         }

@@ -6,6 +6,7 @@ pub mod configure;
 pub mod control;
 pub mod convert;
 pub mod docs;
+pub mod eq;
 pub mod play;
 pub mod probe;
 pub mod run;

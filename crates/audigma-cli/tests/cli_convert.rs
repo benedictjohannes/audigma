@@ -467,3 +467,238 @@ fn test_cli_convert_flac_bit_depth_follows_sample_format() {
     }
     let _ = std::fs::remove_file(in_wav);
 }
+
+/// The EQ preset of the convert tests: a low-shelf boost and a peaking cut on both channels, and a
+/// high-shelf boost on `FR` only. Single-pass gain, so the EQ is the only difference between a
+/// conversion with the preset and one with `--eq off`; 44.1 kHz in, 88.2 kHz `f64` out (an
+/// integer interpolation after the EQ, which runs at the source rate).
+const EQ_CONFIG: &str = r#"
+schema_version = 1
+
+[target]
+format = "pcm"
+pcm_rate_hz = 88200
+sample_format = "f64"
+
+[gain]
+peak_analysis = "single-pass"
+
+[eq]
+primary = "proof"
+
+[eq.presets.proof]
+description = "boost, cut and an FR-only shelf"
+
+[[eq.presets.proof.filters]]
+type = "low-shelf"
+freq_hz = 120
+gain_db = 5.0
+
+[[eq.presets.proof.filters]]
+type = "peaking"
+freq_hz = 3000
+q = 2.0
+gain_db = -6.0
+
+[[eq.presets.proof.filters]]
+type = "high-shelf"
+freq_hz = 8000
+gain_db = 3.0
+channels = ["FR"]
+"#;
+
+/// Runs `audigma convert` with `args` and returns (success, stderr).
+fn convert(args: &[&std::ffi::OsStr]) -> (bool, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_audigma"))
+        .arg("convert")
+        .args(args)
+        .output()
+        .expect("failed to run audigma convert");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `|DTFT|` of `x` at `f_hz` (sample rate `fs`), with a phasor renormalised every 4096 samples.
+fn dtft_magnitude(x: &[f64], f_hz: f64, fs: f64) -> f64 {
+    let w = 2.0 * std::f64::consts::PI * f_hz / fs;
+    let (step_im, step_re) = (-w).sin_cos();
+    let (mut acc_re, mut acc_im) = (0.0, 0.0);
+    for (block, chunk) in x.chunks(4096).enumerate() {
+        let (mut im, mut re) = (-w * (block * 4096) as f64).sin_cos();
+        for &v in chunk {
+            acc_re += v * re;
+            acc_im += v * im;
+            (re, im) = (re * step_re - im * step_im, re * step_im + im * step_re);
+        }
+    }
+    acc_re.hypot(acc_im)
+}
+
+/// `convert` of an impulse with a preset matches the library's realised EQ (Stage A reference).
+///
+/// Method: the same stereo impulse (0.5 at frame 1000 of 65 536, 44.1 kHz s16 WAV) is converted
+/// twice to raw `f64` at 88.2 kHz, once with the preset and once with `--eq off`. Everything else
+/// in the chain (DC blocker, the 2x interpolation cascade, gain) is linear and identical in both
+/// runs, and an integer interpolation keeps `Y(f) = H_chain(f) X(f)` exactly in band, so the ratio
+/// of the two output spectra is the EQ alone. It is evaluated per channel (DTFT of the whole
+/// record) at 120 log-spaced frequencies from 20 Hz to 20 kHz and compared with
+/// `CompiledEq::magnitude` (preamp included) of the same preset compiled from the same config at
+/// the running rate the JSON report names (44.1 kHz) with the auto-preamp, i.e. the chain
+/// `OfflinePipeline` runs.
+///
+/// Tolerance: 1e-9 dB. The output is `f64` with no dither, so only rounding and the truncated
+/// tails of both records (the DC blocker's 159 ms time constant leaves ~1e-8 of the impulse after
+/// 1.5 s, in both records alike) separate the two; the worst deviation measured was 1.6e-13 dB.
+#[test]
+fn test_cli_convert_impulse_with_eq_matches_compiled_eq() {
+    use audigma_dsp::PreampMode;
+    use audigma_dsp::rates::PcmRateHz;
+
+    const FRAMES: u32 = 65_536;
+    const TOL_DB: f64 = 1e-9;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("eq.toml");
+    let input = dir.path().join("impulse.wav");
+    std::fs::write(&cfg, EQ_CONFIG).unwrap();
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 44100,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(&input, spec).unwrap();
+    for i in 0..FRAMES {
+        let s: i16 = if i == 1000 { 16384 } else { 0 };
+        writer.write_sample(s).unwrap();
+        writer.write_sample(s).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let run = |name: &str, extra: &[&str]| {
+        let out = dir.path().join(name);
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            "-i".as_ref(),
+            input.as_os_str(),
+            "-o".as_ref(),
+            out.as_os_str(),
+            "-c".as_ref(),
+            cfg.as_os_str(),
+            "--json".as_ref(),
+        ];
+        args.extend(extra.iter().map(std::ffi::OsStr::new));
+        let (ok, stderr) = convert(&args);
+        assert!(ok, "{stderr}");
+        let report: serde_json::Value = serde_json::from_str(&stderr).unwrap();
+        let raw = std::fs::read(&out).unwrap();
+        let samples: Vec<f64> = raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| f64::from_le_bytes(*b))
+            .collect();
+        let channels: [Vec<f64>; 2] =
+            std::array::from_fn(|ch| samples.iter().skip(ch).step_by(2).copied().collect());
+        (report, channels)
+    };
+    let (with_eq, eq_out) = run("eq.raw", &[]);
+    let (without, ref_out) = run("ref.raw", &["--eq", "off"]);
+    assert_eq!(without["eq"], serde_json::Value::Null, "{without}");
+    let eq = &with_eq["eq"];
+    assert_eq!(eq["primary"], "proof", "{with_eq}");
+    assert_eq!(eq["running_rate_hz"], 44100, "{with_eq}");
+    assert_eq!(with_eq["overload_count"], 0);
+
+    let settings = audigma_settings::Settings::from_toml_str(EQ_CONFIG).unwrap();
+    let chain = settings
+        .compile_eq(
+            &audigma_engine::OFFLINE_CHANNEL_POSITIONS,
+            PcmRateHz::new(44100).unwrap(),
+            PreampMode::Auto,
+        )
+        .unwrap()
+        .expect("the preset compiles to a chain");
+    assert_eq!(eq["preamp_db"].as_f64().unwrap(), chain.preamp_db());
+
+    let fs = 88_200.0;
+    let mut worst = 0.0f64;
+    for ch in 0..2 {
+        for i in 0..120 {
+            let f = 20.0 * 1000.0f64.powf(i as f64 / 119.0);
+            let measured = dtft_magnitude(&eq_out[ch], f, fs) / dtft_magnitude(&ref_out[ch], f, fs);
+            let dev = (20.0 * measured.log10() - 20.0 * chain.magnitude(ch, f).log10()).abs();
+            assert!(dev <= TOL_DB, "channel {ch} at {f:.1} Hz: {dev:e} dB");
+            worst = worst.max(dev);
+        }
+    }
+    println!("worst |measured - CompiledEq::magnitude|: {worst:e} dB");
+    // The FR-only shelf runs on FR only: the channels agree at 100 Hz, and at 16 kHz FR is close
+    // to the shelf's +3 dB plateau (2.8 dB at twice the 8 kHz corner) above FL.
+    let fr_minus_fl = |f: f64| {
+        let db = |x: &[f64], y: &[f64]| {
+            20.0 * (dtft_magnitude(x, f, fs) / dtft_magnitude(y, f, fs)).log10()
+        };
+        db(&eq_out[1], &ref_out[1]) - db(&eq_out[0], &ref_out[0])
+    };
+    assert!(fr_minus_fl(100.0).abs() < 0.01, "{}", fr_minus_fl(100.0));
+    let shelf = fr_minus_fl(16_000.0);
+    assert!(shelf > 2.5 && shelf < 3.0, "FR shelf at 16 kHz: {shelf} dB");
+}
+
+/// `--eq` / `--eq-overlay` are validated before any file is opened or created: an unknown preset
+/// and a `channels` token offline cannot run (only `FL`/`FR`) fail with their key path while the
+/// input does not even exist, and no output is created.
+#[test]
+fn test_cli_convert_eq_flags_are_checked_before_any_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("eq.toml");
+    let missing = dir.path().join("missing.wav");
+    let out = dir.path().join("out.wav");
+    let fails = |toml: &str, extra: &[&str]| {
+        std::fs::write(&cfg, toml).unwrap();
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            "-i".as_ref(),
+            missing.as_os_str(),
+            "-o".as_ref(),
+            out.as_os_str(),
+            "-c".as_ref(),
+            cfg.as_os_str(),
+        ];
+        args.extend(extra.iter().map(std::ffi::OsStr::new));
+        let (ok, stderr) = convert(&args);
+        assert!(!ok, "{extra:?} must fail");
+        assert!(!out.exists(), "{extra:?} created the output");
+        stderr
+    };
+
+    let err = fails(EQ_CONFIG, &["--eq", "nosuch"]);
+    assert!(
+        err.contains("`eq.primary`") && err.contains("unknown preset `nosuch`"),
+        "{err}"
+    );
+    let err = fails(EQ_CONFIG, &["--eq-overlay", "nosuch"]);
+    assert!(err.contains("`eq.overlay`"), "{err}");
+
+    // `FC` is a valid input position, so the config is valid; offline runs `FL`/`FR` only.
+    let center = EQ_CONFIG.replace("channels = [\"FR\"]", "channels = [\"FC\"]")
+        + "\n[input]\nchannel_positions = [\"FL\", \"FR\", \"FC\"]\n";
+    let err = fails(&center, &["--eq", "proof"]);
+    assert!(
+        err.contains("`eq.presets.proof.filters[2].channels`") && err.contains("`FC`"),
+        "{err}"
+    );
+    // Off in the primary slot: the bad preset is no longer selected, so only the missing input fails.
+    let err = fails(&center, &["--eq", "off"]);
+    assert!(!err.contains("eq."), "{err}");
+
+    let help = Command::new(env!("CARGO_BIN_EXE_audigma"))
+        .args(["convert", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help.contains("--eq <PRESET|off>") && help.contains("--eq-overlay <PRESET|off>"),
+        "{help}"
+    );
+}

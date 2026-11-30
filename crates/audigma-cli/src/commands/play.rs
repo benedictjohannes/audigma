@@ -16,6 +16,7 @@ use audigma_settings::{OutputBackend, OutputContainer, OutputTransport, Settings
 use clap::Args;
 use serde_json::json;
 
+use super::eq::{EqArgs, eq_lines, validate_offline};
 use crate::error::CliError;
 use crate::overrides::apply_toml_override;
 use crate::volume::{VolumeArg, parse_volume_arg, validate_volume_db};
@@ -47,6 +48,9 @@ pub struct PlayArgs {
     /// Emit JSON status report at playback completion
     #[arg(long = "json")]
     pub json: bool,
+
+    #[command(flatten)]
+    pub eq: EqArgs,
 }
 
 pub fn run_play(args: PlayArgs) -> Result<(), CliError> {
@@ -113,7 +117,9 @@ pub fn run_play(args: PlayArgs) -> Result<(), CliError> {
     if let Some(gain) = settings.gain.as_mut() {
         gain.peak_analysis = audigma_settings::PeakAnalysisMode::SinglePass;
     }
-    settings.validate()?;
+    args.eq.apply(&mut settings);
+    // Before the input file or the device is opened.
+    validate_offline(&settings)?;
 
     // 3. Open AudioInput
     let (input, input_rate): (Box<dyn AudioInput>, PcmRateHz) = if args.input == "-" {
@@ -248,6 +254,15 @@ fn apply_live_output_defaults(
     Ok(backend)
 }
 
+/// The playback banner's EQ lines (as `config explain` prints them), when a chain runs.
+fn print_eq(pipeline: &OfflinePipeline) {
+    if let Some(eq) = pipeline.eq_explain() {
+        for line in eq_lines(Some(&eq)) {
+            eprintln!("  {line}");
+        }
+    }
+}
+
 /// Plays through an exclusive ALSA device.
 fn play_alsa(
     args: &PlayArgs,
@@ -309,6 +324,7 @@ fn play_alsa(
             "  Filter:        {}",
             pipeline.topology().filter_description(&plan.dsp_config)
         );
+        print_eq(&pipeline);
         eprintln!(
             "  Gain:          preamp {:.2} dB + volume {:.2} dB + headroom {:.2} dB = {:.2} dB",
             plan.dsp_config.preamp_db,
@@ -427,6 +443,7 @@ fn play_pipewire(
             "  Filter:        {}",
             pipeline.topology().filter_description(&plan.dsp_config)
         );
+        print_eq(&pipeline);
         eprintln!(
             "  Gain:          preamp {:.2} dB + volume {:.2} dB + headroom {:.2} dB = {:.2} dB",
             plan.dsp_config.preamp_db,

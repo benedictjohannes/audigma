@@ -127,3 +127,38 @@ fn test_cli_play_volume_rejects_out_of_range_db() {
         );
     }
 }
+
+/// `--eq` is checked before the input or a device is opened: an unknown preset fails with its key
+/// path although the input does not exist; `--eq off` passes the check and fails at the input.
+#[test]
+fn test_cli_play_eq_flag_is_checked_before_the_input() {
+    let bin = env!("CARGO_BIN_EXE_audigma");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("eq.toml");
+    std::fs::write(
+        &cfg,
+        "schema_version = 1\n[target]\nformat = \"pcm\"\npcm_rate_hz = 96000\n[eq.presets.warm]\n[[eq.presets.warm.filters]]\ntype = \"low-shelf\"\nfreq_hz = 100\ngain_db = 3.0\n",
+    )
+    .unwrap();
+    let play = |eq: &str| {
+        let out = Command::new(bin)
+            .args(["play", "-i", "non_existent_file.wav", "-d", "hw:0", "-c"])
+            .arg(&cfg)
+            .args(["--eq", eq])
+            .output()
+            .expect("failed to run audigma play");
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let err = play("nosuch");
+    assert!(
+        err.contains("`eq.primary`") && err.contains("unknown preset `nosuch`"),
+        "{err}"
+    );
+    let err = play("off");
+    assert!(!err.contains("eq."), "{err}");
+
+    let help = Command::new(bin).args(["play", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--eq <PRESET|off>"), "{help}");
+}

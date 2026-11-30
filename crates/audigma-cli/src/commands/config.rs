@@ -4,11 +4,12 @@ use std::path::PathBuf;
 
 use audigma_dsp::rates::PcmRateHz;
 use audigma_engine::PipelineTopology;
-use audigma_settings::{ApplyTier, EqExplain, Settings};
+use audigma_settings::{ApplyTier, Settings};
 use clap::{Args, Subcommand};
 use serde_json::json;
 
 use super::control::resolve_target;
+use super::eq::{eq_json, eq_lines};
 use super::{InstanceArgs, resolve_config_path};
 use crate::error::CliError;
 use crate::ipc::{ControlClient, Instance, IpcError, IpcRequest, IpcResponse};
@@ -232,45 +233,6 @@ fn send(target: &Instance, request: IpcRequest) -> Result<IpcResponse, CliError>
 
 fn unexpected(resp: IpcResponse) -> CliError {
     CliError::Daemon(format!("unexpected answer from the daemon: {resp:?}"))
-}
-
-/// The `eq` object of `config explain --json` (the caller writes `null` when there is no chain).
-fn eq_json(eq: &EqExplain) -> serde_json::Value {
-    json!({
-        "running_rate_hz": eq.running_rate.get(),
-        "primary": eq.primary,
-        "overlay": eq.overlay,
-        "peak_gain_db": eq.peak_gain_db,
-        "preamp_db": eq.preamp_db,
-        "warnings": eq.clamped.iter().map(|w| json!({
-            "path": w.path,
-            "message": w.message,
-        })).collect::<Vec<_>>(),
-    })
-}
-
-/// The EQ lines of the `config explain` text report.
-fn eq_lines(eq: Option<&EqExplain>) -> Vec<String> {
-    let Some(eq) = eq else {
-        return vec!["EQ:            none".to_string()];
-    };
-    let slots: Vec<String> = [("primary", &eq.primary), ("overlay", &eq.overlay)]
-        .into_iter()
-        .filter_map(|(slot, name)| Some(format!("{slot} {}", name.as_deref()?)))
-        .collect();
-    let mut lines = vec![
-        format!(
-            "EQ:            {} at {} Hz",
-            slots.join(", "),
-            eq.running_rate.get()
-        ),
-        format!(
-            "EQ Gain:       peak {:+.2} dB, auto-preamp {:+.2} dB",
-            eq.peak_gain_db, eq.preamp_db
-        ),
-    ];
-    lines.extend(eq.clamped.iter().map(|w| format!("warning: {w}")));
-    lines
 }
 
 /// What a tier costs, in the words the configurators use.
