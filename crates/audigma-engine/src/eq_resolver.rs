@@ -33,7 +33,7 @@ pub struct EqResolver {
     current: Option<Arc<CompiledEq>>,
     /// The fade target (`None` fades to no EQ) and the EQ-site samples elapsed since it began.
     fade: Option<(Option<Arc<CompiledEq>>, u64)>,
-    /// A change taken while a fade ran; the newest wins (D7).
+    /// A change taken while a fade ran; the newest wins and intermediate ones are skipped.
     pending: Option<Option<Arc<CompiledEq>>>,
     last_generation: u64,
     /// Chains that could not enter a full return queue yet.

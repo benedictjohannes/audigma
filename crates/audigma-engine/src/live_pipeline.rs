@@ -605,7 +605,7 @@ impl DaemonControlHandle {
     }
 
     /// Publishes a new EQ chain to the running loop (`None` is the bypass); the loop takes it at its
-    /// next tile and crossfades (D7). Apply-thread only.
+    /// next tile and crossfades. Apply-thread only.
     ///
     /// First drains the return queue, so chains the loop retired are freed here, then replaces the
     /// slot. A change the loop has not taken yet is replaced and dropped here as well: the newest
