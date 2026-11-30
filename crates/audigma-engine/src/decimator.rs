@@ -56,6 +56,16 @@ impl ChannelDecimatorPool {
         self.divider
     }
 
+    /// Group delay in input samples ([`HalfBandDecimationCascade::total_group_delay_input_samples`]):
+    /// output `j` is centred on input `j * divider() - group_delay_input_samples()`. The residue
+    /// only defers output, it does not move it. Every channel runs the same cascade.
+    pub fn group_delay_input_samples(&self) -> usize {
+        self.decimators.first().map_or(
+            0,
+            HalfBandDecimationCascade::total_group_delay_input_samples,
+        )
+    }
+
     /// Resets all internal delay lines and clears partial-chunk residue.
     pub fn reset(&mut self) {
         for dec in &mut self.decimators {

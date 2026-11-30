@@ -21,8 +21,8 @@ use audigma_dsp::{
     SampleFormat, TargetRateSpec,
 };
 use audigma_engine::{
-    DsdDecodeConfig, FrameGain, GainRamp, InputDspConfig, InputResampling, InputTileControls,
-    PipelineTopology, TargetDsdConfig, TileProcessor, WorkerSetup,
+    DsdDecodeConfig, EqControls, FrameGain, GainRamp, InputDspConfig, InputResampling,
+    InputTileControls, PipelineTopology, TargetDsdConfig, TileProcessor, WorkerSetup,
 };
 
 /// Modes handled by this module.
@@ -255,6 +255,7 @@ fn run(a: &Args) {
                     frame_gains: &gains[..baseband],
                     gain: GainRamp::constant(1.0),
                     drift_ppm: 0.0,
+                    eq: EqControls::none(),
                 };
                 processor
                     .process_input_pcm(&[black_box(block)], controls)
@@ -267,6 +268,7 @@ fn run(a: &Args) {
                     frame_gains: &gains[..baseband],
                     gain: GainRamp::constant(1.0),
                     drift_ppm: 0.0,
+                    eq: EqControls::none(),
                 };
                 processor
                     .process_input_dsd(&[black_box(block)], controls)

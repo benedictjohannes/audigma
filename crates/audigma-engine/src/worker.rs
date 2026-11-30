@@ -14,7 +14,7 @@
 mod input;
 mod waiter;
 
-pub use input::{InputDspConfig, InputResampling, InputTileControls};
+pub use input::{EqControls, InputDspConfig, InputResampling, InputStageDelay, InputTileControls};
 pub use waiter::{WaitFn, Waiter, WakeFn};
 
 use crate::cpu::ThreadPlacement;
@@ -22,7 +22,6 @@ use crate::gain_slew::GainRamp;
 use crate::lifecycle::FrameGain;
 use crate::timing::PoolTimings;
 use crate::traits::EngineError;
-use audigma_dsp::DcBlocker;
 use audigma_dsp::config::{
     AppliedApodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy,
 };
@@ -30,8 +29,10 @@ use audigma_dsp::fir::HalfBandCascade;
 use audigma_dsp::ftz::ScopedFtzDaz;
 use audigma_dsp::modulator::Modulator;
 use audigma_dsp::rates::{DsdBitRateHz, PcmRateHz};
+use audigma_dsp::{CompiledEq, DcBlocker, EQ_MAX_SECTIONS_PER_CHANNEL, SvfState};
 use input::{InputBounds, InputProcessor};
 use std::cell::UnsafeCell;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -57,48 +58,119 @@ const CMD_INPUT_DSD_INTERP: u32 = 10;
 // it is still hot, rather than rereading the whole high-rate PCM tile later.
 const DSD_SUBTILE_SAMPLES: usize = 16_384;
 
+/// The parametric EQ of one channel, at the cascade input rate (the chain's running rate).
+///
+/// The compiled chain is the caller's ([`EqControls`]); the stage owns only what changes while it
+/// runs: one [`SvfState`] per section and a subtile scratch. Both are sized for the largest chain
+/// ([`EQ_MAX_SECTIONS_PER_CHANNEL`] sections) when the channel state is built, whether or not a chain
+/// is set then, because a chain can appear later without a rebuild. Processing never allocates,
+/// locks or frees.
+struct EqStage {
+    /// This channel's index into the chain ([`CompiledEq::process`]).
+    channel: usize,
+    states: Box<[SvfState]>,
+    /// [`CompiledEq::id`] of the chain the states belong to; `None` after a subtile without a chain.
+    chain_id: Option<u64>,
+    scratch: Vec<f64>,
+}
+
+impl EqStage {
+    fn new(channel: usize, subtile_frames: usize) -> Self {
+        let mut scratch = vec![0.0; subtile_frames];
+        pretouch(&mut scratch);
+        Self {
+            channel,
+            states: vec![SvfState::ZERO; EQ_MAX_SECTIONS_PER_CHANNEL].into_boxed_slice(),
+            chain_id: None,
+            scratch,
+        }
+    }
+
+    /// Runs `chain` over `tile` into the scratch. A chain other than the last one starts from zeroed
+    /// states: a hard switch, with no fade.
+    #[inline]
+    fn process(&mut self, chain: &CompiledEq, tile: &[f64]) -> &[f64] {
+        if self.chain_id != Some(chain.id()) {
+            self.states.fill(SvfState::ZERO);
+            self.chain_id = Some(chain.id());
+        }
+        let out = &mut self.scratch[..tile.len()];
+        out.copy_from_slice(tile);
+        chain.process(self.channel, &mut self.states, out);
+        out
+    }
+
+    /// A subtile ran without a chain: whatever chain comes next starts from silence.
+    #[inline]
+    fn bypass(&mut self) {
+        self.chain_id = None;
+    }
+
+    fn reset(&mut self) {
+        self.states.fill(SvfState::ZERO);
+    }
+}
+
 /// The PCM site ahead of the interpolation cascade, present for every target.
 ///
 /// It runs per subtile, after the input stage and the slewed software gain, and hands the cascade
-/// either the input slice itself or the output of its stages. The DC blocker is its only stage
-/// today, and only for DSD targets (`Design.md §4.1`); PCM targets have none, so they allocate no
-/// scratch and pass the input through untouched.
+/// either the input slice itself or the output of its stages:
+/// 1. the parametric EQ, when the dispatch carries a chain ([`EqControls`]);
+/// 2. the DC blocker, only for DSD targets (`Design.md §4.1`). It comes after the EQ, so it also
+///    removes DC a low-shelf boost adds.
+///
+/// With no chain and a PCM target the input passes through untouched, so a pipeline without EQ is
+/// bit-identical to one without the site.
 ///
 /// Its stages are built for the cascade input rate (`PipelineTopology::intermediate_rate`), passed
 /// to [`PreCascade::new`]. For a DSD target that rate equals `bit_rate / 2^stages`, which
-/// `build_channel_states` verifies exactly before the blocker is built from it.
+/// `build_channel_states` verifies exactly before the blocker is built from it. The EQ chain's rate
+/// is checked against the same rate when the controls are published.
 struct PreCascade {
+    eq: EqStage,
     dc: Option<DcBlocker>,
-    /// Subtile output of the stages; allocated only when some stage needs it.
+    /// Subtile output of the DC blocker; allocated only for DSD targets.
     scratch: Vec<f64>,
 }
 
 impl PreCascade {
-    fn new(rate: PcmRateHz, dc_blocker: bool, subtile_frames: usize) -> Self {
+    fn new(channel: usize, rate: PcmRateHz, dc_blocker: bool, subtile_frames: usize) -> Self {
         let dc = dc_blocker.then(|| DcBlocker::production(f64::from(rate.get())));
         let scratch = if dc.is_some() {
             vec![0.0; subtile_frames]
         } else {
             Vec::new()
         };
-        Self { dc, scratch }
+        Self {
+            eq: EqStage::new(channel, subtile_frames),
+            dc,
+            scratch,
+        }
     }
 
     /// Returns the slice to feed the cascade for this subtile: `tile` itself when no stage is
-    /// active, otherwise the stages' output in the scratch.
+    /// active, otherwise the stages' output in a scratch.
     #[inline]
-    fn process<'a>(&'a mut self, tile: &'a [f64]) -> &'a [f64] {
+    fn process<'a>(&'a mut self, tile: &'a [f64], eq: Option<&CompiledEq>) -> &'a [f64] {
+        let input = match eq {
+            Some(chain) => self.eq.process(chain, tile),
+            None => {
+                self.eq.bypass();
+                tile
+            }
+        };
         match &mut self.dc {
             Some(blocker) => {
-                let out = &mut self.scratch[..tile.len()];
-                blocker.process(tile, out);
+                let out = &mut self.scratch[..input.len()];
+                blocker.process(input, out);
                 out
             }
-            None => tile,
+            None => input,
         }
     }
 
     fn reset(&mut self) {
+        self.eq.reset();
         if let Some(blocker) = &mut self.dc {
             blocker.reset();
         }
@@ -108,6 +180,7 @@ impl PreCascade {
 fn process_pcm_tile(
     cascade: &mut HalfBandCascade,
     pre: &mut PreCascade,
+    eq: Option<&CompiledEq>,
     input: &[f64],
     output: &mut [f64],
     subtile_frames: usize,
@@ -117,15 +190,17 @@ fn process_pcm_tile(
         .chunks(subtile_frames)
         .zip(output.chunks_mut(subtile_samples))
     {
-        cascade.process_tile(pre.process(tile), out)?;
+        cascade.process_tile(pre.process(tile, eq), out)?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_dsd_tile(
     cascade: &mut HalfBandCascade,
     modulator: &mut Modulator,
     pre: &mut PreCascade,
+    eq: Option<&CompiledEq>,
     input: &[f64],
     pcm: &mut [f64],
     dsd: &mut [u8],
@@ -134,7 +209,7 @@ fn process_dsd_tile(
     // Preserve the original validation/error ordering: the FIR advances through
     // the entire tile even if the modulator rejects an unaligned input length.
     if !pcm.len().is_multiple_of(8) {
-        process_pcm_tile(cascade, pre, input, pcm, subtile_frames)?;
+        process_pcm_tile(cascade, pre, eq, input, pcm, subtile_frames)?;
         return Ok(modulator.process_tile_bytes(pcm, dsd)?);
     }
     if input.is_empty() {
@@ -148,7 +223,7 @@ fn process_dsd_tile(
         .zip(pcm.chunks_mut(subtile_samples))
         .zip(dsd.chunks_mut(subtile_samples / 8))
     {
-        cascade.process_tile(pre.process(tile), out_pcm)?;
+        cascade.process_tile(pre.process(tile, eq), out_pcm)?;
         // On OverloadPolicy::Error, finish the FIR but stop advancing the
         // modulator. Both states and the PCM view then match whole-tile execution.
         if result.is_ok() {
@@ -212,12 +287,21 @@ struct InputControlBuffer {
     frames: AtomicUsize,
     gain: UnsafeCell<GainRamp>,
     drift_ppm: AtomicU64,
+    /// [`EqControls::current`] of the dispatch in flight, as a pointer: the buffer outlives every
+    /// borrow a caller hands in, so it cannot hold the reference itself. Set by
+    /// [`publish`](Self::publish), cleared by [`retire`](Self::retire); see `publish` for why the
+    /// workers' reads are sound.
+    eq_current: UnsafeCell<Option<NonNull<CompiledEq>>>,
 }
 
 // SAFETY: The coordinator writes only while every worker is stopped at the
 // completion barrier. Workers read after acquiring their target generation and
 // release all references before publishing their completed generation.
 unsafe impl Sync for InputControlBuffer {}
+// SAFETY: Only `eq_current` keeps the auto trait from applying. It points to a `CompiledEq`,
+// which is plain immutable data (`Send + Sync`), and is dereferenced only under the barrier
+// contract of `publish`, whichever thread holds the buffer.
+unsafe impl Send for InputControlBuffer {}
 
 impl InputControlBuffer {
     fn new(frames: usize) -> Self {
@@ -226,10 +310,24 @@ impl InputControlBuffer {
             frames: AtomicUsize::new(0),
             gain: UnsafeCell::new(GainRamp::constant(1.0)),
             drift_ppm: AtomicU64::new(0.0f64.to_bits()),
+            eq_current: UnsafeCell::new(None),
         }
     }
 
     /// SAFETY: Every worker must have completed the preceding dispatch.
+    ///
+    /// The EQ chain is stored as a pointer derived from the caller's `&CompiledEq`. Reading it
+    /// back as a reference is sound because:
+    /// - the only publisher is `process_input_*`, which takes the controls by value for the
+    ///   whole call, so the caller's borrow of the chain outlives the call;
+    /// - that call returns only after `dispatch_command` observed every worker's completed
+    ///   generation (or its thread ended), and workers derive the reference in
+    ///   [`controls`](Self::controls) inside one `ChannelState::run` and drop it before they
+    ///   publish completion, so no worker reads it after the call returns;
+    /// - the coordinator [`retire`](Self::retire)s the pointer right after the dispatch, so no
+    ///   later command can see it; every command that reads it publishes first;
+    /// - the chain is only read (`CompiledEq::process` takes `&self`), so concurrent workers
+    ///   sharing it do not race.
     unsafe fn publish(&self, controls: InputTileControls<'_>) {
         let gains = unsafe { &mut *self.frame_gains.get() };
         gains[..controls.frame_gains.len()].copy_from_slice(controls.frame_gains);
@@ -238,15 +336,26 @@ impl InputControlBuffer {
         unsafe { *self.gain.get() = controls.gain };
         self.drift_ppm
             .store(controls.drift_ppm.to_bits(), Ordering::Relaxed);
+        unsafe { *self.eq_current.get() = controls.eq.current.map(NonNull::from) };
+    }
+
+    /// Drops the EQ pointer of the finished dispatch.
+    ///
+    /// SAFETY: Every worker must have completed the dispatch that used it.
+    unsafe fn retire(&self) {
+        unsafe { *self.eq_current.get() = None };
     }
 
     /// SAFETY: Called only by a worker between its acquire/release barriers.
     unsafe fn controls(&self) -> InputTileControls<'_> {
         let gains = unsafe { &*self.frame_gains.get() };
+        // SAFETY: see `publish`: the chain is alive for the whole dispatch.
+        let current = unsafe { (*self.eq_current.get()).map(|chain| chain.as_ref()) };
         InputTileControls {
             frame_gains: &gains[..self.frames.load(Ordering::Relaxed)],
             gain: unsafe { *self.gain.get() },
             drift_ppm: f64::from_bits(self.drift_ppm.load(Ordering::Relaxed)),
+            eq: EqControls { current },
         }
     }
 }
@@ -308,6 +417,7 @@ impl ChannelState {
                         &mut self.cascade,
                         m,
                         &mut self.pre,
+                        None,
                         in_slice,
                         pcm_out,
                         dsd_out,
@@ -321,6 +431,7 @@ impl ChannelState {
                     process_pcm_tile(
                         &mut self.cascade,
                         &mut self.pre,
+                        None,
                         in_slice,
                         pcm_out,
                         subtile_frames,
@@ -336,6 +447,7 @@ impl ChannelState {
                     })?;
                     let control_buffer = self.input_controls.as_ref().unwrap();
                     let controls = unsafe { control_buffer.controls() };
+                    let eq = controls.eq.current;
                     let in_len = input_len;
                     let prepared = if matches!(cmd, CMD_INPUT_DSD | CMD_INPUT_DSD_INTERP) {
                         let input = unsafe { &*self.buffers.dsd_in_buf.get() };
@@ -359,6 +471,7 @@ impl ChannelState {
                             &mut self.cascade,
                             m,
                             &mut self.pre,
+                            eq,
                             prepared,
                             pcm_out,
                             &mut dsd_buf[..dsd_bytes],
@@ -372,6 +485,7 @@ impl ChannelState {
                         process_pcm_tile(
                             &mut self.cascade,
                             &mut self.pre,
+                            eq,
                             prepared,
                             pcm_out,
                             subtile_frames,
@@ -452,6 +566,7 @@ struct PoolShape {
     input_controls: Option<Arc<InputControlBuffer>>,
     mult: usize,
     group_delay_output_samples: usize,
+    input_stage_delay: InputStageDelay,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -558,7 +673,7 @@ fn build_channel_states(
             .zip(input_bounds)
             .map(|(config, bounds)| InputProcessor::new(tile_baseband_frames, config, bounds))
             .transpose()?;
-        let pre = PreCascade::new(cascade_input_rate, target_dsd.is_some(), subtile_frames);
+        let pre = PreCascade::new(ch, cascade_input_rate, target_dsd.is_some(), subtile_frames);
         states.push(ChannelState {
             cascade,
             pre,
@@ -571,6 +686,11 @@ fn build_channel_states(
         });
     }
 
+    // Every channel runs the same input filters; read the delay off the ones that run.
+    let input_stage_delay = states[0]
+        .input_processor
+        .as_ref()
+        .map_or(InputStageDelay::ZERO, InputProcessor::delay);
     Ok((
         states,
         PoolShape {
@@ -578,6 +698,7 @@ fn build_channel_states(
             input_controls,
             mult,
             group_delay_output_samples,
+            input_stage_delay,
         },
     ))
 }
@@ -627,6 +748,9 @@ pub struct ChannelWorkerPool {
     tile_baseband_frames: usize,
     mult: usize,
     group_delay_output_samples: usize,
+    /// Rate of the site ahead of the cascade, where the EQ runs.
+    cascade_input_rate: PcmRateHz,
+    input_stage_delay: InputStageDelay,
     input_config: Option<InputDspConfig>,
     input_bounds: Option<InputBounds>,
     input_controls: Option<Arc<InputControlBuffer>>,
@@ -840,6 +964,8 @@ impl ChannelWorkerPool {
             tile_baseband_frames,
             mult: shape.mult,
             group_delay_output_samples: shape.group_delay_output_samples,
+            cascade_input_rate,
+            input_stage_delay: shape.input_stage_delay,
             input_config,
             input_bounds: shape.input_bounds,
             input_controls: shape.input_controls,
@@ -930,6 +1056,8 @@ impl ChannelWorkerPool {
         self.tile_baseband_frames = tile_baseband_frames;
         self.mult = shape.mult;
         self.group_delay_output_samples = shape.group_delay_output_samples;
+        self.cascade_input_rate = cascade_input_rate;
+        self.input_stage_delay = shape.input_stage_delay;
         self.input_config = input_config;
         self.input_bounds = shape.input_bounds;
         self.input_controls = shape.input_controls;
@@ -1022,6 +1150,20 @@ impl ChannelWorkerPool {
     #[inline]
     pub fn total_group_delay_output_samples(&self) -> usize {
         self.group_delay_output_samples
+    }
+
+    /// How far the input stage delays an input frame, in cascade-input-rate samples (the EQ site):
+    /// see [`InputStageDelay`] for the convention. A caller places an EQ change relative to an
+    /// input frame with it. Zero for a pool without an input stage.
+    #[inline]
+    pub fn input_stage_delay(&self) -> InputStageDelay {
+        self.input_stage_delay
+    }
+
+    /// Rate of the site ahead of the cascade: the rate the EQ chain must be compiled for.
+    #[inline]
+    pub fn cascade_input_rate(&self) -> PcmRateHz {
+        self.cascade_input_rate
     }
 
     /// Cumulative overload count across all channels.
@@ -1154,6 +1296,7 @@ impl ChannelWorkerPool {
     }
 
     /// Processes one multi-channel tile through the half-band FIR cascade only (PCM output).
+    /// Takes no controls, so no EQ runs (the DC blocker of DSD targets still does).
     pub fn process_tile_pcm(&mut self, inputs: &[&[f64]]) -> Result<(), EngineError> {
         self.ensure_ready()?;
         if inputs.len() != self.channel_buffers.len() {
@@ -1190,6 +1333,7 @@ impl ChannelWorkerPool {
     }
 
     /// Processes one multi-channel tile through the half-band cascade and CRFB modulator (DSD output).
+    /// Takes no controls, so no EQ runs.
     pub fn process_tile_dsd(&mut self, inputs: &[&[f64]]) -> Result<(), EngineError> {
         self.ensure_ready()?;
         if inputs.len() != self.channel_buffers.len() {
@@ -1260,13 +1404,35 @@ impl ChannelWorkerPool {
             ));
         }
         config.validate_controls(controls)?;
+        if let Some(chain) = controls.eq.current
+            && (chain.channel_count() != self.channels() || chain.rate() != self.cascade_input_rate)
+        {
+            return Err(EngineError::Pipeline(format!(
+                "EQ chain compiled for {} channels at {} Hz; the pool runs {} channels at {} Hz",
+                chain.channel_count(),
+                chain.rate().get(),
+                self.channels(),
+                self.cascade_input_rate.get()
+            )));
+        }
         // The synchronous dispatch API guarantees the previous job is complete.
         unsafe { self.input_controls.as_ref().unwrap().publish(controls) };
         Ok(())
     }
 
-    /// Processes raw PCM through decimation, lifecycle gain, SRC, and output DSP
-    /// in one dispatch. Returns the common post-SRC frame count.
+    /// Dispatches an input command whose controls were just published, then retires the
+    /// borrowed EQ chain: every worker has completed (or ended) when the dispatch returns.
+    fn dispatch_input(&mut self, cmd: u32, len: usize) -> Result<(), EngineError> {
+        let result = self.dispatch_command(cmd, len);
+        // SAFETY: `dispatch_command` returns only after every worker completed or ended.
+        unsafe { self.input_controls.as_ref().unwrap().retire() };
+        result
+    }
+
+    /// Processes raw PCM through decimation, lifecycle gain, SRC, the EQ chain of
+    /// `controls.eq` and output DSP in one dispatch. Returns the common post-SRC frame count.
+    /// The workers borrow the chain only for this call; a chain compiled for another channel
+    /// count or rate than the pool's is rejected before dispatch.
     /// Dispatched input advances residue even if output modulation fails; input
     /// stage errors require a full reset before continuing.
     pub fn process_input_pcm(
@@ -1302,7 +1468,7 @@ impl ChannelWorkerPool {
             let buffer = unsafe { &mut *buffers.in_buf.get() };
             buffer[..frames].copy_from_slice(input);
         }
-        let result = self.dispatch_command(cmd, frames);
+        let result = self.dispatch_input(cmd, frames);
         self.pcm_residue_frames =
             (self.pcm_residue_frames + frames) % self.input_bounds.unwrap().pcm_divider;
         result?;
@@ -1347,7 +1513,7 @@ impl ChannelWorkerPool {
             let buffer = unsafe { &mut *buffers.dsd_in_buf.get() };
             buffer[..bytes].copy_from_slice(input);
         }
-        let result = self.dispatch_command(cmd, bytes);
+        let result = self.dispatch_input(cmd, bytes);
         self.pcm_residue_frames =
             (self.pcm_residue_frames + decoded_frames) % self.input_bounds.unwrap().pcm_divider;
         self.dsd_residue_bytes =
@@ -1457,7 +1623,8 @@ mod tests {
                         let actual = process_dsd_tile(
                             &mut tiled,
                             &mut actual_mod,
-                            &mut PreCascade::new(PcmRateHz::PCM_44100, false, subtile_frames),
+                            &mut PreCascade::new(0, PcmRateHz::PCM_44100, false, subtile_frames),
+                            None,
                             &input,
                             actual_pcm,
                             actual_dsd,
@@ -1504,7 +1671,8 @@ mod tests {
                     process_dsd_tile(
                         &mut tiled,
                         &mut actual_mod,
-                        &mut PreCascade::new(PcmRateHz::PCM_44100, false, subtile_frames),
+                        &mut PreCascade::new(0, PcmRateHz::PCM_44100, false, subtile_frames),
+                        None,
                         &input,
                         &mut actual_pcm[..96 * mult],
                         &mut actual_dsd[..96 * mult / 8],
@@ -1858,5 +2026,84 @@ mod tests {
                 Err(EngineError::InvalidTopology { .. })
             ));
         }
+    }
+
+    /// A stereo chain that boosts and holds a filter for `FL` only, so the channels differ.
+    fn boost_chain(rate: PcmRateHz) -> CompiledEq {
+        use audigma_dsp::{EqFilter, EqFilterType, PreampMode};
+        let mut peak = EqFilter::new(EqFilterType::Peaking, 1_000.0);
+        peak.gain_db = Some(6.0);
+        let mut shelf = EqFilter::new(EqFilterType::LowShelf, 120.0);
+        shelf.gain_db = Some(4.0);
+        shelf.channels = Some(vec!["FL".into()]);
+        CompiledEq::compile(&[peak, shelf], None, &["FL", "FR"], rate, PreampMode::Auto)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_pre_cascade_runs_eq_before_dc_blocker_and_restarts_on_a_new_chain() {
+        const SUBTILE: usize = 32;
+        let rate = PcmRateHz::PCM_44100;
+        let first = boost_chain(rate);
+        let second = boost_chain(rate);
+        assert_ne!(first.id(), second.id());
+        let input: Vec<f64> = (0..3 * SUBTILE + 7)
+            .map(|i| 0.3 * (i as f64 * 0.11).sin() + 0.05)
+            .collect();
+        let run = |pre: &mut PreCascade, chain: Option<&CompiledEq>| {
+            let mut out = Vec::new();
+            for tile in input.chunks(SUBTILE) {
+                out.extend_from_slice(pre.process(tile, chain));
+            }
+            out
+        };
+
+        for channel in [0, 1] {
+            let mut pre = PreCascade::new(channel, rate, true, SUBTILE);
+            let mut dc = DcBlocker::production(f64::from(rate.get()));
+            let mut states = vec![SvfState::ZERO; EQ_MAX_SECTIONS_PER_CHANNEL];
+            // Sequential reference: the chain over the whole block, then the DC blocker.
+            let reference =
+                |states: &mut [SvfState], dc: &mut DcBlocker, chain: Option<&CompiledEq>| {
+                    let mut buf = input.clone();
+                    if let Some(chain) = chain {
+                        chain.process(channel, states, &mut buf);
+                    }
+                    let mut out = vec![0.0; buf.len()];
+                    dc.process(&buf, &mut out);
+                    out
+                };
+            // The same chain carries its state; a new id, or a block without a chain, restarts it.
+            for (chain, fresh) in [
+                (Some(&first), true),
+                (Some(&first), false),
+                (Some(&second), true),
+                (None, true),
+                (Some(&second), true),
+            ] {
+                if fresh {
+                    states.fill(SvfState::ZERO);
+                }
+                let expected = reference(&mut states, &mut dc, chain);
+                let actual = run(&mut pre, chain);
+                for (a, e) in actual.iter().zip(&expected) {
+                    assert_eq!(a.to_bits(), e.to_bits(), "channel {channel}");
+                }
+            }
+            // Reset zeroes the sections and the blocker but keeps the chain.
+            pre.reset();
+            dc.reset();
+            states.fill(SvfState::ZERO);
+            let expected = reference(&mut states, &mut dc, Some(&second));
+            assert_eq!(run(&mut pre, Some(&second)), expected);
+        }
+    }
+
+    #[test]
+    fn test_pre_cascade_without_chain_passes_pcm_through() {
+        let mut pre = PreCascade::new(0, PcmRateHz::PCM_44100, false, 16);
+        let tile = [0.25, -0.5, 1.0];
+        assert!(std::ptr::eq(pre.process(&tile, None), &tile[..]));
     }
 }

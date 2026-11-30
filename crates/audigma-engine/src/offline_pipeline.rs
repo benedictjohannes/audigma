@@ -21,6 +21,7 @@ use audigma_dsp::PcmQuantizer;
 use audigma_dsp::config::{DspConfiguration, SampleFormat, TargetFormat, TargetRateSpec};
 use audigma_dsp::ftz::ScopedFtzDaz;
 use audigma_dsp::rates::PcmRateHz;
+use audigma_dsp::{CompiledEq, PreampMode};
 use audigma_format::dop::DopPacker;
 use audigma_format::dsd_u32::{STEREO_DSD_U32_FRAME_BYTES, pack_stereo_dsd_u32_be};
 use audigma_format::dsf::{DsfBitOrder, DsfPadMode};
@@ -28,9 +29,14 @@ use audigma_format::dsf_writer::DsfFileWriter;
 use audigma_format::flac_writer::FlacEncoder;
 use audigma_format::wav_writer::PcmWavWriter;
 use audigma_settings::{
-    OutputContainer, OutputTransport, PeakAnalysisMode, ResolvedPipelinePlan, Settings, TailPolicy,
+    EqExplain, OutputContainer, OutputTransport, PeakAnalysisMode, ResolvedPipelinePlan, Settings,
+    TailPolicy,
 };
 use std::time::Instant;
+
+/// Channel positions of offline conversion, which is stereo (`Design.md §3.4`): the EQ resolves
+/// its `channels` tokens against these.
+pub const OFFLINE_CHANNEL_POSITIONS: [&str; 2] = ["FL", "FR"];
 
 /// Result report from executing an offline conversion pipeline.
 #[derive(Debug, Clone, PartialEq)]
@@ -464,9 +470,19 @@ pub struct OfflinePipeline {
     mult: usize,
     /// Output container; `None` writes DSF for DSD targets and WAV for PCM targets.
     container: Option<OutputContainer>,
+    /// The EQ of the configured slots, compiled once for the running rate.
+    eq: Option<CompiledEq>,
 }
 
 impl OfflinePipeline {
+    /// Refuses an EQ selection offline cannot run, without an input rate and before any file is
+    /// opened: an unknown preset in either slot, or a selected preset with a `channels` token other
+    /// than `FL`/`FR` ([`OFFLINE_CHANNEL_POSITIONS`]). Use it after overriding a slot with
+    /// [`Settings::set_eq_slot`]; [`prepare`](Self::prepare) refuses the same through the compile.
+    pub fn check_eq(settings: &Settings) -> Result<(), EngineError> {
+        Ok(settings.check_eq(&OFFLINE_CHANNEL_POSITIONS)?)
+    }
+
     /// Prepares a new offline pipeline for the given input sample rate and settings.
     pub fn prepare(settings: Settings, input_rate: PcmRateHz) -> Result<Self, EngineError> {
         Self::prepare_with_workers(settings, input_rate, None)
@@ -507,6 +523,13 @@ impl OfflinePipeline {
 
         let topology = PipelineTopology::resolve(input_rate, plan.stream_spec.target)?;
         let intermediate_rate = topology.intermediate_rate;
+        // Before the workers exist: a bad selection fails cheaply. The chain stays the same for the
+        // whole conversion (no fades offline).
+        let eq = settings.compile_eq(
+            &OFFLINE_CHANNEL_POSITIONS,
+            intermediate_rate,
+            PreampMode::Auto,
+        )?;
 
         const TILE_BASEBAND_FRAMES: usize = 512;
 
@@ -548,6 +571,7 @@ impl OfflinePipeline {
             raw_dsd: dsd_input.is_some(),
             mult,
             container: None,
+            eq,
         })
     }
 
@@ -564,6 +588,20 @@ impl OfflinePipeline {
     /// Returns the underlying tile processor.
     pub fn processor(&self) -> &TileProcessor {
         &self.processor
+    }
+
+    /// The EQ chain the conversion runs (compiled at [`PipelineTopology::intermediate_rate`]),
+    /// `None` when there is none.
+    pub fn eq(&self) -> Option<&CompiledEq> {
+        self.eq.as_ref()
+    }
+
+    /// The EQ as a report: presets as resolved (an overlay equal to the primary is dropped), peak
+    /// gain, preamp, running rate and clamped filters. `None` when there is no chain.
+    pub fn eq_explain(&self) -> Option<EqExplain> {
+        self.eq
+            .as_ref()
+            .map(|chain| self.settings.describe_eq(chain))
     }
 
     /// Selects the output container (the CLI derives it from the output file extension).
@@ -592,6 +630,8 @@ impl OfflinePipeline {
         let _ftz = ScopedFtzDaz::new();
 
         let input_rate = input.info().sample_rate;
+        // Held outside `self` so the feeder can borrow it while `self` is borrowed mutably.
+        let eq = self.eq.take();
         let target_spec = self.plan.stream_spec.target;
         let is_dsd = matches!(target_spec, TargetRateSpec::Dsd { .. });
 
@@ -609,6 +649,7 @@ impl OfflinePipeline {
                     input,
                     &mut self.processor,
                     self.raw_dsd,
+                    eq.as_ref(),
                     &self.plan.dsp_config,
                 )?;
                 (peak_result.calibrated_gain_db, Some(peak_result.peak_dbfs))
@@ -655,11 +696,11 @@ impl OfflinePipeline {
             input.metadata().cloned(),
         )?;
 
-        let mut feeder = InputFeeder::new(&self.processor, self.raw_dsd);
+        let mut feeder = InputFeeder::new(&self.processor, self.raw_dsd, eq.as_ref());
         let mut total_input_frames = 0u64;
 
-        // Step 3: Stream Processing Loop. Decimation, the pre-modulator gain and rational
-        // SRC run in the workers' input stage (shared with the live loop).
+        // Step 3: Stream Processing Loop. Decimation, the pre-modulator gain, rational
+        // SRC and the EQ run in the workers (shared with the live loop).
         while let Some(frames_read) = feeder.read(&self.processor, input)? {
             total_input_frames += frames_read as u64;
 

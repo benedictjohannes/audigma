@@ -29,8 +29,8 @@ use audigma_dsp::{
     max_stable_input_dbfs, select_dsd_intermediate_rate,
 };
 use audigma_engine::{
-    DsdDecodeConfig, FrameGain, GainRamp, InputDspConfig, InputResampling, InputTileControls,
-    PipelineTopology, TileProcessor, WorkerSetup,
+    DsdDecodeConfig, EqControls, FrameGain, GainRamp, InputDspConfig, InputResampling,
+    InputTileControls, PipelineTopology, TileProcessor, WorkerSetup,
 };
 use audigma_settings::Settings;
 
@@ -428,6 +428,7 @@ fn run(a: &Args) {
                     frame_gains: &gains[..baseband],
                     gain: GainRamp::constant(linear_gain),
                     drift_ppm: 0.0,
+                    eq: EqControls::none(),
                 },
             )
             .unwrap();

@@ -26,12 +26,12 @@ use crate::processor::TileProcessor;
 use crate::traits::{AudioInput, AudioOutput, EngineError};
 use crate::transport::{pack_and_write_stereo_dsd, write_output_all};
 use crate::worker::{
-    InputDspConfig, InputResampling, InputTileControls, TargetDsdConfig, WorkerSetup,
+    EqControls, InputDspConfig, InputResampling, InputTileControls, TargetDsdConfig, WorkerSetup,
 };
-use audigma_dsp::PcmQuantizer;
 use audigma_dsp::config::{SampleFormat, TargetRateSpec};
 use audigma_dsp::ftz::ScopedFtzDaz;
 use audigma_dsp::rates::PcmRateHz;
+use audigma_dsp::{CompiledEq, PcmQuantizer, PreampMode};
 use audigma_format::dop::DopPacker;
 use audigma_format::dsd_u32::STEREO_DSD_U32_FRAME_BYTES;
 use audigma_settings::{ResolvedPipelinePlan, Settings};
@@ -1126,6 +1126,8 @@ pub struct LivePipeline {
     topology: PipelineTopology,
     carrier: IdleCarrierFormat,
     worker_setup: Option<WorkerSetup>,
+    /// The EQ of the configured slots, compiled for this pipeline's running rate.
+    eq: Option<Arc<CompiledEq>>,
 }
 
 impl LivePipeline {
@@ -1142,6 +1144,25 @@ impl LivePipeline {
         let target_spec = plan.stream_spec.target;
         let topology = PipelineTopology::resolve(input_rate, target_spec)?;
         let carrier = IdleCarrierFormat::from_settings(&settings, &target_spec);
+        // Compiled here, off the real-time thread, for the running rate. A rate switch or a
+        // rebuild prepares a new pipeline and so recompiles.
+        let positions = settings
+            .input
+            .clone()
+            .unwrap_or_default()
+            .resolved_channel_positions();
+        let eq = settings.compile_eq(&positions, topology.intermediate_rate, PreampMode::Auto)?;
+        if let Some(chain) = &eq
+            && chain.channel_count() != usize::from(plan.stream_spec.channels)
+        {
+            return Err(EngineError::InvalidTopology {
+                message: format!(
+                    "input.channel_positions names {} channels, the stream has {}",
+                    chain.channel_count(),
+                    plan.stream_spec.channels
+                ),
+            });
+        }
 
         Ok(Self {
             settings,
@@ -1149,7 +1170,14 @@ impl LivePipeline {
             topology,
             carrier,
             worker_setup,
+            eq: eq.map(Arc::new),
         })
+    }
+
+    /// The EQ chain this pipeline runs, compiled at [`Self::intermediate_rate`]; `None` when
+    /// there is none.
+    pub fn eq(&self) -> Option<&CompiledEq> {
+        self.eq.as_deref()
     }
 
     /// Sets or replaces the thread initialization hook for channel worker threads.
@@ -1738,6 +1766,9 @@ impl LivePipeline {
                     f64::from(asrc_in_rate.get()),
                 ),
                 drift_ppm: current_drift_ppm,
+                // Static for the life of this pipeline: an EQ edit takes effect at the next
+                // rebuild or rate switch until stage C2 adds the live chain slot and crossfade.
+                eq: EqControls::current(self.eq.as_deref()),
             };
             let t_dsp0 = Instant::now();
             let proc_len = if read_raw_dsd {

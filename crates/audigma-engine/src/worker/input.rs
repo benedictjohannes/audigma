@@ -5,6 +5,7 @@ use crate::decimator::ChannelDecimatorPool;
 use crate::gain_slew::GainRamp;
 use crate::lifecycle::FrameGain;
 use crate::traits::{DsdDecodeConfig, EngineError};
+use audigma_dsp::CompiledEq;
 use audigma_dsp::fir::{HalfBandDecimationCascade, PolyphaseResampler};
 use audigma_dsp::rates::PcmRateHz;
 
@@ -38,6 +39,68 @@ pub struct InputTileControls<'a> {
     /// Software gain, applied after the lifecycle envelope.
     pub gain: GainRamp,
     pub drift_ppm: f64,
+    /// The parametric EQ of this block, run at the cascade input rate ahead of the DC blocker.
+    pub eq: EqControls<'a>,
+}
+
+/// The parametric EQ of one dispatch. The chain runs per channel at the cascade input rate, after the
+/// input stage and the software gain, before the DC blocker.
+///
+/// The workers borrow the chain only while the dispatch runs; the caller keeps ownership and decides
+/// when a chain changes. Each channel keeps its section states keyed by [`CompiledEq::id`]: a chain
+/// with a different id than the one the channel ran last starts from zeroed states (a hard switch),
+/// and a dispatch that produces samples without a chain forgets the id, so the same chain coming
+/// back starts from zero too. Every reset zeroes the states. The chain must be compiled for the
+/// pool's channel count and cascade input rate; a mismatch is refused before dispatch.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EqControls<'a> {
+    /// The chain this dispatch runs; `None` runs no EQ, bit-identical to a pipeline without the stage.
+    pub current: Option<&'a CompiledEq>,
+}
+
+impl<'a> EqControls<'a> {
+    /// No EQ.
+    pub const fn none() -> Self {
+        Self { current: None }
+    }
+
+    /// Runs `chain` (or nothing for `None`) for the whole dispatch.
+    pub const fn current(chain: Option<&'a CompiledEq>) -> Self {
+        Self { current: chain }
+    }
+}
+
+/// How far the input stage delays an input frame, in cascade-input-rate samples (the rate the EQ runs
+/// at, [`PipelineTopology::intermediate_rate`](crate::PipelineTopology)).
+///
+/// Convention: input frame `n`, counted at the input stage's input rate `f_in` (DSD bits for raw DSD,
+/// PCM frames otherwise) from the last full `reset`, reaches the EQ site at sample
+/// `n * f_eq / f_in + delay`, counted from the first sample the input stage produced since that reset
+/// (the sum of the `process_input_*` return values). The value is the group delay of the input-stage
+/// filters: they are all symmetric FIRs, so it is also where an impulse's response peaks. It may be
+/// fractional (a decimation stage centres its output between two input samples, a rational SRC places
+/// its outputs between input samples). The cascade phase setting does not apply to the input stage
+/// (decimation is always linear phase, the SRC prototype is symmetric), so it does not change the
+/// delay.
+///
+/// Zero when there is no input stage. Under ASRC ([`InputResampling::Adaptive`]) the delay varies with
+/// the accumulated drift correction and is out of scope: the value is then the delay at the nominal
+/// ratio before any correction, not a placement guarantee.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InputStageDelay {
+    /// Delay of PCM input (`process_input_pcm*`): PCM decimation, then SRC.
+    pub pcm: f64,
+    /// Delay of raw DSD input (`process_input_dsd*`): DSD decimation, PCM decimation, then SRC;
+    /// `None` when the stage does not decode DSD.
+    pub dsd: Option<f64>,
+}
+
+impl InputStageDelay {
+    /// No input stage.
+    pub const ZERO: Self = Self {
+        pcm: 0.0,
+        dsd: None,
+    };
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -241,6 +304,37 @@ impl InputProcessor {
         self.dsd_residue.clear();
         if let Some(resampler) = self.resampler.as_mut() {
             resampler.reset();
+        }
+    }
+
+    /// [`InputStageDelay`] of the filters this processor runs. Each FIR centres its output `j` on
+    /// input `j * divider - group_delay` (decimation) or `(j * in / out) - group_delay` (SRC), so the
+    /// delays add up in baseband samples (the SRC's input rate) and then scale by `out / in`.
+    pub(super) fn delay(&self) -> InputStageDelay {
+        let pcm_divider = self
+            .pcm_decimator
+            .as_ref()
+            .map_or(1, ChannelDecimatorPool::divider) as f64;
+        let pcm = self
+            .pcm_decimator
+            .as_ref()
+            .map_or(0, ChannelDecimatorPool::group_delay_input_samples) as f64
+            / pcm_divider;
+        let dsd = self.dsd_decimator.as_ref().map(|decoder| {
+            decoder.total_group_delay_input_samples() as f64
+                / (decoder.rate_divider() as f64 * pcm_divider)
+                + pcm
+        });
+        // Built with no drift applied, so the ratio is the nominal one.
+        let through_src = |baseband: f64| match &self.resampler {
+            Some(src) => {
+                (baseband + src.group_delay_input_samples() as f64) / src.input_per_output_ratio()
+            }
+            None => baseband,
+        };
+        InputStageDelay {
+            pcm: through_src(pcm),
+            dsd: dsd.map(through_src),
         }
     }
 

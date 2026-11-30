@@ -429,3 +429,66 @@ fn test_dsp_session_keeps_workers_across_streams_and_rates() {
     // Two channel workers, spawned once for three streams.
     assert_eq!(started.load(Ordering::SeqCst), 2);
 }
+
+/// The live pipeline compiles the configured EQ at prepare, for its running rate and the resolved
+/// `input.channel_positions` (a filter follows the label), and streams with it.
+#[test]
+fn live_pipeline_compiles_the_eq_for_the_running_rate_and_positions() {
+    use audigma_settings::{EqConfig, EqFilterConfig, EqPreset};
+    let mut settings = Settings::default_offline(OutputContainer::Raw);
+    settings.input.as_mut().unwrap().channel_positions = Some(vec!["FR".into(), "FL".into()]);
+    settings.eq = Some(EqConfig {
+        enabled: None,
+        primary: Some("left".into()),
+        overlay: None,
+        presets: [(
+            "left".to_string(),
+            EqPreset {
+                description: None,
+                filters: vec![EqFilterConfig {
+                    filter_type: audigma_dsp::EqFilterType::LowShelf,
+                    freq_hz: 100.0,
+                    gain_db: Some(4.0),
+                    q: None,
+                    channels: Some(vec!["FL".into()]),
+                }],
+            },
+        )]
+        .into(),
+    });
+    settings.validate().unwrap();
+
+    for rate in [PcmRateHz::PCM_44100, PcmRateHz::PCM_96000] {
+        let pipeline = LivePipeline::prepare(settings.clone(), rate).unwrap();
+        let chain = pipeline.eq().unwrap();
+        assert_eq!(chain.rate(), pipeline.intermediate_rate());
+        // Channel 1 is FL.
+        assert!(chain.chain(0).sections().is_empty());
+        assert_eq!(chain.chain(1).sections().len(), 1);
+        assert!((chain.preamp_db() + 4.0).abs() < 0.1);
+    }
+
+    let input_rate = PcmRateHz::PCM_44100;
+    let pipeline = LivePipeline::prepare(settings, input_rate).unwrap();
+    let frames = 44100;
+    let info = AudioStreamInfo::new_pcm(input_rate, 2, Some(frames as u64), Some(32));
+    let mut mock_in = MockAudioInput::new(info, vec![0.1; frames], vec![0.1; frames], false);
+    let mut mock_out = TestOutputSink::default();
+    let control = DaemonControlHandle::new(
+        44100,
+        DaemonOutputFormat::Dsd,
+        11289600,
+        "linear, apodization off",
+        0.0,
+    );
+    let ctrl_thread = control.clone();
+    let handle = std::thread::spawn(move || {
+        let result = pipeline.run_streaming(&mut mock_in, &mut mock_out, ctrl_thread);
+        (result, mock_out.bytes.len())
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    control.stop();
+    let (result, written) = handle.join().expect("Thread join");
+    assert_eq!(result.unwrap(), audigma_engine::StreamExitReason::Stopped);
+    assert!(written > 0);
+}

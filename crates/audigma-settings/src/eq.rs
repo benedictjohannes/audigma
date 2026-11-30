@@ -212,7 +212,7 @@ fn unknown_channel<S: AsRef<str>>(token: &str, positions: &[S]) -> String {
     )
 }
 
-/// The EQ a configuration runs at one running rate (`audigma config explain`).
+/// The EQ a configuration runs at one running rate (`audigma config explain`, the offline report).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EqExplain {
     /// The rate the chain runs at: the cascade input rate.
@@ -224,7 +224,7 @@ pub struct EqExplain {
     pub overlay: Option<String>,
     /// [`CompiledEq::peak_gain_db`].
     pub peak_gain_db: f64,
-    /// The auto-preamp ([`PreampMode::Auto`]).
+    /// [`CompiledEq::preamp_db`]: the auto-preamp ([`PreampMode::Auto`]) on every config path.
     pub preamp_db: f64,
     /// One warning per realised filter whose `freq_hz` is clamped to
     /// [`EQ_FC_CLAMP_FRACTION`] × the running rate, keyed by the filter's `freq_hz` path.
@@ -297,6 +297,47 @@ impl Settings {
         })
     }
 
+    /// Points `slot` at `preset`; `None` writes [`EQ_SLOT_OFF`], so the slot is off and a saved
+    /// file says so (D10). Nothing is validated here: [`Self::check_eq`] does it without a rate.
+    /// The offline `--eq` / `--eq-overlay` overrides go through this.
+    pub fn set_eq_slot(&mut self, slot: EqSlot, preset: Option<String>) {
+        let eq = self.eq.get_or_insert_with(EqConfig::default);
+        let value = Some(preset.unwrap_or_else(|| EQ_SLOT_OFF.to_string()));
+        match slot {
+            EqSlot::Primary => eq.primary = value,
+            EqSlot::Overlay => eq.overlay = value,
+        }
+    }
+
+    /// Refuses, without a running rate and without designing a filter, what
+    /// [`Self::compile_eq`] over `channel_positions` would refuse about the slots: an unknown
+    /// preset in either slot (checked even with `enabled = false`, as loading does), and, when
+    /// the EQ is enabled, a selected preset with a `channels` token that is not in
+    /// `channel_positions`. Filter values are not rechecked: loading validated every preset.
+    pub fn check_eq<S: AsRef<str>>(&self, channel_positions: &[S]) -> Result<(), SettingsError> {
+        let eq = self.eq_config();
+        let selected = [eq.selected(EqSlot::Primary)?, eq.selected(EqSlot::Overlay)?];
+        if !eq.enabled() {
+            return Ok(());
+        }
+        for (name, preset) in selected.into_iter().flatten() {
+            for (index, filter) in preset.filters.iter().enumerate() {
+                if let Some(token) = filter
+                    .channels
+                    .iter()
+                    .flatten()
+                    .find(|t| !channel_positions.iter().any(|p| p.as_ref() == t.as_str()))
+                {
+                    return Err(SettingsError::invalid(
+                        format!("eq.presets.{name}.filters[{index}].channels"),
+                        unknown_channel(token, channel_positions),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The EQ this configuration runs at `running_rate` with the auto-preamp, over
     /// `input.channel_positions`. `Ok(None)` when there is no chain ([`Self::compile_eq`]).
     pub fn explain_eq(&self, running_rate: PcmRateHz) -> Result<Option<EqExplain>, SettingsError> {
@@ -305,9 +346,16 @@ impl Settings {
             .clone()
             .unwrap_or_default()
             .resolved_channel_positions();
-        let Some(chain) = self.compile_eq(&positions, running_rate, PreampMode::Auto)? else {
-            return Ok(None);
-        };
+        Ok(self
+            .compile_eq(&positions, running_rate, PreampMode::Auto)?
+            .map(|chain| self.describe_eq(&chain)))
+    }
+
+    /// Describes `chain`, compiled from this configuration by [`Self::compile_eq`] (for any channel
+    /// positions and preamp mode): the presets it runs, its peak and preamp, and the filters
+    /// clamped at its rate.
+    pub fn describe_eq(&self, chain: &CompiledEq) -> EqExplain {
+        let running_rate = chain.rate();
         let eq = self.eq_config();
         let primary = eq.slot(EqSlot::Primary);
         let overlay = eq.slot(EqSlot::Overlay).filter(|_| chain.overlay_active());
@@ -328,14 +376,14 @@ impl Settings {
                 });
             }
         }
-        Ok(Some(EqExplain {
+        EqExplain {
             running_rate,
             primary: primary.map(str::to_string),
             overlay: overlay.map(str::to_string),
             peak_gain_db: chain.peak_gain_db(),
             preamp_db: chain.preamp_db(),
             clamped,
-        }))
+        }
     }
 }
 
@@ -449,6 +497,40 @@ channels = ["FL"]
             error_path("[eq]\nenabled = false\nprimary = \"nope\"\n"),
             "eq.primary"
         );
+    }
+
+    #[test]
+    fn check_eq_refuses_what_compile_would_without_a_rate() {
+        // A 5.1 input accepts an `FC` token at load; an FL/FR run (offline) does not.
+        let surround = "[input]\nchannels = 6\n";
+        let fc =
+            "[[eq.presets.center.filters]]\ntype = \"notch\"\nfreq_hz = 50\nchannels = [\"FC\"]\n";
+        let mut s = parse(&format!("{surround}{HD650}{fc}")).unwrap();
+        let stereo = ["FL", "FR"];
+        s.check_eq(&stereo).unwrap();
+
+        s.set_eq_slot(EqSlot::Primary, Some("hd650".into()));
+        s.check_eq(&stereo).unwrap();
+        s.set_eq_slot(EqSlot::Overlay, Some("center".into()));
+        let e = s.check_eq(&stereo).unwrap_err();
+        assert_eq!(e.path(), Some("eq.presets.center.filters[0].channels"));
+        // The same refusal as the compile, which needs a rate.
+        let compiled = s
+            .compile_eq(&stereo, PcmRateHz::PCM_44100, PreampMode::Auto)
+            .unwrap_err();
+        assert_eq!(compiled.path(), e.path());
+
+        s.set_eq_slot(EqSlot::Overlay, None);
+        assert_eq!(s.eq_config().overlay.as_deref(), Some(EQ_SLOT_OFF));
+        s.check_eq(&stereo).unwrap();
+
+        s.set_eq_slot(EqSlot::Primary, Some("nope".into()));
+        assert_eq!(s.check_eq(&stereo).unwrap_err().path(), Some("eq.primary"));
+        // Unknown names are refused while bypassed too; tokens only matter when a chain runs.
+        s.eq.as_mut().unwrap().enabled = Some(false);
+        assert_eq!(s.check_eq(&stereo).unwrap_err().path(), Some("eq.primary"));
+        s.set_eq_slot(EqSlot::Primary, Some("center".into()));
+        s.check_eq(&stereo).unwrap();
     }
 
     #[test]

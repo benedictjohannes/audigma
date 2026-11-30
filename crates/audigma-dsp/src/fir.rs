@@ -1678,6 +1678,18 @@ impl PolyphaseResampler {
         self.taps
     }
 
+    /// Group delay in input samples: `taps / 2 + 1`, the same for every phase row.
+    ///
+    /// The prototype is symmetric, so this is also the position of its impulse-response peak. An output
+    /// computed after `m` inputs at fractional position `phi` lies at input time `m - 1 - taps / 2 + phi`
+    /// (the newest of the `taps` inputs is `m - 1`), while the conversion places it at `m + phi`. In
+    /// rational mode an input at index `n` therefore lands at output position
+    /// `(n + group_delay_input_samples()) * out_rate / in_rate`. In ASRC mode the position additionally
+    /// moves with the accumulated drift correction.
+    pub fn group_delay_input_samples(&self) -> usize {
+        self.taps / 2 + 1
+    }
+
     /// Band-limit scale `min(1, out/in)` of the prototype.
     pub fn band_limit_scale(&self) -> f64 {
         self.scale

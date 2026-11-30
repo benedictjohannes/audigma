@@ -5,13 +5,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use audigma_dsp::PcmRateHz;
 use audigma_dsp::{
-    AppliedApodization, DitherType, DsdBitRateHz, FilterPhase, ModulatorNtf, OverloadPolicy,
+    AppliedApodization, CompiledEq, DitherType, DsdBitRateHz, EqFilter, EqFilterType, FilterPhase,
+    ModulatorNtf, OverloadPolicy, PreampMode,
 };
 use audigma_engine::GainRamp;
 use audigma_engine::lifecycle::FrameGain;
 use audigma_engine::traits::DsdDecodeConfig;
 use audigma_engine::worker::{ChannelWorkerPool, TargetDsdConfig};
-use audigma_engine::worker::{InputDspConfig, InputResampling, InputTileControls};
+use audigma_engine::worker::{EqControls, InputDspConfig, InputResampling, InputTileControls};
 
 struct CountingAllocator;
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -128,6 +129,22 @@ fn check_input_dsp_allocations() {
         let pcm = [0.1; 2048];
         let overload = [5.0; 2048];
         let gains = [FrameGain::Preserve; 512];
+        // Two chains (distinct ids) so the steady state also switches chains; built before
+        // accounting, as a caller compiles off the real-time thread.
+        let chain = || {
+            let mut peak = EqFilter::new(EqFilterType::Peaking, 1_000.0);
+            peak.gain_db = Some(6.0);
+            CompiledEq::compile(
+                &[peak],
+                None,
+                &["FL", "FR"],
+                PcmRateHz::PCM_48000,
+                PreampMode::Auto,
+            )
+            .unwrap()
+        };
+        let (first, second) = (chain(), chain());
+        let eq = |n: usize| EqControls::current([first.as_ref(), None, second.as_ref()][n % 3]);
         for _ in 0..5 {
             let frames = pool.dsd_baseband_frames(dsd.len()).unwrap();
             pool.process_input_dsd(
@@ -136,13 +153,14 @@ fn check_input_dsp_allocations() {
                     frame_gains: &gains[..frames],
                     gain: GainRamp::constant(1.0),
                     drift_ppm: 0.0,
+                    eq: eq(0),
                 },
             )
             .unwrap();
         }
         ALLOCATIONS.store(0, Ordering::Relaxed);
         ENABLED.store(true, Ordering::Relaxed);
-        for bytes in [0, 1, 7, 31, 2047, 4096] {
+        for (n, bytes) in [0, 1, 7, 31, 2047, 4096].into_iter().enumerate() {
             let frames = pool.dsd_baseband_frames(bytes).unwrap();
             pool.process_input_dsd(
                 &[&dsd[..bytes], &dsd[..bytes]],
@@ -150,11 +168,12 @@ fn check_input_dsp_allocations() {
                     frame_gains: &gains[..frames],
                     gain: GainRamp::constant(1.0),
                     drift_ppm: -500.0,
+                    eq: eq(n),
                 },
             )
             .unwrap();
         }
-        for input_frames in [0, 1, 3, 255, 2048] {
+        for (n, input_frames) in [0, 1, 3, 255, 2048].into_iter().enumerate() {
             let frames = pool.pcm_baseband_frames(input_frames).unwrap();
             pool.process_input_pcm(
                 &[&pcm[..input_frames], &pcm[..input_frames]],
@@ -162,6 +181,7 @@ fn check_input_dsp_allocations() {
                     frame_gains: &gains[..frames],
                     gain: GainRamp::constant(1.0),
                     drift_ppm: 500.0,
+                    eq: eq(n),
                 },
             )
             .unwrap();
@@ -173,6 +193,7 @@ fn check_input_dsp_allocations() {
                 frame_gains: &gains[..frames],
                 gain: GainRamp::constant(1.0),
                 drift_ppm: 0.0,
+                eq: eq(2),
             },
         )
         .unwrap();

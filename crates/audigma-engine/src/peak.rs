@@ -1,15 +1,17 @@
 //! Two-pass true inter-sample peak analysis (`Design.md §4.4`).
 //!
-//! Because the PCM polyphase SRC and 2^K half-band FIR interpolation cascade are Linear and
-//! Time-Invariant (LTI), scaling pre-SRC input by gain G scales reconstructed peaks entering
-//! the modulator by exactly G.
+//! Because the PCM polyphase SRC, the parametric EQ and the 2^K half-band FIR interpolation
+//! cascade are Linear and Time-Invariant (LTI), scaling pre-SRC input by gain G scales
+//! reconstructed peaks entering the modulator by exactly G.
 //!
-//! Pass 1 evaluates only the LTI interpolation cascade to measure the true inter-sample peak
-//! `P` in dBFS, solving `gain_db = min(configured_gain_db, L - M - P)` per Design.md §4.4.
+//! Pass 1 evaluates only the LTI interpolation cascade (after the EQ, so its boost and preamp
+//! are part of the measurement) to measure the true inter-sample peak `P` in dBFS, solving
+//! `gain_db = min(configured_gain_db, L - M - P)` per Design.md §4.4.
 
 use crate::offline_feed::InputFeeder;
 use crate::processor::TileProcessor;
 use crate::traits::{AudioInput, EngineError};
+use audigma_dsp::CompiledEq;
 use audigma_dsp::config::DspConfiguration;
 
 /// Peak analysis measurement result from Pass 1.
@@ -29,13 +31,15 @@ pub struct Pass1PeakResult {
 
 /// Measures the true inter-sample peak across the LTI interpolation cascade.
 ///
-/// Runs the processor's own input stage (decimation, SRC) at unity gain and stops after the
-/// cascade, before any modulator. The processor must be configured with an input stage
-/// (`TileProcessor::new_with_input`); `raw_dsd` selects raw DSD reads when that stage decodes DSD. It is reset afterwards and `input` is rewound.
+/// Runs the processor's own input stage (decimation, SRC) at unity gain, then `eq` (the chain pass 2
+/// runs, so the measured peak includes it), and stops after the cascade, before any modulator. The
+/// processor must be configured with an input stage (`TileProcessor::new_with_input`); `raw_dsd`
+/// selects raw DSD reads when that stage decodes DSD. It is reset afterwards and `input` is rewound.
 pub fn measure_true_peak_pass1(
     input: &mut dyn AudioInput,
     processor: &mut TileProcessor,
     raw_dsd: bool,
+    eq: Option<&CompiledEq>,
     dsp_config: &DspConfiguration,
 ) -> Result<Pass1PeakResult, EngineError> {
     if !input.can_rewind() {
@@ -43,7 +47,7 @@ pub fn measure_true_peak_pass1(
     }
 
     let mult = processor.rate_multiplier();
-    let mut feeder = InputFeeder::new(processor, raw_dsd);
+    let mut feeder = InputFeeder::new(processor, raw_dsd, eq);
     let mut max_peak = 0.0f64;
     let mut total_frames = 0u64;
 

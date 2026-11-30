@@ -47,7 +47,7 @@ pub use live_pipeline::{
     ConfigState, ConfigStatus, DaemonControlHandle, DaemonOutputFormat, DaemonState,
     DaemonTelemetry, DaemonVolumeMode, DspSession, LivePipeline, PauseReason, StreamExitReason,
 };
-pub use offline_pipeline::{OfflinePipeline, OfflineReport};
+pub use offline_pipeline::{OFFLINE_CHANNEL_POSITIONS, OfflinePipeline, OfflineReport};
 pub use peak::{Pass1PeakResult, measure_true_peak_pass1};
 pub use pipeline_topology::PipelineTopology;
 pub use processor::TileProcessor;
@@ -60,6 +60,6 @@ pub use traits::{
 };
 pub use transport::{pack_and_write_stereo_dsd, write_output_all};
 pub use worker::{
-    ChannelWorkerPool, InputDspConfig, InputResampling, InputTileControls, TargetDsdConfig,
-    ThreadInitHook, WaitFn, Waiter, WakeFn, WorkerSetup,
+    ChannelWorkerPool, EqControls, InputDspConfig, InputResampling, InputStageDelay,
+    InputTileControls, TargetDsdConfig, ThreadInitHook, WaitFn, Waiter, WakeFn, WorkerSetup,
 };

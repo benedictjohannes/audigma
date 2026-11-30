@@ -1,19 +1,21 @@
 //! Coordinator-side feeding for offline conversion.
 //!
 //! Offline reuses the live worker input stage (`process_input_pcm` / `process_input_dsd`):
-//! DSD decoding, PCM decimation, the constant pre-modulator gain and rational SRC all run
-//! inside the channel workers, exactly as in the live loop. The feeder only reads stereo
+//! DSD decoding, PCM decimation, the constant pre-modulator gain, rational SRC and the EQ all
+//! run inside the channel workers, exactly as in the live loop. The feeder only reads stereo
 //! blocks from the input and dispatches them with a constant [`FrameGain::Preserve`]
-//! envelope (no lifecycle ramps offline).
+//! envelope (no lifecycle ramps offline) and the same EQ chain in every block (no fades
+//! offline).
 
 use crate::gain_slew::GainRamp;
 use crate::lifecycle::FrameGain;
 use crate::processor::TileProcessor;
 use crate::traits::{AudioInput, EngineError};
-use crate::worker::InputTileControls;
+use crate::worker::{EqControls, InputTileControls};
+use audigma_dsp::CompiledEq;
 
-/// Reusable stereo input buffers plus the constant frame-gain envelope.
-pub(crate) struct InputFeeder {
+/// Reusable stereo input buffers plus the constant frame-gain envelope and EQ chain.
+pub(crate) struct InputFeeder<'e> {
     left: Vec<f64>,
     right: Vec<f64>,
     dsd_left: Vec<u8>,
@@ -24,12 +26,18 @@ pub(crate) struct InputFeeder {
     /// PCM frames.
     pending: usize,
     raw_dsd: bool,
+    eq: Option<&'e CompiledEq>,
 }
 
-impl InputFeeder {
+impl<'e> InputFeeder<'e> {
     /// `raw_dsd`: read raw DSD bytes (`read_dsd_bytes`) instead of decoded PCM. The
-    /// processor must have been built with a matching `InputDspConfig::dsd`.
-    pub(crate) fn new(processor: &TileProcessor, raw_dsd: bool) -> Self {
+    /// processor must have been built with a matching `InputDspConfig::dsd`. `eq` runs in
+    /// every block, including the silence flush.
+    pub(crate) fn new(
+        processor: &TileProcessor,
+        raw_dsd: bool,
+        eq: Option<&'e CompiledEq>,
+    ) -> Self {
         let capacity = processor.input_frame_capacity();
         let dsd_capacity = if raw_dsd {
             processor.input_dsd_byte_capacity()
@@ -46,6 +54,7 @@ impl InputFeeder {
             gains: vec![FrameGain::Preserve; processor.tile_baseband_frames()],
             pending: 0,
             raw_dsd,
+            eq,
         }
     }
 
@@ -140,6 +149,7 @@ impl InputFeeder {
             frame_gains: &self.gains[..baseband],
             gain: GainRamp::constant(linear_gain),
             drift_ppm: 0.0,
+            eq: EqControls::current(self.eq),
         }
     }
 }
