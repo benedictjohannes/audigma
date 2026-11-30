@@ -682,29 +682,56 @@ pub fn runnable(settings: &Settings, instance: &Instance) -> Settings {
 
 /// A writer draft holding `desired`, with every key touched whose value differs from the file
 /// (all keys when there is no readable file), so the writer changes exactly those and keeps
-/// every other line as written.
+/// every other line as written. A table-valued key (`eq.presets`) is compared and touched per
+/// entry, so a save leaves the presets that did not change as written.
 fn draft_for(desired: &Settings, on_disk: Option<&str>) -> Result<Draft, toml::ser::Error> {
     let mut draft = Draft::new(desired.clone());
     let want = toml::Table::try_from(desired)?;
     let have = on_disk.and_then(|t| toml::from_str::<toml::Table>(t).ok());
     for (key, _) in Settings::apply_tiers() {
-        let differs = match &have {
-            Some(have) => !same_value(lookup(have, key), lookup(&want, key)),
-            None => lookup(&want, key).is_some(),
+        let want_value = lookup(&want, key);
+        let Some(have) = &have else {
+            if want_value.is_some() {
+                draft.touch(key);
+            }
+            continue;
         };
-        if differs {
-            draft.touch(key);
+        let have_value = lookup(have, key);
+        match (
+            have_value.and_then(toml::Value::as_table),
+            want_value.and_then(toml::Value::as_table),
+        ) {
+            (Some(have_entries), Some(want_entries)) => {
+                let names: std::collections::BTreeSet<&String> =
+                    have_entries.keys().chain(want_entries.keys()).collect();
+                for name in names {
+                    if !same_value(have_entries.get(name), want_entries.get(name)) {
+                        draft.touch(&format!("{key}.{name}"));
+                    }
+                }
+            }
+            _ => {
+                if !same_value(have_value, want_value) {
+                    draft.touch(key);
+                }
+            }
         }
     }
     Ok(draft)
 }
 
-/// Value equality where an integer equals the same float: a file's `preamp_db = 0` is the
-/// settings' `0.0`.
+/// Value equality where an integer equals the same float, at any depth: a file's
+/// `preamp_db = 0` is the settings' `0.0`, and so is a preset filter's `freq_hz = 400`.
 fn same_value(a: Option<&toml::Value>, b: Option<&toml::Value>) -> bool {
-    use toml::Value::{Float, Integer};
+    use toml::Value::{Array, Float, Integer, Table};
     match (a, b) {
         (Some(Integer(i)), Some(Float(f))) | (Some(Float(f)), Some(Integer(i))) => *i as f64 == *f,
+        (Some(Table(x)), Some(Table(y))) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| same_value(Some(v), y.get(k)))
+        }
+        (Some(Array(x)), Some(Array(y))) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(v, w)| same_value(Some(v), Some(w)))
+        }
         (a, b) => a == b,
     }
 }

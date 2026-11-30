@@ -540,3 +540,33 @@ fn an_overlay_equal_to_the_primary_is_inactive() {
     set_eq(&f, EqSlot::Overlay, Some("b")).unwrap();
     assert!(status(&f).eq.unwrap().overlay_active);
 }
+
+/// Hand-written presets (integers, a comment, a preset with no header of its own) keep their
+/// bytes when a save writes a slot or another preset.
+#[test]
+fn save_leaves_unchanged_presets_as_written() {
+    let f = fixture("seteq-save-presets");
+    wait_running(&f);
+    let presets = "[eq.presets.a]\ndescription = \"Alpha\"\n# a hand comment\n\
+                   [[eq.presets.a.filters]]\ntype = \"low-shelf\"\nfreq_hz = 400\ngain_db = -12\n\n\
+                   [[eq.presets.b.filters]]\ntype = \"high-shelf\"\nfreq_hz = 6000\ngain_db = -12\n";
+    apply_file(&f, &format!("\n[eq]\nenabled = true\n\n{presets}"), false).unwrap();
+
+    set_eq(&f, EqSlot::Primary, Some("a")).unwrap();
+    save(&f, false).unwrap();
+    let text = std::fs::read_to_string(&f.path).unwrap();
+    assert!(text.contains("primary = \"a\""), "{text}");
+    assert!(text.contains(presets), "presets rewritten:\n{text}");
+
+    // Editing one preset rewrites that preset only.
+    let edited = text.replace(
+        "freq_hz = 6000\ngain_db = -12",
+        "freq_hz = 6000\ngain_db = -6",
+    );
+    apply_doc(&f, &edited, get(&f).revision).unwrap();
+    save(&f, false).unwrap();
+    let text = std::fs::read_to_string(&f.path).unwrap();
+    let preset_a = &presets[..presets.find("[[eq.presets.b").unwrap()];
+    assert!(text.contains(preset_a), "preset a rewritten:\n{text}");
+    assert!(text.contains("gain_db = -6"), "{text}");
+}
