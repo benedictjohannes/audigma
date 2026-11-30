@@ -8,9 +8,9 @@ use audigma_engine::{DaemonControlHandle, DaemonState, DaemonVolumeMode};
 use audigma_settings::SystrayMode;
 use ksni::Orientation;
 use ksni::blocking::{Handle, TrayMethods};
-use ksni::menu::{MenuItem, StandardItem};
+use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 
-use super::model::{MenuEntry, ScrollAccumulator, TrayModel, step_percent};
+use super::model::{EqMenu, MenuEntry, ScrollAccumulator, TrayAction, TrayModel, step_percent};
 use super::{REFRESH_INTERVAL, TrayContext, perform};
 use crate::live_config::DaemonConfig;
 
@@ -21,6 +21,8 @@ struct DaemonTray {
     ctx: TrayContext,
     /// Whether the config file changed on disk; refreshed each time the menu opens.
     file_changed: bool,
+    /// EQ presets and selection; refreshed each time the menu opens.
+    eq: EqMenu,
     /// False while no StatusNotifierWatcher (tray host) is reachable.
     host_available: Arc<AtomicBool>,
     scroll: ScrollAccumulator,
@@ -103,39 +105,95 @@ impl ksni::Tray for DaemonTray {
     fn menu_about_to_show(&mut self) {
         // A small file read, so it is cheap enough for the tray's executor.
         self.file_changed = self.ctx.config.file_changed_on_disk();
+        self.eq = EqMenu::from_settings(&self.ctx.config.effective());
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        self.model
-            .menu(self.file_changed)
-            .into_iter()
-            .map(|entry| match entry {
-                MenuEntry::Status(text) => StandardItem {
-                    label: text,
-                    enabled: false,
-                    ..Default::default()
-                }
-                .into(),
-                MenuEntry::Separator => MenuItem::Separator,
-                MenuEntry::Action {
-                    label,
-                    action,
-                    enabled,
-                } => StandardItem {
-                    label: label.to_string(),
-                    enabled,
-                    activate: Box::new(move |tray: &mut Self| {
-                        // pause/resume and the editor start block for up to seconds: never
-                        // on the tray's thread.
-                        let ctx = tray.ctx.clone();
-                        std::thread::spawn(move || perform(&ctx, action));
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            })
-            .collect()
+        menu_items(self.model.menu(self.file_changed, &self.eq))
     }
+}
+
+/// The D-Bus menu treats `_` as an access-key marker and `__` as a literal underscore, so every
+/// label shown as written passes through here.
+fn menu_label(text: &str) -> String {
+    text.replace('_', "__")
+}
+
+/// Runs `action` off the tray's thread: pause/resume and the editor start block for up to
+/// seconds.
+fn spawn_action(tray: &DaemonTray, action: TrayAction) {
+    let ctx = tray.ctx.clone();
+    std::thread::spawn(move || perform(&ctx, action));
+}
+
+fn menu_items(entries: Vec<MenuEntry>) -> Vec<MenuItem<DaemonTray>> {
+    entries
+        .into_iter()
+        .map(|entry| match entry {
+            MenuEntry::Status(text) => StandardItem {
+                label: menu_label(&text),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
+            MenuEntry::Separator => MenuItem::Separator,
+            MenuEntry::Action {
+                label,
+                action,
+                enabled,
+            } => StandardItem {
+                label: menu_label(&label),
+                enabled,
+                activate: Box::new(move |tray: &mut DaemonTray| {
+                    spawn_action(tray, action.clone());
+                }),
+                ..Default::default()
+            }
+            .into(),
+            MenuEntry::SubMenu {
+                label,
+                entries,
+                enabled,
+            } => SubMenu {
+                label: menu_label(&label),
+                enabled,
+                submenu: menu_items(entries),
+                ..Default::default()
+            }
+            .into(),
+            MenuEntry::Radio {
+                options,
+                selected,
+                enabled,
+            } => {
+                let items = options
+                    .iter()
+                    .map(|option| RadioItem {
+                        label: menu_label(&option.label),
+                        enabled,
+                        ..Default::default()
+                    })
+                    .collect();
+                let actions: Vec<TrayAction> =
+                    options.into_iter().map(|option| option.action).collect();
+                RadioGroup {
+                    selected,
+                    select: Box::new(move |tray: &mut DaemonTray, index: usize| {
+                        let Some(action) = actions.get(index) else {
+                            return;
+                        };
+                        // Show the choice at once; the menu is redrawn when this returns.
+                        if let TrayAction::SetEq { slot, preset } = action {
+                            tray.eq.select(*slot, preset.clone());
+                        }
+                        spawn_action(tray, action.clone());
+                    }),
+                    options: items,
+                }
+                .into()
+            }
+        })
+        .collect()
 }
 
 /// A registered tray plus the thread that pushes model changes to it.
@@ -162,6 +220,7 @@ impl LinuxTray {
             model,
             control: control.clone(),
             file_changed: false,
+            eq: EqMenu::from_settings(&config.effective()),
             ctx: TrayContext {
                 control: control.clone(),
                 config: Arc::clone(config),
@@ -240,5 +299,16 @@ impl Drop for LinuxTray {
             let _ = t.join();
         }
         self.handle.shutdown().wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::menu_label;
+
+    #[test]
+    fn menu_label_doubles_underscores() {
+        assert_eq!(menu_label("hd_650 a__b"), "hd__650 a____b");
+        assert_eq!(menu_label("plain"), "plain");
     }
 }

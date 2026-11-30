@@ -40,7 +40,7 @@ pub(crate) struct TrayContext {
 /// Runs a menu action. Called on a worker thread, never on the tray's own.
 pub(crate) fn perform(ctx: &TrayContext, action: TrayAction) {
     let control = &ctx.control;
-    let result = match action {
+    let result = match &action {
         TrayAction::Pause => control.pause_and_wait(ACTION_TIMEOUT),
         TrayAction::Resume => control.resume_and_wait(ACTION_TIMEOUT),
         TrayAction::Mute => {
@@ -63,6 +63,11 @@ pub(crate) fn perform(ctx: &TrayContext, action: TrayAction) {
         }
         TrayAction::SaveConfig => save(ctx, false),
         TrayAction::OverwriteConfig => save(ctx, true),
+        TrayAction::SetEq { slot, preset } => ctx
+            .config
+            .set_eq(*slot, preset.clone())
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
         TrayAction::ReloadConfig => ctx
             .config
             .apply(crate::live_config::ApplySource::File, false)

@@ -1,11 +1,12 @@
 //! Platform-neutral tray model: what the tray shows and offers, independent of the host
 //! protocol (`Design.md` §7 `[runtime] systray`).
 
-use audigma_dsp::DsdBitRateHz;
+use audigma_dsp::{DsdBitRateHz, EqSlot};
 use audigma_engine::{ConfigState, DaemonOutputFormat, DaemonState, DaemonTelemetry, PauseReason};
+use audigma_settings::Settings;
 
 /// An action the user can trigger from the tray menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     Pause,
     Resume,
@@ -20,6 +21,11 @@ pub enum TrayAction {
     OverwriteConfig,
     /// Apply the config file that changed on disk, replacing the running configuration.
     ReloadConfig,
+    /// Select a preset for an EQ slot (`None`: off); applied live, not saved.
+    SetEq {
+        slot: EqSlot,
+        preset: Option<String>,
+    },
 }
 
 /// One entry of the neutral tray menu.
@@ -29,10 +35,115 @@ pub enum MenuEntry {
     Status(String),
     Separator,
     Action {
-        label: &'static str,
+        label: String,
         action: TrayAction,
         enabled: bool,
     },
+    /// A nested menu.
+    SubMenu {
+        label: String,
+        entries: Vec<MenuEntry>,
+        enabled: bool,
+    },
+    /// Mutually exclusive choices; `selected` indexes `options`.
+    Radio {
+        options: Vec<RadioOption>,
+        selected: usize,
+        enabled: bool,
+    },
+}
+
+/// One choice of a [`MenuEntry::Radio`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadioOption {
+    pub label: String,
+    pub action: TrayAction,
+}
+
+/// The EQ presets and selection the tray offers, read from the running configuration when the
+/// menu opens.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EqMenu {
+    pub enabled: bool,
+    /// `(name, label)` in name order; the label is the description when set, else the name.
+    pub presets: Vec<(String, String)>,
+    pub primary: Option<String>,
+    pub overlay: Option<String>,
+}
+
+impl EqMenu {
+    pub fn from_settings(settings: &Settings) -> Self {
+        let eq = settings.eq_config();
+        Self {
+            enabled: eq.enabled(),
+            presets: eq
+                .presets
+                .iter()
+                .map(|(name, preset)| {
+                    let label = preset.description.as_deref().unwrap_or(name);
+                    (name.clone(), label.to_string())
+                })
+                .collect(),
+            primary: eq.slot(EqSlot::Primary).map(str::to_string),
+            overlay: eq.slot(EqSlot::Overlay).map(str::to_string),
+        }
+    }
+
+    /// Records a choice made in the menu before the daemon applied it, so the radio shows it at once.
+    pub fn select(&mut self, slot: EqSlot, preset: Option<String>) {
+        match slot {
+            EqSlot::Primary => self.primary = preset,
+            EqSlot::Overlay => self.overlay = preset,
+        }
+    }
+
+    fn selected(&self, slot: EqSlot) -> Option<&str> {
+        match slot {
+            EqSlot::Primary => self.primary.as_deref(),
+            EqSlot::Overlay => self.overlay.as_deref(),
+        }
+    }
+
+    /// The submenu for `slot`: one radio of `Off` and every preset.
+    fn submenu(&self, slot: EqSlot, enabled: bool) -> MenuEntry {
+        let choice = |preset: Option<String>| TrayAction::SetEq { slot, preset };
+        let mut options = vec![RadioOption {
+            label: "Off".into(),
+            action: choice(None),
+        }];
+        options.extend(self.presets.iter().map(|(name, label)| RadioOption {
+            label: label.clone(),
+            action: choice(Some(name.clone())),
+        }));
+        // A name that is not a listed preset cannot happen after validation: show `Off`.
+        let index = self
+            .selected(slot)
+            .and_then(|name| self.presets.iter().position(|(n, _)| n == name));
+        let selected = index.map_or(0, |i| i + 1);
+        let current = index.map_or("Off", |i| self.presets[i].1.as_str());
+
+        let mut label = match slot {
+            EqSlot::Primary => format!("EQ: {current}"),
+            EqSlot::Overlay => format!("EQ overlay: {current}"),
+        };
+        if !self.enabled {
+            label.push_str(" (disabled)");
+        }
+        // The overlay is skipped when it repeats the primary preset; compare names, as two
+        // presets may share a description.
+        if slot == EqSlot::Overlay && self.primary.is_some() && self.primary == self.overlay {
+            label.push_str(" (inactive)");
+        }
+        MenuEntry::SubMenu {
+            label,
+            entries: vec![MenuEntry::Radio {
+                options,
+                selected,
+                enabled,
+            }],
+            enabled,
+        }
+    }
 }
 
 /// The subset of daemon telemetry the tray renders. Equality drives change detection, so only
@@ -178,34 +289,35 @@ impl TrayModel {
         }
     }
 
-    /// Menu: status line, Mute or Unmute, Pause or Resume (by state), Stop, then *Configure (Web)*
+    /// Menu: status line, Mute or Unmute, Pause or Resume (by state), Stop, then (when `eq` has
+    /// presets) the *EQ* and *EQ overlay* submenus, then *Configure (Web)*
     /// and, while the running configuration is unsaved, *Save configuration*. When the config
     /// file changed on disk (`file_changed`, checked when the menu opens) a save would be
     /// refused, so the user chooses between overwriting the file and loading it instead.
-    pub fn menu(&self, file_changed: bool) -> Vec<MenuEntry> {
+    pub fn menu(&self, file_changed: bool, eq: &EqMenu) -> Vec<MenuEntry> {
         let stopped = self.state == DaemonState::Stopped;
         let mute = if self.muted {
             MenuEntry::Action {
-                label: "Unmute",
+                label: "Unmute".into(),
                 action: TrayAction::Unmute,
                 enabled: !stopped,
             }
         } else {
             MenuEntry::Action {
-                label: "Mute",
+                label: "Mute".into(),
                 action: TrayAction::Mute,
                 enabled: !stopped,
             }
         };
         let toggle = if self.state == DaemonState::Paused {
             MenuEntry::Action {
-                label: "Resume",
+                label: "Resume".into(),
                 action: TrayAction::Resume,
                 enabled: true,
             }
         } else {
             MenuEntry::Action {
-                label: "Pause",
+                label: "Pause".into(),
                 action: TrayAction::Pause,
                 enabled: !stopped,
             }
@@ -216,34 +328,40 @@ impl TrayModel {
             mute,
             toggle,
             MenuEntry::Action {
-                label: "Stop",
+                label: "Stop".into(),
                 action: TrayAction::Stop,
                 enabled: !stopped,
             },
         ];
+        if !eq.presets.is_empty() {
+            entries.push(MenuEntry::Separator);
+            for slot in [EqSlot::Primary, EqSlot::Overlay] {
+                entries.push(eq.submenu(slot, !stopped));
+            }
+        }
         // The web page is the live editor's only graphical frontend; a build without it
         // has nothing to open.
         if cfg!(feature = "web") {
             entries.push(MenuEntry::Separator);
             entries.push(MenuEntry::Action {
-                label: "Configure (Web)…",
+                label: "Configure (Web)…".into(),
                 action: TrayAction::Configure,
                 enabled: !stopped,
             });
             if file_changed {
                 entries.push(MenuEntry::Action {
-                    label: "Config file changed on disk: overwrite it",
+                    label: "Config file changed on disk: overwrite it".into(),
                     action: TrayAction::OverwriteConfig,
                     enabled: !stopped,
                 });
                 entries.push(MenuEntry::Action {
-                    label: "Config file changed on disk: load it",
+                    label: "Config file changed on disk: load it".into(),
                     action: TrayAction::ReloadConfig,
                     enabled: !stopped,
                 });
             } else if self.unsaved {
                 entries.push(MenuEntry::Action {
-                    label: "Save configuration",
+                    label: "Save configuration".into(),
                     action: TrayAction::SaveConfig,
                     enabled: !stopped,
                 });
@@ -342,13 +460,13 @@ mod tests {
     #[test]
     fn menu_offers_pause_while_running_and_resume_while_paused() {
         let m = running();
-        let menu = m.menu(false);
+        let menu = m.menu(false, &EqMenu::default());
         assert_eq!(menu[0], MenuEntry::Status(m.status_line()));
         assert_eq!(menu[1], MenuEntry::Separator);
         assert_eq!(
             menu[2],
             MenuEntry::Action {
-                label: "Mute",
+                label: "Mute".into(),
                 action: TrayAction::Mute,
                 enabled: true
             }
@@ -356,7 +474,7 @@ mod tests {
         assert_eq!(
             menu[3],
             MenuEntry::Action {
-                label: "Pause",
+                label: "Pause".into(),
                 action: TrayAction::Pause,
                 enabled: true
             }
@@ -364,7 +482,7 @@ mod tests {
         assert_eq!(
             menu[4],
             MenuEntry::Action {
-                label: "Stop",
+                label: "Stop".into(),
                 action: TrayAction::Stop,
                 enabled: true
             }
@@ -373,9 +491,9 @@ mod tests {
         let mut p = running();
         p.state = DaemonState::Paused;
         assert_eq!(
-            p.menu(false)[3],
+            p.menu(false, &EqMenu::default())[3],
             MenuEntry::Action {
-                label: "Resume",
+                label: "Resume".into(),
                 action: TrayAction::Resume,
                 enabled: true
             }
@@ -386,13 +504,13 @@ mod tests {
     #[cfg(feature = "web")]
     fn menu_offers_configure_and_save_only_while_unsaved() {
         let configure = MenuEntry::Action {
-            label: "Configure (Web)…",
+            label: "Configure (Web)…".into(),
             action: TrayAction::Configure,
             enabled: true,
         };
         let m = running();
         assert_eq!(
-            m.menu(false)[5..],
+            m.menu(false, &EqMenu::default())[5..],
             [MenuEntry::Separator, configure.clone()]
         );
 
@@ -403,12 +521,12 @@ mod tests {
             "k17: Running - 96 kHz -> DSD256 - -12 dB (85%) - unsaved"
         );
         assert_eq!(
-            u.menu(false)[5..],
+            u.menu(false, &EqMenu::default())[5..],
             [
                 MenuEntry::Separator,
                 configure,
                 MenuEntry::Action {
-                    label: "Save configuration",
+                    label: "Save configuration".into(),
                     action: TrayAction::SaveConfig,
                     enabled: true
                 }
@@ -421,10 +539,10 @@ mod tests {
     fn changed_file_replaces_save_with_overwrite_or_load() {
         let mut m = running();
         m.unsaved = true;
-        let labels: Vec<_> = m.menu(true)[5..]
+        let labels: Vec<_> = m.menu(true, &EqMenu::default())[5..]
             .iter()
             .filter_map(|e| match e {
-                MenuEntry::Action { action, .. } => Some(*action),
+                MenuEntry::Action { action, .. } => Some(action.clone()),
                 _ => None,
             })
             .collect();
@@ -443,9 +561,9 @@ mod tests {
         let mut m = running();
         m.muted = true;
         assert_eq!(
-            m.menu(false)[2],
+            m.menu(false, &EqMenu::default())[2],
             MenuEntry::Action {
-                label: "Unmute",
+                label: "Unmute".into(),
                 action: TrayAction::Unmute,
                 enabled: true
             }
@@ -456,11 +574,171 @@ mod tests {
     fn stopped_disables_actions() {
         let mut m = running();
         m.state = DaemonState::Stopped;
-        for e in m.menu(false) {
+        for e in m.menu(false, &EqMenu::default()) {
             if let MenuEntry::Action { enabled, .. } = e {
                 assert!(!enabled);
             }
         }
+    }
+
+    fn eq_menu() -> EqMenu {
+        EqMenu {
+            enabled: true,
+            presets: vec![("a".into(), "Alpha".into()), ("b".into(), "b".into())],
+            primary: Some("b".into()),
+            overlay: None,
+        }
+    }
+
+    /// The `(label, entries, enabled)` of the EQ and EQ overlay submenus.
+    fn eq_submenus(menu: &[MenuEntry]) -> Vec<(&str, &[MenuEntry], bool)> {
+        menu.iter()
+            .filter_map(|e| match e {
+                MenuEntry::SubMenu {
+                    label,
+                    entries,
+                    enabled,
+                } => Some((label.as_str(), entries.as_slice(), *enabled)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `(options, selected, enabled)` of the single radio a submenu holds.
+    fn radio(entries: &[MenuEntry]) -> (&[RadioOption], usize, bool) {
+        match entries {
+            [
+                MenuEntry::Radio {
+                    options,
+                    selected,
+                    enabled,
+                },
+            ] => (options.as_slice(), *selected, *enabled),
+            other => panic!("expected one radio, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_presets_means_no_eq_submenus() {
+        let m = running();
+        let menu = m.menu(false, &EqMenu::default());
+        assert!(eq_submenus(&menu).is_empty());
+        let with_selection = EqMenu {
+            primary: Some("a".into()),
+            ..EqMenu::default()
+        };
+        assert_eq!(m.menu(false, &with_selection), menu);
+    }
+
+    #[test]
+    fn eq_submenus_follow_the_presets_and_selection() {
+        let menu = running().menu(false, &eq_menu());
+        assert_eq!(menu[5], MenuEntry::Separator);
+        let subs = eq_submenus(&menu);
+        assert_eq!(subs.len(), 2);
+
+        let (label, entries, enabled) = subs[0];
+        assert_eq!(label, "EQ: b");
+        assert!(enabled);
+        let (options, selected, radio_enabled) = radio(entries);
+        assert!(radio_enabled);
+        let labels: Vec<_> = options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, ["Off", "Alpha", "b"]);
+        assert_eq!(selected, 2);
+        let actions: Vec<_> = options.iter().map(|o| o.action.clone()).collect();
+        let set = |preset: Option<&str>| TrayAction::SetEq {
+            slot: EqSlot::Primary,
+            preset: preset.map(str::to_string),
+        };
+        assert_eq!(actions, [set(None), set(Some("a")), set(Some("b"))]);
+
+        let (label, entries, _) = subs[1];
+        assert_eq!(label, "EQ overlay: Off");
+        let (options, selected, _) = radio(entries);
+        assert_eq!(selected, 0);
+        assert!(options.iter().all(|o| matches!(
+            o.action,
+            TrayAction::SetEq {
+                slot: EqSlot::Overlay,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn eq_labels_flag_inactive_overlay_and_disabled_eq() {
+        let mut eq = eq_menu();
+        eq.overlay = Some("b".into());
+        let menu = running().menu(false, &eq);
+        assert_eq!(eq_submenus(&menu)[1].0, "EQ overlay: b (inactive)");
+
+        eq.overlay = None;
+        eq.enabled = false;
+        let menu = running().menu(false, &eq);
+        let subs = eq_submenus(&menu);
+        assert!(subs[0].0.ends_with(" (disabled)"), "{}", subs[0].0);
+        assert!(subs[1].0.ends_with(" (disabled)"), "{}", subs[1].0);
+    }
+
+    #[test]
+    fn stopped_disables_eq_submenus() {
+        let mut m = running();
+        m.state = DaemonState::Stopped;
+        let menu = m.menu(false, &eq_menu());
+        let subs = eq_submenus(&menu);
+        assert_eq!(subs.len(), 2);
+        for (_, entries, enabled) in subs {
+            assert!(!enabled);
+            assert!(!radio(entries).2);
+        }
+    }
+
+    #[test]
+    fn eq_menu_reads_presets_and_slots_from_settings() {
+        let settings = Settings::from_toml_str(
+            r#"schema_version = 1
+[target]
+format = "pcm"
+pcm_rate_hz = 96000
+
+[eq]
+enabled = false
+primary = "off"
+overlay = "a"
+
+[eq.presets.b]
+
+[eq.presets.a]
+description = "Alpha"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            EqMenu::from_settings(&settings),
+            EqMenu {
+                enabled: false,
+                presets: vec![("a".into(), "Alpha".into()), ("b".into(), "b".into())],
+                primary: None,
+                overlay: Some("a".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn selecting_in_the_menu_moves_the_radio() {
+        let mut eq = eq_menu();
+        eq.select(EqSlot::Primary, Some("a".into()));
+        eq.select(EqSlot::Overlay, Some("b".into()));
+        let menu = running().menu(false, &eq);
+        let subs = eq_submenus(&menu);
+        assert_eq!(subs[0].0, "EQ: Alpha");
+        assert_eq!(radio(subs[0].1).1, 1);
+        assert_eq!(radio(subs[1].1).1, 2);
+        assert_eq!(subs[1].0, "EQ overlay: b");
+
+        eq.select(EqSlot::Primary, None);
+        let menu = running().menu(false, &eq);
+        assert_eq!(radio(eq_submenus(&menu)[0].1).1, 0);
     }
 
     #[test]
