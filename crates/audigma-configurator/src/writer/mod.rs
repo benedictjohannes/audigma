@@ -120,10 +120,15 @@ pub fn render(
         .iter()
         .filter(|f| f.kind == FieldKind::Value)
     {
+        let have = lookup(&values, &f.path);
+        // A table-valued key (`eq.presets`), in the draft or in the file.
+        if have.is_some_and(toml::Value::is_table) || doc_table(&doc, &f.path).is_some() {
+            write_entries(&mut doc, draft, f, have, in_place, &mut emptied);
+            continue;
+        }
         if in_place && !draft.is_touched(&f.path) {
             continue;
         }
-        let have = lookup(&values, &f.path);
         match have {
             Some(v) if !(opts.only_changed && is_default(v, f)) => set_key(&mut doc, &f.path, v),
             _ => {
@@ -136,6 +141,49 @@ pub fn render(
     prune_empty(doc.as_table_mut(), &emptied);
     comments(&mut doc, &catalog, opts.comment_level);
     Ok(doc.to_string())
+}
+
+/// A table-valued key (`eq.presets`) is written one entry at a time, each entry as its own
+/// table (`[eq.presets.<name>]`), so saving one edited entry leaves the bytes of the others
+/// alone. In place, an entry changes when the whole key or that entry is touched; a new file
+/// gets every entry.
+fn write_entries(
+    doc: &mut DocumentMut,
+    draft: &Draft,
+    f: &Field,
+    have: Option<&toml::Value>,
+    in_place: bool,
+    emptied: &mut BTreeSet<String>,
+) {
+    let have = have.and_then(toml::Value::as_table);
+    let mut names: BTreeSet<String> = have
+        .map(|t| t.keys().cloned().collect())
+        .unwrap_or_default();
+    if let Some(t) = doc_table(doc, &f.path) {
+        names.extend(t.iter().map(|(k, _)| k.to_string()));
+    }
+    for name in names {
+        let path = format!("{}.{name}", f.path);
+        if in_place && !draft.is_touched(&f.path) && !draft.is_touched(&path) {
+            continue;
+        }
+        match have.and_then(|t| t.get(&name)) {
+            Some(v) => set_key(doc, &path, v),
+            None => {
+                if remove_key(doc, &path) {
+                    emptied.insert(f.path.clone());
+                }
+            }
+        }
+    }
+}
+
+/// The table (header or inline) at `path` in the document, if there is one.
+fn doc_table<'a>(doc: &'a DocumentMut, path: &str) -> Option<&'a dyn TableLike> {
+    path.split('.')
+        .try_fold(doc.as_table() as &dyn TableLike, |t, part| {
+            t.get(part)?.as_table_like()
+        })
 }
 
 /// The comment level `existing` was written with: the one whose re-render of the file's own
@@ -341,19 +389,19 @@ fn to_edit(v: &toml::Value) -> toml_edit::Value {
     }
 }
 
-/// The draft value as a document item. A table becomes a header table and an array whose
-/// elements are all tables (and that is not empty) an array of tables; everything else is a
-/// value, so arrays of scalars and empty arrays stay inline.
+/// The draft value at `path` as a document item. A table becomes a header table and an array
+/// whose elements are all tables (and that is not empty) an array of tables; everything else is
+/// a value, so arrays of scalars and empty arrays stay inline.
 ///
 /// Inside a table the scalar keys come before the sub-tables: a key written after a sub-table
-/// header would belong to that sub-table.
-fn to_item(v: &toml::Value) -> Item {
+/// header would belong to that sub-table. Within each group the keys follow [`KEY_ORDER`].
+fn to_item(path: &str, v: &toml::Value) -> Item {
     match v {
-        toml::Value::Table(t) => Item::Table(to_table(t)),
+        toml::Value::Table(t) => Item::Table(to_table(path, t)),
         toml::Value::Array(a) if !a.is_empty() && a.iter().all(toml::Value::is_table) => {
             let mut aot = toml_edit::ArrayOfTables::new();
             for t in a.iter().filter_map(toml::Value::as_table) {
-                aot.push(to_table(t));
+                aot.push(to_table(path, t));
             }
             Item::ArrayOfTables(aot)
         }
@@ -361,21 +409,54 @@ fn to_item(v: &toml::Value) -> Item {
     }
 }
 
-fn to_table(t: &toml::Table) -> Table {
+/// Key order of the tables at a path (`*` matches one key), for tables whose keys would
+/// otherwise come out sorted: `toml::Table` is ordered by key. (`toml`'s `preserve_order`
+/// feature is not an option: features unify across the workspace, so it would reorder every
+/// `toml::Table` of every crate.) Keys not listed follow, sorted.
+const KEY_ORDER: &[(&str, &[&str])] = &[
+    ("eq.presets.*", &["description", "filters"]),
+    (
+        "eq.presets.*.filters",
+        &["type", "freq_hz", "gain_db", "q", "channels"],
+    ),
+];
+
+fn key_order(path: &str) -> &'static [&'static str] {
+    let matches = |pattern: &str| {
+        let (mut p, mut k) = (pattern.split('.'), path.split('.'));
+        loop {
+            match (p.next(), k.next()) {
+                (None, None) => return true,
+                (Some(a), Some(b)) if a == "*" || a == b => {}
+                _ => return false,
+            }
+        }
+    };
+    KEY_ORDER
+        .iter()
+        .find(|(pattern, _)| matches(pattern))
+        .map_or(&[], |(_, order)| order)
+}
+
+fn to_table(path: &str, t: &toml::Table) -> Table {
+    let order = key_order(path);
+    let mut keys: Vec<&String> = t.keys().collect();
+    // Stable: keys without a listed place keep their sorted order after the listed ones.
+    keys.sort_by_key(|k| {
+        order
+            .iter()
+            .position(|o| *o == k.as_str())
+            .unwrap_or(order.len())
+    });
+    let (values, tables): (Vec<_>, Vec<_>) = keys
+        .into_iter()
+        .map(|k| (k, to_item(&format!("{path}.{k}"), &t[k])))
+        .partition(|(_, item)| item.is_value());
+    let has_scalar = !values.is_empty();
     let mut out = Table::new();
     out.decor_mut().set_prefix("\n");
-    let mut has_scalar = false;
-    for (k, x) in t {
-        if matches!(to_item(x), Item::Value(_)) {
-            out.insert(k, to_item(x));
-            has_scalar = true;
-        }
-    }
-    for (k, x) in t {
-        let item = to_item(x);
-        if !matches!(item, Item::Value(_)) {
-            out.insert(k, item);
-        }
+    for (k, item) in values.into_iter().chain(tables) {
+        out.insert(k, item);
     }
     // Without keys of its own only the sub-table headers print.
     out.set_implicit(!has_scalar && !t.is_empty());
@@ -478,7 +559,7 @@ fn set_key(doc: &mut DocumentMut, path: &str, v: &toml::Value) {
         {
             return;
         }
-        let mut new = to_item(v);
+        let mut new = to_item(path, v);
         let old_pos = cur.get(leaf).and_then(item_position);
         let old_prefix = item_prefix(cur, leaf);
         let old_is_value = cur.get(leaf).is_some_and(Item::is_value);
@@ -500,7 +581,7 @@ fn set_key(doc: &mut DocumentMut, path: &str, v: &toml::Value) {
             set_item_prefix(cur, leaf, old_prefix);
         }
     } else {
-        cur.insert(leaf, to_item(v));
+        cur.insert(leaf, to_item(path, v));
     }
     // A section that gained a key must print its header.
     if let Some(t) = doc.get_mut(parts[0]).and_then(Item::as_table_mut) {

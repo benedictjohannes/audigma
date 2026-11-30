@@ -267,6 +267,32 @@ fn existing_file_does_not_ask() {
     assert_eq!(app.use_case, None);
 }
 
+/// A file with presets opens; the presets are one value and have no form row (they have their
+/// own editor), while the slots are plain rows.
+#[test]
+fn a_config_with_presets_opens_and_the_presets_have_no_row() {
+    let mut app = existing(
+        "schema_version = 1\n[target]\nformat = \"pcm\"\npcm_rate_hz = 192000\n\
+         [eq]\nprimary = \"hd650\"\n[eq.presets.hd650]\ndescription = \"HD 650\"\n\
+         [[eq.presets.hd650.filters]]\ntype = \"peaking\"\nfreq_hz = 1000.0\ngain_db = -3.0\n",
+    );
+    into_form(&mut app);
+    assert!(app.issues().is_empty(), "{:?}", app.issues());
+    let presets = app.set_value("eq.presets").expect("presets are one value");
+    assert_eq!(presets["hd650"]["filters"][0]["gain_db"], -3.0);
+    assert!(app.set_value("eq.presets.hd650.description").is_none());
+    focus(&mut app, "eq.primary");
+    assert_eq!(
+        app.set_value("eq.primary").and_then(|v| v.as_str()),
+        Some("hd650")
+    );
+    app.goto_field("eq.presets");
+    assert_ne!(
+        app.focused_field().map(|f| f.path.as_str()),
+        Some("eq.presets")
+    );
+}
+
 #[test]
 fn use_case_sets_the_mode() {
     let mut app = new_app();

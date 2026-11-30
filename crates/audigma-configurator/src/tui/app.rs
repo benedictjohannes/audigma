@@ -239,15 +239,20 @@ pub struct App {
     pub live: Option<Box<LiveState>>,
 }
 
-fn flatten(prefix: &str, t: &toml::Table, out: &mut BTreeMap<String, Value>) {
+/// Dotted path -> value for every key of the draft. A table-valued key (`eq.presets`) is one
+/// value: flattening stops at every catalog key, and only goes into section and group tables.
+fn flatten(catalog: &Catalog, prefix: &str, t: &toml::Table, out: &mut BTreeMap<String, Value>) {
     for (k, v) in t {
         let path = if prefix.is_empty() {
             k.clone()
         } else {
             format!("{prefix}.{k}")
         };
+        let is_key = catalog
+            .field(&path)
+            .is_some_and(|f| f.kind == FieldKind::Value);
         match v {
-            toml::Value::Table(sub) => flatten(&path, sub, out),
+            toml::Value::Table(sub) if !is_key => flatten(catalog, &path, sub, out),
             other => {
                 if let Ok(j) = serde_json::to_value(other) {
                     out.insert(path, j);
@@ -341,7 +346,7 @@ impl App {
     fn refresh(&mut self) {
         let mut set = BTreeMap::new();
         if let Ok(t) = self.draft.values() {
-            flatten("", &t, &mut set);
+            flatten(&self.catalog, "", &t, &mut set);
         }
         let mut resolved = BTreeMap::new();
         for f in self.catalog.fields() {
@@ -414,6 +419,8 @@ impl App {
                 .fields()
                 .iter()
                 .filter(|f| f.path.split('.').next() == Some(section))
+                // A key with its own editor has no form row.
+                .filter(|f| f.widget.is_none())
                 .filter(|f| self.show_all || self.hidden_reason(f).is_none())
                 .collect();
             let section_hidden = meta.is_some_and(|m| !self.applies(&m.applies_to));
@@ -458,7 +465,7 @@ impl App {
             .iter()
             .find(|p| {
                 p.values.iter().all(|(k, v)| {
-                    let v = normalized(k, v);
+                    let v = normalized(&self.catalog, k, v);
                     self.resolved.get(k).is_some_and(|r| same(r, &v))
                 })
             })
@@ -1409,14 +1416,14 @@ fn option_value(key: &str) -> Value {
 }
 
 /// `v` as the settings store it (`apodization = "gentle"` is kept as its 19 kHz edge).
-fn normalized(path: &str, v: &Value) -> Value {
+fn normalized(catalog: &Catalog, path: &str, v: &Value) -> Value {
     let mut d = Draft::empty();
     if d.set(path, v).is_err() {
         return v.clone();
     }
     let mut flat = BTreeMap::new();
     if let Ok(t) = d.values() {
-        flatten("", &t, &mut flat);
+        flatten(catalog, "", &t, &mut flat);
     }
     flat.remove(path).unwrap_or_else(|| v.clone())
 }

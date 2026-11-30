@@ -119,3 +119,90 @@ fn removing_the_key_removes_the_block() {
             .is_none_or(|e| e["presets"].get("hd650").is_none())
     );
 }
+
+const WITH_PRESETS: &str = r#"schema_version = 1
+
+[target]
+format = "pcm"
+pcm_rate_hz = 96000
+
+[eq]
+primary = "off"
+
+# user: my headphones
+[eq.presets.hd650]
+description = "HD 650"
+
+[[eq.presets.hd650.filters]]
+type = "low-shelf"
+freq_hz = 105.0
+gain_db = 5.5
+q = 0.7
+
+# user: spare
+[eq.presets.spare]
+filters = []
+"#;
+
+fn no_comments() -> WriteOptions {
+    WriteOptions {
+        only_changed: true,
+        comment_level: CommentLevel::None,
+    }
+}
+
+#[test]
+fn a_new_file_writes_presets_as_tables_in_the_key_order() {
+    let mut draft = Draft::from_toml_str(WITH_PRESETS).unwrap();
+    draft
+        .set(
+            "eq.presets.hd650",
+            &serde_json::json!({
+                "filters": [
+                    { "channels": ["FL"], "q": 2.0, "gain_db": -3.0, "freq_hz": 1000.0, "type": "peaking" },
+                    { "freq_hz": 50.0, "type": "notch" },
+                ],
+                "description": "HD 650",
+            }),
+        )
+        .unwrap();
+    let out = render(&draft, None, &no_comments()).unwrap();
+    let preset = &out[out.find("[eq.presets.hd650]").expect(&out)..];
+    let preset = &preset[..preset.find("[eq.presets.spare]").expect(&out)];
+    assert_eq!(
+        preset,
+        "[eq.presets.hd650]\ndescription = \"HD 650\"\n\n\
+         [[eq.presets.hd650.filters]]\ntype = \"peaking\"\nfreq_hz = 1000.0\ngain_db = -3.0\nq = 2.0\nchannels = [\"FL\"]\n\n\
+         [[eq.presets.hd650.filters]]\ntype = \"notch\"\nfreq_hz = 50.0\n\n",
+        "{out}"
+    );
+    assert!(out.contains("[eq]\nprimary = \"off\"\n"), "{out}");
+    assert!(out.contains("[eq.presets.spare]\nfilters = []\n"), "{out}");
+    assert_eq!(verify(&draft, &out).unwrap(), *draft.settings());
+}
+
+#[test]
+fn editing_one_preset_in_place_leaves_the_others_alone() {
+    let mut draft = Draft::from_toml_str(WITH_PRESETS).unwrap();
+    let hd650 = serde_json::json!({
+        "description": "HD 650",
+        "filters": [{ "type": "low-shelf", "freq_hz": 105.0, "gain_db": 4.5, "q": 0.7 }],
+    });
+    draft.set("eq.presets.hd650", &hd650).unwrap();
+    let out = render(&draft, Some(WITH_PRESETS), &no_comments()).unwrap();
+    assert_eq!(out, WITH_PRESETS.replace("gain_db = 5.5", "gain_db = 4.5"));
+
+    // Removing a preset removes its tables and keeps the user's lines.
+    let mut draft = Draft::from_toml_str(WITH_PRESETS).unwrap();
+    draft.unset("eq.presets.spare").unwrap();
+    let out = render(&draft, Some(WITH_PRESETS), &no_comments()).unwrap();
+    assert!(
+        !out.contains("[eq.presets.spare]") && !out.contains("filters = []"),
+        "{out}"
+    );
+    assert!(
+        out.contains("# user: spare") && out.contains("# user: my headphones"),
+        "{out}"
+    );
+    assert_eq!(verify(&draft, &out).unwrap(), *draft.settings());
+}

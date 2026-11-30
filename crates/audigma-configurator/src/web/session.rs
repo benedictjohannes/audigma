@@ -58,9 +58,11 @@ pub struct Session {
     pub auto_last: Option<AutoLast>,
 }
 
-/// The values a draft sets, as a nested object: section tables whose leaves are scalars and
-/// whose `schema_version` is a number. Only the schema uses this type (the response carries a
-/// `serde_json::Value`); a test checks real responses against its shape.
+/// The values a draft sets, as a nested object: section tables whose leaves are
+/// [`ConfigValue`]s (scalars, lists of scalars, or the table of one entry of a table-valued key
+/// such as `eq.presets.<name>`) and whose `schema_version` is a number. Only the schema uses
+/// this type (the response carries a `serde_json::Value`); a test checks real responses against
+/// its shape.
 pub struct ValueTree;
 
 impl JsonSchema for ValueTree {

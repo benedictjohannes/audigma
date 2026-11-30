@@ -481,14 +481,16 @@ fn draft_edits_are_attributed_and_all_or_nothing() {
     assert_eq!(d["use_case"], Value::Null);
 }
 
-/// `values` is typed as a `ValueTree` in the schema: objects whose leaves are scalars or lists
-/// of scalars.
+/// `values` is typed as a `ValueTree` in the schema: objects whose leaves are `ConfigValue`s,
+/// i.e. scalars, lists of scalars, tables, or lists of tables (a preset's `filters`).
 fn is_value_tree(v: &Value) -> bool {
+    let scalar = |x: &Value| x.is_string() || x.is_number() || x.is_boolean();
     match v {
         Value::Object(m) => m.values().all(is_value_tree),
-        Value::String(_) | Value::Number(_) | Value::Bool(_) => true,
-        Value::Array(a) => a.iter().all(|x| !x.is_object() && !x.is_array()),
-        _ => false,
+        Value::Array(a) => {
+            a.iter().all(scalar) || a.iter().all(|x| x.is_object() && is_value_tree(x))
+        }
+        other => scalar(other),
     }
 }
 
@@ -507,6 +509,68 @@ fn draft_values_have_the_declared_shape() {
     g.answer("skip");
     let done = g.answer("176400");
     assert!(is_value_tree(&done["draft"]["values"]));
+}
+
+const PRESETS_FILE: &str = r#"schema_version = 1
+
+[target]
+format = "pcm"
+pcm_rate_hz = 88200
+
+[eq]
+primary = "hd650"
+
+[eq.presets.hd650]
+description = "HD 650"
+
+[[eq.presets.hd650.filters]]
+type = "low-shelf"
+freq_hz = 105.0
+gain_db = 5.5
+
+[[eq.presets.hd650.filters]]
+type = "notch"
+freq_hz = 50.0
+channels = ["FL"]
+"#;
+
+/// A file with presets loads, shows them as one value per preset, takes a preset as one edit
+/// and saves it back as tables.
+#[test]
+fn a_config_with_presets_loads_edits_and_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, PRESETS_FILE).unwrap();
+    let t = T::new(Session::open(&path).unwrap());
+    let d = t.get("/api/draft").json();
+    assert!(is_value_tree(&d["values"]), "{}", d["values"]);
+    let hd650 = &d["values"]["eq"]["presets"]["hd650"];
+    assert_eq!(hd650["description"], "HD 650");
+    assert_eq!(hd650["filters"][1]["channels"], json!(["FL"]));
+    assert_eq!(d["issues"], json!([]));
+
+    // A filter key out of range is an issue on its full path.
+    let mut edited = hd650.clone();
+    edited["filters"][0]["q"] = json!(25.0);
+    let r = t.put_draft(json!({ "set": { "eq.presets.hd650": edited } }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let issues = r.json()["issues"].clone();
+    assert_eq!(
+        issues[0]["path"], "eq.presets.hd650.filters[0].q",
+        "{issues}"
+    );
+
+    edited["filters"][0]["q"] = json!(2.0);
+    let r = t.put_draft(json!({ "set": { "eq.presets.hd650": edited } }));
+    assert_eq!(r.json()["issues"], json!([]));
+    let saved = t.post("/api/save", json!({}));
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("[[eq.presets.hd650.filters]]\ntype = \"low-shelf\"\nfreq_hz = 105.0\ngain_db = 5.5\nq = 2.0\n"),
+        "{text}"
+    );
+    assert!(text.contains("channels = [\"FL\"]"), "{text}");
 }
 
 #[test]

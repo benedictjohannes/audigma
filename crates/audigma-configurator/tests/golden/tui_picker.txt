@@ -1,7 +1,7 @@
  audigma configure  new file · use case: not set · mode: all
 ┌ Settings ──────────────────────────┐┌ Help ──────────────────────────────────┐
-│ dsd                                ││Filter phase response.                  │
-│   dsd.max_intermed… (auto)         ││                                        │
+│?backend             -              ││Filter phase response.                  │
+│ volume_control      hardware-softw…││                                        │
 ┌ phase ───────────────────────────────────────────────────────────────────────┐
 │Filter phase response.                                                        │
 │                                                                              │
