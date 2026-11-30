@@ -260,6 +260,15 @@ export function dbOfY(y: number, lo: number, hi: number, height: number): number
   return hi - (y / height) * (hi - lo);
 }
 
+/** Plot widths (px) below which only the labels in `SPARSE_LABELS` are drawn. */
+export const SPARSE_LABEL_WIDTH = 320;
+const SPARSE_LABELS = [20, 100, 1000, 10000];
+
+/** Whether the label of tick `f` is drawn on a plot area `width` px wide (ten labels collide when it is narrow). */
+export function freqLabelShown(f: number, width: number): boolean {
+  return width >= SPARSE_LABEL_WIDTH || SPARSE_LABELS.includes(f);
+}
+
 /** Tick labels: 20, 50, ..., "1k", "2k", ..., "20k". */
 export function freqLabel(f: number): string {
   return f >= 1000 ? `${f / 1000}k` : String(f);

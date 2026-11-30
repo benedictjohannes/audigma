@@ -430,7 +430,7 @@ export function App() {
         onSummary={jumpToFirst}
         onReview={() => goto("review")}
         eqActive={page === "eq"}
-        onEq={() => goto("eq")}
+        onEq={() => goto(page === "eq" ? "form" : "eq")}
         onSave={save}
         live={live !== null}
         auto={live?.auto.enabled ?? false}

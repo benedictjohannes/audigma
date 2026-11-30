@@ -48,7 +48,7 @@ export function EqPage(fp: EqPageProps) {
   };
   const fields = PATHS.flatMap((p) => catalog.field(p) ?? []);
   return (
-    <fieldset disabled={fp.locked !== null} className="space-y-3">
+    <fieldset disabled={fp.locked !== null} className="min-w-0 space-y-3">
       <h2 className="px-1 text-base font-semibold">Equalizer presets</h2>
       {fp.locked && <Alert kind="info">{fp.locked}</Alert>}
       <ul className="space-y-2">

@@ -10,6 +10,7 @@ import {
   dbTicks,
   FREQ_TICKS,
   freqLabel,
+  freqLabelShown,
   freqOfX,
   type LegendEntry,
   positionColor,
@@ -121,15 +122,17 @@ export function EqPlot(p: EqPlotProps) {
           {FREQ_TICKS.map((f) => (
             <g key={f}>
               <line x1={s.x(f)} x2={s.x(f)} y1={0} y2={height} className="stroke-line-soft" />
-              <text
-                x={s.x(f)}
-                y={height + 14}
-                textAnchor="middle"
-                className="fill-muted"
-                fontSize={11}
-              >
-                {freqLabel(f)}
-              </text>
+              {freqLabelShown(f, width) && (
+                <text
+                  x={s.x(f)}
+                  y={height + 14}
+                  textAnchor="middle"
+                  className="fill-muted"
+                  fontSize={11}
+                >
+                  {freqLabel(f)}
+                </text>
+              )}
             </g>
           ))}
           {ticks.map((db) => (

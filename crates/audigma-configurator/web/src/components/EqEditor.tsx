@@ -192,7 +192,7 @@ export function PresetEditor(p: EditorProps & { name: string }) {
   const blocker = deleteBlocker(set, name);
   const refused = addFilterRefusal(preset);
   return (
-    <div className="space-y-3 rounded-ant border border-line-soft bg-card p-3">
+    <div className="min-w-0 space-y-3 rounded-ant border border-line-soft bg-card p-3">
       <div className="flex flex-wrap items-center gap-2">
         <NameInput name={name} set={set} queue={queue} select={p.select} />
         <Btn
@@ -222,7 +222,7 @@ export function PresetEditor(p: EditorProps & { name: string }) {
           Delete
         </Btn>
         {blocker && <span className="text-sm text-muted">{blocker}</span>}
-        <fieldset className="ml-auto flex items-center gap-1 border-0 p-0">
+        <fieldset className="m-0 ml-auto flex min-w-0 flex-wrap items-center gap-1 border-0 p-0">
           <legend className="sr-only">Set as</legend>
           <span className="mr-1 text-sm text-muted" aria-hidden>
             Set as
@@ -390,27 +390,29 @@ function FilterTable(
 ) {
   if (p.preset.filters.length === 0) return <p className="text-sm text-muted">No filters.</p>;
   return (
-    <table className="w-full text-left text-sm">
-      <thead className="text-muted">
-        <tr>
-          <th className="px-1">#</th>
-          <th className="px-1">Type</th>
-          <th className="px-1">Freq Hz</th>
-          <th className="px-1">Gain dB</th>
-          <th className="px-1">Q</th>
-          <th className="px-1">Channels</th>
-          <th className="px-1">
-            <span className="sr-only">Remove</span>
-          </th>
-        </tr>
-      </thead>
-      <tbody>
-        {p.preset.filters.map((f, i) => (
-          // biome-ignore lint/suspicious/noArrayIndexKey: filters have no identity beyond position
-          <FilterRow key={i} {...p} i={i} filter={f} />
-        ))}
-      </tbody>
-    </table>
+    <div className="relative overflow-x-auto">
+      <table className="w-full min-w-[733px] text-left text-sm">
+        <thead className="text-muted">
+          <tr>
+            <th className="px-1">#</th>
+            <th className="px-1">Type</th>
+            <th className="px-1">Freq Hz</th>
+            <th className="px-1">Gain dB</th>
+            <th className="px-1">Q</th>
+            <th className="px-1">Channels</th>
+            <th className="px-1">
+              <span className="sr-only">Remove</span>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {p.preset.filters.map((f, i) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: filters have no identity beyond position
+            <FilterRow key={i} {...p} i={i} filter={f} />
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 

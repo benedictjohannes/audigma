@@ -255,8 +255,8 @@ export function FormNavbar(p: FormNavbarProps) {
       <div className="ml-auto flex flex-wrap items-center gap-2">
         <button
           type="button"
-          title="Equalizer Presets"
-          aria-label="Equalizer Presets"
+          title={p.eqActive ? "Back to the form" : "Equalizer Presets"}
+          aria-label={p.eqActive ? "Back to the form" : "Equalizer Presets"}
           aria-current={p.eqActive ? "page" : undefined}
           disabled={p.disabled}
           onClick={p.onEq}

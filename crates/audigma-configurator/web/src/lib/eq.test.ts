@@ -27,6 +27,7 @@ import {
   FREQ_TICKS,
   fallbackView,
   freqLabel,
+  freqLabelShown,
   freqOfX,
   hasGain,
   parseNumberText,
@@ -404,6 +405,10 @@ describe("axes", () => {
     expect(dbRange(r(-30))).toEqual([-36, 12]);
     expect(dbRange(r(-120))).toEqual([-36, 12]);
     expect(dbRange([...r(20), ...r(-20)])).toEqual([-24, 24]);
+  });
+  test("freqLabelShown thins the labels on a narrow plot", () => {
+    expect(FREQ_TICKS.every((f) => freqLabelShown(f, 320))).toBe(true);
+    expect(FREQ_TICKS.filter((f) => freqLabelShown(f, 319))).toEqual([20, 100, 1000, 10000]);
   });
   test("freqLabel", () => {
     expect(FREQ_TICKS.map(freqLabel)).toEqual([
