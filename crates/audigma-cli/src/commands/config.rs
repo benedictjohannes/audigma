@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use audigma_dsp::rates::PcmRateHz;
 use audigma_engine::PipelineTopology;
-use audigma_settings::{ApplyTier, Settings};
+use audigma_settings::{ApplyTier, EqExplain, Settings};
 use clap::{Args, Subcommand};
 use serde_json::json;
 
@@ -114,6 +114,8 @@ pub fn run_config(args: ConfigArgs) -> Result<(), CliError> {
                 .dsp_config
                 .apodization
                 .applied_at(topology.stage0_rate());
+            // The EQ runs at the cascade input rate.
+            let eq = settings.explain_eq(topology.intermediate_rate)?;
 
             if json {
                 let json_val = json!({
@@ -129,11 +131,15 @@ pub fn run_config(args: ConfigArgs) -> Result<(), CliError> {
                     "safety_margin_db": plan.dsp_config.safety_margin_db,
                     "dither": format!("{:?}", plan.dsp_config.dither),
                     "overload_policy": format!("{:?}", plan.dsp_config.overload_policy),
+                    "eq": eq.as_ref().map(eq_json),
                 });
                 println!("{}", serde_json::to_string_pretty(&json_val).unwrap());
             } else {
                 println!("Configuration: {}", path.display());
                 println!("Input Rate:    {} Hz", input_rate);
+                for line in eq_lines(eq.as_ref()) {
+                    println!("{line}");
+                }
                 println!(
                     "Filter:        {}",
                     topology.filter_description(&plan.dsp_config)
@@ -226,6 +232,45 @@ fn send(target: &Instance, request: IpcRequest) -> Result<IpcResponse, CliError>
 
 fn unexpected(resp: IpcResponse) -> CliError {
     CliError::Daemon(format!("unexpected answer from the daemon: {resp:?}"))
+}
+
+/// The `eq` object of `config explain --json` (the caller writes `null` when there is no chain).
+fn eq_json(eq: &EqExplain) -> serde_json::Value {
+    json!({
+        "running_rate_hz": eq.running_rate.get(),
+        "primary": eq.primary,
+        "overlay": eq.overlay,
+        "peak_gain_db": eq.peak_gain_db,
+        "preamp_db": eq.preamp_db,
+        "warnings": eq.clamped.iter().map(|w| json!({
+            "path": w.path,
+            "message": w.message,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The EQ lines of the `config explain` text report.
+fn eq_lines(eq: Option<&EqExplain>) -> Vec<String> {
+    let Some(eq) = eq else {
+        return vec!["EQ:            none".to_string()];
+    };
+    let slots: Vec<String> = [("primary", &eq.primary), ("overlay", &eq.overlay)]
+        .into_iter()
+        .filter_map(|(slot, name)| Some(format!("{slot} {}", name.as_deref()?)))
+        .collect();
+    let mut lines = vec![
+        format!(
+            "EQ:            {} at {} Hz",
+            slots.join(", "),
+            eq.running_rate.get()
+        ),
+        format!(
+            "EQ Gain:       peak {:+.2} dB, auto-preamp {:+.2} dB",
+            eq.peak_gain_db, eq.preamp_db
+        ),
+    ];
+    lines.extend(eq.clamped.iter().map(|w| format!("warning: {w}")));
+    lines
 }
 
 /// What a tier costs, in the words the configurators use.

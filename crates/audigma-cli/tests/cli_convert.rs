@@ -66,6 +66,90 @@ apodization = "gentle"
     let _ = std::fs::remove_file(cfg_path);
 }
 
+/// `config explain` reports the EQ at the running rate: peak, auto-preamp and a warning for each
+/// filter whose corner is clamped (19 845 Hz at 44.1 kHz); `eq` is null with no slot set.
+#[test]
+fn test_cli_config_explain_reports_the_eq() {
+    let bin = env!("CARGO_BIN_EXE_audigma");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("eq.toml");
+    let base = r#"
+schema_version = 1
+
+[target]
+format = "pcm"
+pcm_rate_hz = 96000
+
+[eq.presets.hd650]
+description = "HD 650"
+
+[[eq.presets.hd650.filters]]
+type = "low-shelf"
+freq_hz = 105
+gain_db = 4.0
+
+[[eq.presets.hd650.filters]]
+type = "high-shelf"
+freq_hz = 19900
+gain_db = -2.0
+"#;
+    let explain = |toml: &str, rate: &str, json: bool| {
+        std::fs::write(&cfg_path, toml).unwrap();
+        let mut cmd = Command::new(bin);
+        cmd.args(["config", "explain", "-c"])
+            .arg(&cfg_path)
+            .args(["--input-rate", rate]);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().expect("failed to run audigma config explain");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let selected = base.replace(
+        "[eq.presets.hd650]",
+        "[eq]\nprimary = \"hd650\"\n\n[eq.presets.hd650]",
+    );
+
+    let v: serde_json::Value = serde_json::from_str(&explain(&selected, "44100", true)).unwrap();
+    let eq = &v["eq"];
+    // 44.1 kHz to 96 kHz: rational SRC after the EQ, which runs at the source rate.
+    assert_eq!(eq["running_rate_hz"], 44100, "{v}");
+    assert_eq!(eq["primary"], "hd650");
+    assert_eq!(eq["overlay"], serde_json::Value::Null);
+    let peak = eq["peak_gain_db"].as_f64().unwrap();
+    assert!(peak > 3.0 && peak < 4.5, "{eq}");
+    assert_eq!(eq["preamp_db"].as_f64().unwrap(), -peak);
+    let warnings = eq["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{eq}");
+    assert_eq!(warnings[0]["path"], "eq.presets.hd650.filters[1].freq_hz");
+
+    let text = explain(&selected, "44100", false);
+    assert!(
+        text.contains("EQ:            primary hd650 at 44100 Hz"),
+        "{text}"
+    );
+    assert!(text.contains("auto-preamp -"), "{text}");
+    assert!(
+        text.contains("warning: `eq.presets.hd650.filters[1].freq_hz`"),
+        "{text}"
+    );
+
+    // At 48 kHz the corner is below 0.45 × the rate: no warning.
+    let v: serde_json::Value = serde_json::from_str(&explain(&selected, "48000", true)).unwrap();
+    assert_eq!(v["eq"]["running_rate_hz"], 48000);
+    assert_eq!(v["eq"]["warnings"], serde_json::json!([]));
+
+    // Presets without a selected slot: no chain.
+    let v: serde_json::Value = serde_json::from_str(&explain(base, "44100", true)).unwrap();
+    assert_eq!(v["eq"], serde_json::Value::Null, "{v}");
+    assert!(explain(base, "44100", false).contains("EQ:            none"));
+}
+
 #[test]
 fn test_cli_config_check_prints_warnings() {
     let bin = env!("CARGO_BIN_EXE_audigma");
