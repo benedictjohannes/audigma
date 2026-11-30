@@ -186,6 +186,34 @@ fn check_input_dsp_allocations() {
             )
             .unwrap();
         }
+        // A full crossfade: first -> second starting mid-dispatch and running over several dispatches
+        // (all three segments in one), the promotion, then second -> no EQ the same way.
+        let eq_sequence = [
+            EqControls::fading(first.as_ref(), second.as_ref(), 100),
+            EqControls::fading(first.as_ref(), second.as_ref(), -457),
+            EqControls::fading(first.as_ref(), second.as_ref(), -914),
+            EqControls::current(second.as_ref()),
+            EqControls::fading(second.as_ref(), None, 50),
+            EqControls::fading(second.as_ref(), None, -507),
+            EqControls::fading(second.as_ref(), None, -1064),
+            EqControls::current(None),
+            EqControls::fading(None, first.as_ref(), 30),
+            EqControls::fading(None, first.as_ref(), -527),
+        ];
+        assert!(pool.eq_fade_samples() > 512);
+        for eq in eq_sequence {
+            let frames = pool.pcm_baseband_frames(512).unwrap();
+            pool.process_input_pcm(
+                &[&pcm[..512], &pcm[..512]],
+                InputTileControls {
+                    frame_gains: &gains[..frames],
+                    gain: GainRamp::constant(1.0),
+                    drift_ppm: 0.0,
+                    eq,
+                },
+            )
+            .unwrap();
+        }
         let frames = pool.pcm_baseband_frames(overload.len()).unwrap();
         pool.process_input_pcm(
             &[&overload, &overload],

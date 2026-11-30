@@ -14,7 +14,9 @@
 mod input;
 mod waiter;
 
-pub use input::{EqControls, InputDspConfig, InputResampling, InputStageDelay, InputTileControls};
+pub use input::{
+    EqControls, EqFade, InputDspConfig, InputResampling, InputStageDelay, InputTileControls,
+};
 pub use waiter::{WaitFn, Waiter, WakeFn};
 
 use crate::cpu::ThreadPlacement;
@@ -58,56 +60,140 @@ const CMD_INPUT_DSD_INTERP: u32 = 10;
 // it is still hot, rather than rereading the whole high-rate PCM tile later.
 const DSD_SUBTILE_SAMPLES: usize = 16_384;
 
+/// One bank of section states and the chain it belongs to.
+struct EqBank {
+    states: Box<[SvfState]>,
+    /// [`CompiledEq::id`] of the chain the states belong to; `None` when free.
+    id: Option<u64>,
+}
+
 /// The parametric EQ of one channel, at the cascade input rate (the chain's running rate).
 ///
-/// The compiled chain is the caller's ([`EqControls`]); the stage owns only what changes while it
-/// runs: one [`SvfState`] per section and a subtile scratch. Both are sized for the largest chain
-/// ([`EQ_MAX_SECTIONS_PER_CHANNEL`] sections) when the channel state is built, whether or not a chain
-/// is set then, because a chain can appear later without a rebuild. Processing never allocates,
-/// locks or frees.
+/// The compiled chains are the caller's ([`EqControls`]); the stage owns only what changes while it
+/// runs: two banks of [`SvfState`]s ([`EQ_MAX_SECTIONS_PER_CHANNEL`] sections each, so a chain and
+/// its fade partner each have one) and two subtile scratches. All of it is sized when the channel
+/// state is built, whether or not a chain is set then, because a chain can appear later without a
+/// rebuild. Processing never allocates, locks or frees.
+///
+/// Bank rule, at every [`process`](Self::process) call: a bank whose chain is neither the current
+/// nor the incoming one is freed (a chain that leaves and returns starts from zero); a chain uses the
+/// bank tagged with its id, or takes a free bank, zeroed. At most two chains are referenced, so one
+/// is always free. A promotion (`current = incoming`, no fade) needs nothing: the bank follows the id.
 struct EqStage {
     /// This channel's index into the chain ([`CompiledEq::process`]).
     channel: usize,
-    states: Box<[SvfState]>,
-    /// [`CompiledEq::id`] of the chain the states belong to; `None` after a subtile without a chain.
-    chain_id: Option<u64>,
+    banks: [EqBank; 2],
+    /// Crossfade length in samples at this rate.
+    fade_samples: usize,
+    /// The current chain's output (also the mixed output) and the incoming chain's, per subtile.
     scratch: Vec<f64>,
+    incoming: Vec<f64>,
 }
 
 impl EqStage {
-    fn new(channel: usize, subtile_frames: usize) -> Self {
+    fn new(channel: usize, rate: PcmRateHz, subtile_frames: usize) -> Self {
+        let bank = || EqBank {
+            states: vec![SvfState::ZERO; EQ_MAX_SECTIONS_PER_CHANNEL].into_boxed_slice(),
+            id: None,
+        };
         let mut scratch = vec![0.0; subtile_frames];
         pretouch(&mut scratch);
+        let mut incoming = vec![0.0; subtile_frames];
+        pretouch(&mut incoming);
         Self {
             channel,
-            states: vec![SvfState::ZERO; EQ_MAX_SECTIONS_PER_CHANNEL].into_boxed_slice(),
-            chain_id: None,
+            banks: [bank(), bank()],
+            fade_samples: audigma_dsp::eq_fade_samples(rate),
             scratch,
+            incoming,
         }
     }
 
-    /// Runs `chain` over `tile` into the scratch. A chain other than the last one starts from zeroed
-    /// states: a hard switch, with no fade.
-    #[inline]
-    fn process(&mut self, chain: &CompiledEq, tile: &[f64]) -> &[f64] {
-        if self.chain_id != Some(chain.id()) {
-            self.states.fill(SvfState::ZERO);
-            self.chain_id = Some(chain.id());
+    /// The bank of chain `id`: its tagged one, or a free one, zeroed and tagged.
+    fn bank_of(&mut self, id: u64) -> usize {
+        if let Some(index) = self.banks.iter().position(|bank| bank.id == Some(id)) {
+            return index;
         }
-        let out = &mut self.scratch[..tile.len()];
-        out.copy_from_slice(tile);
-        chain.process(self.channel, &mut self.states, out);
+        let index = self
+            .banks
+            .iter()
+            .position(|bank| bank.id.is_none())
+            .expect("two banks cover the current and the incoming chain");
+        self.banks[index].states.fill(SvfState::ZERO);
+        self.banks[index].id = Some(id);
+        index
+    }
+
+    /// Runs `eq` over `tile`, which starts `offset` samples into the dispatch's EQ-site samples.
+    /// Returns `tile` itself when there is no chain and no fade.
+    #[inline]
+    fn process<'a>(&'a mut self, tile: &'a [f64], eq: EqControls<'_>, offset: usize) -> &'a [f64] {
+        let current_id = eq.current.map(CompiledEq::id);
+        let incoming_id = eq.fade.and_then(|fade| fade.incoming).map(CompiledEq::id);
+        debug_assert!(
+            current_id.is_none() || current_id != incoming_id,
+            "a fade needs two different chains"
+        );
+        for bank in &mut self.banks {
+            if bank.id.is_some() && bank.id != current_id && bank.id != incoming_id {
+                bank.id = None;
+            }
+        }
+        let current_bank = current_id.map(|id| self.bank_of(id));
+        let incoming_bank = incoming_id.map(|id| self.bank_of(id));
+        if eq.current.is_none() && eq.fade.is_none() {
+            return tile;
+        }
+
+        let n = tile.len();
+        // Samples `i` of the tile with `p = offset + i - start`: the current chain runs for p < F,
+        // the incoming one from p >= 0.
+        let (current_end, incoming_begin) = match eq.fade {
+            None => (n, n),
+            Some(fade) => {
+                let begin = fade.start - offset as i64;
+                (
+                    (begin + self.fade_samples as i64).clamp(0, n as i64) as usize,
+                    begin.clamp(0, n as i64) as usize,
+                )
+            }
+        };
+
+        let out = &mut self.scratch[..n];
+        out[..current_end].copy_from_slice(&tile[..current_end]);
+        if let (Some(chain), Some(bank)) = (eq.current, current_bank) {
+            chain.process(
+                self.channel,
+                &mut self.banks[bank].states,
+                &mut out[..current_end],
+            );
+        }
+        let Some(fade) = eq.fade else {
+            return out;
+        };
+        let inc = &mut self.incoming[..n - incoming_begin];
+        inc.copy_from_slice(&tile[incoming_begin..]);
+        if let (Some(chain), Some(bank)) = (fade.incoming, incoming_bank) {
+            chain.process(self.channel, &mut self.banks[bank].states, inc);
+        }
+        let f = self.fade_samples as f64;
+        for (i, out) in out.iter_mut().enumerate().skip(incoming_begin) {
+            let yi = inc[i - incoming_begin];
+            *out = if i < current_end {
+                let w = (offset as i64 + i as i64 - fade.start) as f64 / f;
+                (1.0 - w) * *out + w * yi
+            } else {
+                yi
+            };
+        }
         out
     }
 
-    /// A subtile ran without a chain: whatever chain comes next starts from silence.
-    #[inline]
-    fn bypass(&mut self) {
-        self.chain_id = None;
-    }
-
     fn reset(&mut self) {
-        self.states.fill(SvfState::ZERO);
+        for bank in &mut self.banks {
+            bank.states.fill(SvfState::ZERO);
+            bank.id = None;
+        }
     }
 }
 
@@ -115,7 +201,7 @@ impl EqStage {
 ///
 /// It runs per subtile, after the input stage and the slewed software gain, and hands the cascade
 /// either the input slice itself or the output of its stages:
-/// 1. the parametric EQ, when the dispatch carries a chain ([`EqControls`]);
+/// 1. the parametric EQ, when the dispatch carries a chain or a fade ([`EqControls`]);
 /// 2. the DC blocker, only for DSD targets (`Design.md §4.1`). It comes after the EQ, so it also
 ///    removes DC a low-shelf boost adds.
 ///
@@ -124,7 +210,7 @@ impl EqStage {
 ///
 /// Its stages are built for the cascade input rate (`PipelineTopology::intermediate_rate`), passed
 /// to [`PreCascade::new`]. For a DSD target that rate equals `bit_rate / 2^stages`, which
-/// `build_channel_states` verifies exactly before the blocker is built from it. The EQ chain's rate
+/// `build_channel_states` verifies exactly before the blocker is built from it. The EQ chains' rate
 /// is checked against the same rate when the controls are published.
 struct PreCascade {
     eq: EqStage,
@@ -142,23 +228,18 @@ impl PreCascade {
             Vec::new()
         };
         Self {
-            eq: EqStage::new(channel, subtile_frames),
+            eq: EqStage::new(channel, rate, subtile_frames),
             dc,
             scratch,
         }
     }
 
-    /// Returns the slice to feed the cascade for this subtile: `tile` itself when no stage is
-    /// active, otherwise the stages' output in a scratch.
+    /// Returns the slice to feed the cascade for this subtile, which starts `offset` EQ-site samples
+    /// into the dispatch: `tile` itself when no stage is active, otherwise the stages' output in a
+    /// scratch.
     #[inline]
-    fn process<'a>(&'a mut self, tile: &'a [f64], eq: Option<&CompiledEq>) -> &'a [f64] {
-        let input = match eq {
-            Some(chain) => self.eq.process(chain, tile),
-            None => {
-                self.eq.bypass();
-                tile
-            }
-        };
+    fn process<'a>(&'a mut self, tile: &'a [f64], eq: EqControls<'_>, offset: usize) -> &'a [f64] {
+        let input = self.eq.process(tile, eq, offset);
         match &mut self.dc {
             Some(blocker) => {
                 let out = &mut self.scratch[..input.len()];
@@ -180,17 +261,18 @@ impl PreCascade {
 fn process_pcm_tile(
     cascade: &mut HalfBandCascade,
     pre: &mut PreCascade,
-    eq: Option<&CompiledEq>,
+    eq: EqControls<'_>,
     input: &[f64],
     output: &mut [f64],
     subtile_frames: usize,
 ) -> Result<(), EngineError> {
     let subtile_samples = subtile_frames * cascade.rate_multiplier();
-    for (tile, out) in input
+    for (index, (tile, out)) in input
         .chunks(subtile_frames)
         .zip(output.chunks_mut(subtile_samples))
+        .enumerate()
     {
-        cascade.process_tile(pre.process(tile, eq), out)?;
+        cascade.process_tile(pre.process(tile, eq, index * subtile_frames), out)?;
     }
     Ok(())
 }
@@ -200,7 +282,7 @@ fn process_dsd_tile(
     cascade: &mut HalfBandCascade,
     modulator: &mut Modulator,
     pre: &mut PreCascade,
-    eq: Option<&CompiledEq>,
+    eq: EqControls<'_>,
     input: &[f64],
     pcm: &mut [f64],
     dsd: &mut [u8],
@@ -218,12 +300,13 @@ fn process_dsd_tile(
 
     let subtile_samples = subtile_frames * cascade.rate_multiplier();
     let mut result = Ok(());
-    for ((tile, out_pcm), out_dsd) in input
+    for (index, ((tile, out_pcm), out_dsd)) in input
         .chunks(subtile_frames)
         .zip(pcm.chunks_mut(subtile_samples))
         .zip(dsd.chunks_mut(subtile_samples / 8))
+        .enumerate()
     {
-        cascade.process_tile(pre.process(tile, eq), out_pcm)?;
+        cascade.process_tile(pre.process(tile, eq, index * subtile_frames), out_pcm)?;
         // On OverloadPolicy::Error, finish the FIR but stop advancing the
         // modulator. Both states and the PCM view then match whole-tile execution.
         if result.is_ok() {
@@ -292,13 +375,16 @@ struct InputControlBuffer {
     /// [`publish`](Self::publish), cleared by [`retire`](Self::retire); see `publish` for why the
     /// workers' reads are sound.
     eq_current: UnsafeCell<Option<NonNull<CompiledEq>>>,
+    /// [`EqControls::fade`] of the dispatch in flight: the incoming chain pointer and `start`. Same
+    /// lifecycle and safety argument as `eq_current`.
+    eq_fade: UnsafeCell<Option<(Option<NonNull<CompiledEq>>, i64)>>,
 }
 
 // SAFETY: The coordinator writes only while every worker is stopped at the
 // completion barrier. Workers read after acquiring their target generation and
 // release all references before publishing their completed generation.
 unsafe impl Sync for InputControlBuffer {}
-// SAFETY: Only `eq_current` keeps the auto trait from applying. It points to a `CompiledEq`,
+// SAFETY: Only `eq_current` and `eq_fade` keep the auto trait from applying. They point to `CompiledEq`s,
 // which is plain immutable data (`Send + Sync`), and is dereferenced only under the barrier
 // contract of `publish`, whichever thread holds the buffer.
 unsafe impl Send for InputControlBuffer {}
@@ -311,22 +397,23 @@ impl InputControlBuffer {
             gain: UnsafeCell::new(GainRamp::constant(1.0)),
             drift_ppm: AtomicU64::new(0.0f64.to_bits()),
             eq_current: UnsafeCell::new(None),
+            eq_fade: UnsafeCell::new(None),
         }
     }
 
     /// SAFETY: Every worker must have completed the preceding dispatch.
     ///
-    /// The EQ chain is stored as a pointer derived from the caller's `&CompiledEq`. Reading it
+    /// The EQ chains (current and incoming) are stored as pointers derived from the caller's `&CompiledEq`s. Reading it
     /// back as a reference is sound because:
     /// - the only publisher is `process_input_*`, which takes the controls by value for the
-    ///   whole call, so the caller's borrow of the chain outlives the call;
+    ///   whole call, so the caller's borrows of the chains outlive the call;
     /// - that call returns only after `dispatch_command` observed every worker's completed
     ///   generation (or its thread ended), and workers derive the reference in
     ///   [`controls`](Self::controls) inside one `ChannelState::run` and drop it before they
     ///   publish completion, so no worker reads it after the call returns;
     /// - the coordinator [`retire`](Self::retire)s the pointer right after the dispatch, so no
     ///   later command can see it; every command that reads it publishes first;
-    /// - the chain is only read (`CompiledEq::process` takes `&self`), so concurrent workers
+    /// - the chains are only read (`CompiledEq::process` takes `&self`), so concurrent workers
     ///   sharing it do not race.
     unsafe fn publish(&self, controls: InputTileControls<'_>) {
         let gains = unsafe { &mut *self.frame_gains.get() };
@@ -337,25 +424,36 @@ impl InputControlBuffer {
         self.drift_ppm
             .store(controls.drift_ppm.to_bits(), Ordering::Relaxed);
         unsafe { *self.eq_current.get() = controls.eq.current.map(NonNull::from) };
+        unsafe {
+            *self.eq_fade.get() = controls
+                .eq
+                .fade
+                .map(|fade| (fade.incoming.map(NonNull::from), fade.start));
+        };
     }
 
-    /// Drops the EQ pointer of the finished dispatch.
+    /// Drops the EQ pointers of the finished dispatch.
     ///
     /// SAFETY: Every worker must have completed the dispatch that used it.
     unsafe fn retire(&self) {
         unsafe { *self.eq_current.get() = None };
+        unsafe { *self.eq_fade.get() = None };
     }
 
     /// SAFETY: Called only by a worker between its acquire/release barriers.
     unsafe fn controls(&self) -> InputTileControls<'_> {
         let gains = unsafe { &*self.frame_gains.get() };
-        // SAFETY: see `publish`: the chain is alive for the whole dispatch.
+        // SAFETY: see `publish`: the chains are alive for the whole dispatch.
         let current = unsafe { (*self.eq_current.get()).map(|chain| chain.as_ref()) };
+        let fade = unsafe { *self.eq_fade.get() }.map(|(incoming, start)| EqFade {
+            incoming: incoming.map(|chain| unsafe { chain.as_ref() }),
+            start,
+        });
         InputTileControls {
             frame_gains: &gains[..self.frames.load(Ordering::Relaxed)],
             gain: unsafe { *self.gain.get() },
             drift_ppm: f64::from_bits(self.drift_ppm.load(Ordering::Relaxed)),
-            eq: EqControls { current },
+            eq: EqControls { current, fade },
         }
     }
 }
@@ -417,7 +515,7 @@ impl ChannelState {
                         &mut self.cascade,
                         m,
                         &mut self.pre,
-                        None,
+                        EqControls::none(),
                         in_slice,
                         pcm_out,
                         dsd_out,
@@ -431,7 +529,7 @@ impl ChannelState {
                     process_pcm_tile(
                         &mut self.cascade,
                         &mut self.pre,
-                        None,
+                        EqControls::none(),
                         in_slice,
                         pcm_out,
                         subtile_frames,
@@ -447,7 +545,7 @@ impl ChannelState {
                     })?;
                     let control_buffer = self.input_controls.as_ref().unwrap();
                     let controls = unsafe { control_buffer.controls() };
-                    let eq = controls.eq.current;
+                    let eq = controls.eq;
                     let in_len = input_len;
                     let prepared = if matches!(cmd, CMD_INPUT_DSD | CMD_INPUT_DSD_INTERP) {
                         let input = unsafe { &*self.buffers.dsd_in_buf.get() };
@@ -1166,6 +1264,13 @@ impl ChannelWorkerPool {
         self.cascade_input_rate
     }
 
+    /// Length in EQ-site samples of the crossfade between two EQ chains at this pool's cascade input
+    /// rate ([`audigma_dsp::eq_fade_samples`]): the `F` of [`EqControls`].
+    #[inline]
+    pub fn eq_fade_samples(&self) -> usize {
+        audigma_dsp::eq_fade_samples(self.cascade_input_rate)
+    }
+
     /// Cumulative overload count across all channels.
     #[inline]
     pub fn total_overload_count(&self) -> u64 {
@@ -1404,16 +1509,17 @@ impl ChannelWorkerPool {
             ));
         }
         config.validate_controls(controls)?;
-        if let Some(chain) = controls.eq.current
-            && (chain.channel_count() != self.channels() || chain.rate() != self.cascade_input_rate)
-        {
-            return Err(EngineError::Pipeline(format!(
-                "EQ chain compiled for {} channels at {} Hz; the pool runs {} channels at {} Hz",
-                chain.channel_count(),
-                chain.rate().get(),
-                self.channels(),
-                self.cascade_input_rate.get()
-            )));
+        let incoming = controls.eq.fade.and_then(|fade| fade.incoming);
+        for chain in [controls.eq.current, incoming].into_iter().flatten() {
+            if chain.channel_count() != self.channels() || chain.rate() != self.cascade_input_rate {
+                return Err(EngineError::Pipeline(format!(
+                    "EQ chain compiled for {} channels at {} Hz; the pool runs {} channels at {} Hz",
+                    chain.channel_count(),
+                    chain.rate().get(),
+                    self.channels(),
+                    self.cascade_input_rate.get()
+                )));
+            }
         }
         // The synchronous dispatch API guarantees the previous job is complete.
         unsafe { self.input_controls.as_ref().unwrap().publish(controls) };
@@ -1624,7 +1730,7 @@ mod tests {
                             &mut tiled,
                             &mut actual_mod,
                             &mut PreCascade::new(0, PcmRateHz::PCM_44100, false, subtile_frames),
-                            None,
+                            EqControls::none(),
                             &input,
                             actual_pcm,
                             actual_dsd,
@@ -1672,7 +1778,7 @@ mod tests {
                         &mut tiled,
                         &mut actual_mod,
                         &mut PreCascade::new(0, PcmRateHz::PCM_44100, false, subtile_frames),
-                        None,
+                        EqControls::none(),
                         &input,
                         &mut actual_pcm[..96 * mult],
                         &mut actual_dsd[..96 * mult / 8],
@@ -2053,8 +2159,12 @@ mod tests {
             .collect();
         let run = |pre: &mut PreCascade, chain: Option<&CompiledEq>| {
             let mut out = Vec::new();
-            for tile in input.chunks(SUBTILE) {
-                out.extend_from_slice(pre.process(tile, chain));
+            for (index, tile) in input.chunks(SUBTILE).enumerate() {
+                out.extend_from_slice(pre.process(
+                    tile,
+                    EqControls::current(chain),
+                    index * SUBTILE,
+                ));
             }
             out
         };
@@ -2104,6 +2214,9 @@ mod tests {
     fn test_pre_cascade_without_chain_passes_pcm_through() {
         let mut pre = PreCascade::new(0, PcmRateHz::PCM_44100, false, 16);
         let tile = [0.25, -0.5, 1.0];
-        assert!(std::ptr::eq(pre.process(&tile, None), &tile[..]));
+        assert!(std::ptr::eq(
+            pre.process(&tile, EqControls::none(), 0),
+            &tile[..]
+        ));
     }
 }

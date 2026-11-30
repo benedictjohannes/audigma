@@ -60,6 +60,6 @@ pub use traits::{
 };
 pub use transport::{pack_and_write_stereo_dsd, write_output_all};
 pub use worker::{
-    ChannelWorkerPool, EqControls, InputDspConfig, InputResampling, InputStageDelay,
+    ChannelWorkerPool, EqControls, EqFade, InputDspConfig, InputResampling, InputStageDelay,
     InputTileControls, TargetDsdConfig, ThreadInitHook, WaitFn, Waiter, WakeFn, WorkerSetup,
 };

@@ -46,27 +46,81 @@ pub struct InputTileControls<'a> {
 /// The parametric EQ of one dispatch. The chain runs per channel at the cascade input rate, after the
 /// input stage and the software gain, before the DC blocker.
 ///
-/// The workers borrow the chain only while the dispatch runs; the caller keeps ownership and decides
-/// when a chain changes. Each channel keeps its section states keyed by [`CompiledEq::id`]: a chain
-/// with a different id than the one the channel ran last starts from zeroed states (a hard switch),
-/// and a dispatch that produces samples without a chain forgets the id, so the same chain coming
-/// back starts from zero too. Every reset zeroes the states. The chain must be compiled for the
-/// pool's channel count and cascade input rate; a mismatch is refused before dispatch.
+/// The workers borrow the chains only while the dispatch runs; the caller keeps ownership and decides
+/// when a chain changes and when a fade starts.
+///
+/// **Crossfade.** With `fade: None` the dispatch runs `current` (no EQ for `None`). With a fade it
+/// moves from `current` to `fade.incoming` over [`eq_fade_samples`](audigma_dsp::eq_fade_samples)
+/// `F` EQ-site samples, linear in amplitude. Count the dispatch's EQ-site samples (the samples the
+/// input stage hands the EQ, across all its subtiles) as `k = 0, 1, ...` and let
+/// `p = k - fade.start`: for `p < 0` the output is the current chain's, for `0 <= p < F` it is
+/// `(1 - w) * yc + w * yi` with `w = p / F`, and for `p >= F` it is the incoming chain's. `None` on
+/// either side is a chain-less path, so a fade to or from no EQ is a crossfade with the dry signal.
+///
+/// **State banks.** Each channel keeps two banks of section states, each tagged with the
+/// [`CompiledEq::id`] it belongs to. A chain referenced by the dispatch (`current` or `incoming`)
+/// keeps its bank across dispatches; a chain not referenced loses it, so it starts from zero when it
+/// next appears. A chain with no bank takes a free one, zeroed. The incoming chain processes
+/// nothing before `p = 0`, so its states are zero exactly at its first sample and its ring-up
+/// happens under the fade. The current chain processes nothing from `p = F` on.
+///
+/// **Caller contract.**
+/// - `start` is relative to this dispatch's first EQ-site sample, in cascade-input-rate samples: it is
+///   negative once the fade began in an earlier dispatch, so the caller advances it by the number of
+///   samples each dispatch produced ([`InputStageDelay`] places it relative to an input frame).
+/// - `start` may also lie at or beyond this dispatch's length (a fade scheduled ahead): the incoming
+///   chain then gets its bank, zeroed, but processes nothing and the output is the current chain's.
+/// - The incoming chain's id differs from the current one's (the same chain is a no-op the caller
+///   skips; debug-asserted).
+/// - The incoming chain must not change until the fade ends (`p >= F` for the whole dispatch). The
+///   caller then promotes it (`current = incoming`, `fade = None`) and the bank follows the id.
+/// - Every chain must be compiled for the pool's channel count and cascade input rate; a mismatch is
+///   refused before dispatch.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EqControls<'a> {
     /// The chain this dispatch runs; `None` runs no EQ, bit-identical to a pipeline without the stage.
     pub current: Option<&'a CompiledEq>,
+    /// A crossfade from `current` to another chain, if one is running.
+    pub fade: Option<EqFade<'a>>,
+}
+
+/// A running EQ crossfade, see [`EqControls`].
+#[derive(Debug, Clone, Copy)]
+pub struct EqFade<'a> {
+    /// The chain faded in; `None` fades to no EQ.
+    pub incoming: Option<&'a CompiledEq>,
+    /// First sample of the fade (weight 0), in cascade-input-rate samples relative to this dispatch's
+    /// first EQ-site sample. Negative once the fade began in an earlier dispatch.
+    pub start: i64,
 }
 
 impl<'a> EqControls<'a> {
     /// No EQ.
     pub const fn none() -> Self {
-        Self { current: None }
+        Self {
+            current: None,
+            fade: None,
+        }
     }
 
     /// Runs `chain` (or nothing for `None`) for the whole dispatch.
     pub const fn current(chain: Option<&'a CompiledEq>) -> Self {
-        Self { current: chain }
+        Self {
+            current: chain,
+            fade: None,
+        }
+    }
+
+    /// Fades from `current` to `incoming` (either may be `None`, no EQ), starting at `start`.
+    pub const fn fading(
+        current: Option<&'a CompiledEq>,
+        incoming: Option<&'a CompiledEq>,
+        start: i64,
+    ) -> Self {
+        Self {
+            current,
+            fade: Some(EqFade { incoming, start }),
+        }
     }
 }
 

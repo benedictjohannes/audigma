@@ -25,10 +25,18 @@ use thiserror::Error;
 
 use crate::rates::PcmRateHz;
 
+/// Samples of the EQ crossfade at the EQ site running at `rate`: [`EQ_CROSSFADE_SECONDS`] rounded to a
+/// whole sample (882 at 44.1 kHz).
+pub fn eq_fade_samples(rate: PcmRateHz) -> usize {
+    (EQ_CROSSFADE_SECONDS * f64::from(rate.get())).round() as usize
+}
+
 /// Most filters one preset (one slot) may hold.
 pub const EQ_MAX_FILTERS_PER_PRESET: usize = 32;
 /// Capacity of a compiled channel chain: primary + overlay, one section per filter, preallocated.
 pub const EQ_MAX_SECTIONS_PER_CHANNEL: usize = 2 * EQ_MAX_FILTERS_PER_PRESET;
+/// Length of the crossfade between two EQ chains, in seconds (linear in amplitude).
+pub const EQ_CROSSFADE_SECONDS: f64 = 0.020;
 /// Default `q` when a filter omits it: the cookbook's shelf slope `S = 1`, Butterworth for the passes.
 pub const EQ_DEFAULT_Q: f64 = FRAC_1_SQRT_2;
 /// Lowest accepted `freq_hz`.
