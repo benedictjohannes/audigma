@@ -21,9 +21,10 @@ use audigma_configurator::live::{
     ApplyReport, ConfigDocument, ConfigError, FileComparison, SaveOutcome,
 };
 use audigma_configurator::writer::{self, CommentLevel, WriteOptions};
+use audigma_dsp::PreampMode;
 use audigma_dsp::rates::PcmRateHz;
 use audigma_engine::{ConfigStatus, DaemonControlHandle, DaemonState, LivePipeline};
-use audigma_settings::{ApplyTier, Change, Settings, SettingsError};
+use audigma_settings::{ApplyTier, Change, EqConfig, Settings, SettingsError};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CliError;
@@ -83,6 +84,30 @@ pub struct DaemonConfig {
     apply_lock: Mutex<()>,
     /// The apply waiting for a rebuild or session restart to be taken.
     waiter: Mutex<Option<mpsc::Sender<Result<(), String>>>>,
+    /// The EQ source the running or about-to-run pipeline has. Updated only when a chain is
+    /// published or a pipeline starts ([`Self::eq_pipeline_starting`]); an apply with no running
+    /// site leaves it alone.
+    eq_published: Mutex<EqSource>,
+}
+
+/// Everything a compiled EQ chain depends on besides the running rate.
+#[derive(Debug, Clone, PartialEq)]
+struct EqSource {
+    config: EqConfig,
+    channel_positions: Vec<String>,
+}
+
+impl EqSource {
+    fn of(settings: &Settings) -> Self {
+        Self {
+            config: settings.eq_config().clone(),
+            channel_positions: settings
+                .input
+                .clone()
+                .unwrap_or_default()
+                .resolved_channel_positions(),
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -132,6 +157,7 @@ impl DaemonConfig {
         desired: Settings,
     ) -> Arc<Self> {
         let effective = runnable(&desired, &instance);
+        let eq_published = Mutex::new(EqSource::of(&effective));
         let config = Arc::new(Self {
             path,
             instance,
@@ -144,6 +170,7 @@ impl DaemonConfig {
             }),
             apply_lock: Mutex::new(()),
             waiter: Mutex::new(None),
+            eq_published,
         });
         config.publish_status();
         config
@@ -159,7 +186,12 @@ impl DaemonConfig {
     }
 
     /// Publishes the live-tier values of `settings` to the running pipeline: the configured
-    /// gains (the streaming loop slews to them) and the log level.
+    /// gains (the streaming loop slews to them), the log level and the EQ.
+    ///
+    /// The EQ is compiled here, off the real-time thread, for the running rate, only when its source
+    /// (the `[eq]` section and the channel positions) differs from the last published one, so a
+    /// gain-only apply never fades. With no pipeline running nothing is published or recorded: the
+    /// next pipeline is reconciled by [`Self::eq_pipeline_starting`].
     pub fn publish_live(&self, settings: &Settings) -> Result<(), String> {
         let rate = self.current_input_rate();
         let plan = settings
@@ -172,6 +204,76 @@ impl DaemonConfig {
         );
         let level = settings.logging.as_ref().and_then(|l| l.level.as_deref());
         audigma_log::apply_settings_level(level).map_err(|e| e.to_string())?;
+        self.publish_eq(settings)
+    }
+
+    /// Publishes the EQ of `settings` if it differs from what the running pipeline has. Holds the
+    /// `eq_published` lock across the site check and the publish, so it serialises with
+    /// [`Self::eq_pipeline_starting`]. With no running site nothing is recorded: the pipeline that
+    /// starts next learns the effective settings from `eq_pipeline_starting`.
+    fn publish_eq(&self, settings: &Settings) -> Result<(), String> {
+        let mut published = lock(&self.eq_published);
+        let Some((rate, channels)) = self.control.eq_running_site() else {
+            return Ok(());
+        };
+        let source = EqSource::of(settings);
+        if *published == source {
+            return Ok(());
+        }
+        self.compile_and_publish(settings, &source, rate, channels)?;
+        *published = source;
+        Ok(())
+    }
+
+    fn compile_and_publish(
+        &self,
+        settings: &Settings,
+        source: &EqSource,
+        rate: PcmRateHz,
+        channels: usize,
+    ) -> Result<(), String> {
+        let chain = settings
+            .compile_eq(&source.channel_positions, rate, PreampMode::Auto)
+            .map_err(|e| e.to_string())?;
+        if let Some(chain) = &chain
+            && chain.channel_count() != channels
+        {
+            return Err(format!(
+                "input.channel_positions names {} channels, the stream has {channels}",
+                chain.channel_count()
+            ));
+        }
+        self.control.publish_eq(chain.map(Arc::new));
+        Ok(())
+    }
+
+    /// Call right before a streaming run starts on a pipeline prepared from `prepared_from`, whose
+    /// EQ site is `rate` and `channels`. Closes the window between `LivePipeline::prepare` and the
+    /// loop going live: an apply in that window saw no running site and published nothing, so if
+    /// the effective settings' EQ differs from `prepared_from`'s it is compiled and published here
+    /// (the loop takes it on its first tile and fades in).
+    ///
+    /// The running site is set first, then `eq_published` is locked, the same lock `publish_live`
+    /// holds while it reads the site, so an apply lands on one side of this call. An apply that
+    /// both sees the site and is seen by the comparison here publishes twice; the two chains are
+    /// identical and the cost is an inaudible fade between them.
+    pub fn eq_pipeline_starting(
+        &self,
+        prepared_from: &Settings,
+        rate: PcmRateHz,
+        channels: usize,
+    ) -> Result<(), String> {
+        self.control.set_eq_running_site(Some((rate, channels)));
+        let mut published = lock(&self.eq_published);
+        let effective = self.effective();
+        let source = EqSource::of(&effective);
+        let prepared = EqSource::of(prepared_from);
+        if source != prepared {
+            self.compile_and_publish(&effective, &source, rate, channels)?;
+            *published = source;
+        } else {
+            *published = prepared;
+        }
         Ok(())
     }
 
@@ -581,5 +683,50 @@ mod tests {
             assert_eq!(c.state(), ConfigState::Unsaved);
             assert!(c.unsaved().is_empty() && c.issue().is_some());
         }
+    }
+
+    #[test]
+    fn an_edit_between_prepare_and_run_is_published_when_the_pipeline_starts() {
+        use audigma_engine::DaemonOutputFormat;
+        let dir = std::env::temp_dir().join(format!("audigma-eqstart-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let eq = "\n[eq]\nprimary = \"a\"\n\n[eq.presets.a]\nfilters = \
+                  [{ type = \"peaking\", freq_hz = 1000.0, gain_db = 3.0 }]\n";
+        let e1 = Settings::from_toml_str(FILE).unwrap();
+        let e2 = Settings::from_toml_str(&format!("{FILE}{eq}")).unwrap();
+        let control =
+            DaemonControlHandle::new(44_100, DaemonOutputFormat::Pcm, 192_000, "linear", 0.0);
+        let config = DaemonConfig::new(
+            dir.join("config.toml"),
+            Instance::with_base_dir("default", dir.clone()).unwrap(),
+            control.clone(),
+            FILE.to_string(),
+            e1.clone(),
+        );
+        // The pipeline was prepared from E1; an apply then makes E2 effective with no site set.
+        lock(&config.state).effective = runnable(&e2, &config.instance);
+        let g0 = control.eq_generation();
+        config.publish_live(&e2).unwrap();
+        assert_eq!(
+            control.eq_generation(),
+            g0,
+            "no running site: nothing published"
+        );
+
+        let rate = PcmRateHz::PCM_44100;
+        config.eq_pipeline_starting(&e1, rate, 2).unwrap();
+        assert_eq!(
+            control.eq_generation(),
+            g0 + 1,
+            "the lost edit is published"
+        );
+        assert_eq!(control.eq_running_site(), Some((rate, 2)));
+        // The same source is not published again.
+        config.publish_live(&e2).unwrap();
+        assert_eq!(control.eq_generation(), g0 + 1);
+
+        // Prepared from what is effective: nothing to reconcile.
+        config.eq_pipeline_starting(&e2, rate, 2).unwrap();
+        assert_eq!(control.eq_generation(), g0 + 1);
     }
 }

@@ -12,6 +12,7 @@
 pub mod asrc;
 pub mod cpu;
 pub mod decimator;
+pub mod eq_resolver;
 pub mod gain_slew;
 pub mod late;
 pub mod lifecycle;

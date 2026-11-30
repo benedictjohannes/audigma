@@ -1081,6 +1081,15 @@ fn run_session(
                         let input = input_driver.as_mut().unwrap();
                         let output = current_output.as_mut().unwrap();
 
+                        // An EQ edit applied since `prepare` saw no running site: reconcile it now.
+                        if let Err(e) = config.eq_pipeline_starting(
+                            &current_settings,
+                            pipeline.intermediate_rate(),
+                            usize::from(channels),
+                        ) {
+                            tracing::warn!(target: "audigma::daemon", "EQ not applied to the starting pipeline: {e}");
+                        }
+
                         // Run streaming loop
                         match pipeline.run_streaming_with_session(
                             &mut dsp_session,

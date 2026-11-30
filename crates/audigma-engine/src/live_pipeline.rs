@@ -15,6 +15,7 @@
 //! - Monitored live telemetry exported via shared state.
 
 use crate::asrc::{ClockDriftConfig, ClockDriftController, ClockDriftError, DriftMode};
+use crate::eq_resolver::{EqResolver, EqSlot};
 use crate::gain_slew::GainSlew;
 use crate::late::{HeadroomSource, LateCounterSource, LateCounters, LateTileMonitor};
 use crate::lifecycle::{
@@ -26,7 +27,7 @@ use crate::processor::TileProcessor;
 use crate::traits::{AudioInput, AudioOutput, EngineError};
 use crate::transport::{pack_and_write_stereo_dsd, write_output_all};
 use crate::worker::{
-    EqControls, InputDspConfig, InputResampling, InputTileControls, TargetDsdConfig, WorkerSetup,
+    InputDspConfig, InputResampling, InputTileControls, TargetDsdConfig, WorkerSetup,
 };
 use audigma_dsp::config::{SampleFormat, TargetRateSpec};
 use audigma_dsp::ftz::ScopedFtzDaz;
@@ -35,6 +36,7 @@ use audigma_dsp::{CompiledEq, PcmQuantizer, PreampMode};
 use audigma_format::dop::DopPacker;
 use audigma_format::dsd_u32::STEREO_DSD_U32_FRAME_BYTES;
 use audigma_settings::{ResolvedPipelinePlan, Settings};
+use rtrb::{Consumer, Producer, RingBuffer};
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -446,6 +448,81 @@ pub struct DaemonControlHandle {
     telemetry: Arc<TelemetryState>,
     lifecycle: Arc<PauseResume>,
     daemon_start: Instant,
+    eq: Arc<EqChannel>,
+}
+
+/// Capacity of the EQ return queue: more than the resolver can have outstanding (its backlog holds
+/// four) so that a drain per apply keeps up with any edit rate the fade allows.
+const EQ_RETURN_QUEUE_CAPACITY: usize = 16;
+
+/// The apply thread's side of live EQ changes, shared by every clone
+/// of the [`DaemonControlHandle`].
+///
+/// # Return queue
+/// The streaming loop must never free memory, and the last reference to a retired
+/// `Arc<CompiledEq>` is held by the loop's [`EqResolver`]. Instead of dropping it, the resolver
+/// pushes it into the `returns` ring, and [`DaemonControlHandle::publish_eq`] drains the ring on the
+/// apply thread, so the chain is freed there. This is the codebase's first drop queue. The loop
+/// takes the producer when a run starts and puts it back when the run ends; chains left in the ring
+/// between runs are drained by the next publish.
+struct EqChannel {
+    /// Outer `Some` is a change not yet taken by the loop; inner `None` is "no EQ".
+    slot: EqSlot,
+    /// Bumped (`Release`) after every publish.
+    generation: AtomicU64,
+    /// `rate_hz << 16 | channels` of the running pipeline's EQ site, 0 when none runs.
+    running: AtomicU64,
+    returns_rx: Mutex<Consumer<Arc<CompiledEq>>>,
+    returns_tx: Mutex<Option<Producer<Arc<CompiledEq>>>>,
+}
+
+impl EqChannel {
+    fn new() -> Self {
+        let (tx, rx) = RingBuffer::new(EQ_RETURN_QUEUE_CAPACITY);
+        Self {
+            slot: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            running: AtomicU64::new(0),
+            returns_rx: Mutex::new(rx),
+            returns_tx: Mutex::new(Some(tx)),
+        }
+    }
+
+    fn set_running(&self, site: Option<(PcmRateHz, usize)>) {
+        let packed = site.map_or(0, |(rate, channels)| {
+            u64::from(rate.get()) << 16 | channels as u64
+        });
+        self.running.store(packed, Ordering::Release);
+    }
+}
+
+/// Marks the EQ site as running for one streaming run and holds the loop's end of the return queue.
+/// Dropping it (every exit path, errors included) clears the running site and hands the producer back.
+struct EqRun<'a> {
+    eq: &'a EqChannel,
+    returns: Option<Producer<Arc<CompiledEq>>>,
+}
+
+impl<'a> EqRun<'a> {
+    fn start(eq: &'a EqChannel, rate: PcmRateHz, channels: usize) -> Self {
+        let returns = lock_unpoisoned(&eq.returns_tx).take();
+        debug_assert!(
+            returns.is_some(),
+            "two streaming runs on one control handle"
+        );
+        eq.running.store(
+            u64::from(rate.get()) << 16 | channels as u64,
+            Ordering::Release,
+        );
+        Self { eq, returns }
+    }
+}
+
+impl Drop for EqRun<'_> {
+    fn drop(&mut self) {
+        self.eq.set_running(None);
+        *lock_unpoisoned(&self.eq.returns_tx) = self.returns.take();
+    }
 }
 
 impl DaemonControlHandle {
@@ -508,7 +585,44 @@ impl DaemonControlHandle {
             telemetry: Arc::new(telemetry),
             lifecycle: Arc::new(PauseResume::default()),
             daemon_start: Instant::now(),
+            eq: Arc::new(EqChannel::new()),
         }
+    }
+
+    /// The EQ site of the running pipeline: its cascade input rate and channel count. `None` when no
+    /// streaming run is active (the next pipeline compiles its own chain in `prepare`).
+    pub fn eq_running_site(&self) -> Option<(PcmRateHz, usize)> {
+        let packed = self.eq.running.load(Ordering::Acquire);
+        let rate = PcmRateHz::new((packed >> 16) as u32)?;
+        Some((rate, (packed & 0xFFFF) as usize))
+    }
+
+    /// Declares the EQ site of a pipeline about to run, so that [`Self::publish_eq`] callers know
+    /// where chains go. The streaming loop sets it again (idempotent) at run start and clears it at
+    /// run end.
+    pub fn set_eq_running_site(&self, site: Option<(PcmRateHz, usize)>) {
+        self.eq.set_running(site);
+    }
+
+    /// Publishes a new EQ chain to the running loop (`None` is the bypass); the loop takes it at its
+    /// next tile and crossfades (D7). Apply-thread only.
+    ///
+    /// First drains the return queue, so chains the loop retired are freed here, then replaces the
+    /// slot. A change the loop has not taken yet is replaced and dropped here as well: the newest
+    /// wins.
+    pub fn publish_eq(&self, chain: Option<Arc<CompiledEq>>) {
+        {
+            let mut returns = lock_unpoisoned(&self.eq.returns_rx);
+            while returns.pop().is_ok() {}
+        }
+        let displaced = lock_unpoisoned(&self.eq.slot).replace(chain);
+        drop(displaced);
+        self.eq.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// The generation of the EQ slot: bumped by every [`Self::publish_eq`].
+    pub fn eq_generation(&self) -> u64 {
+        self.eq.generation.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1305,6 +1419,20 @@ impl LivePipeline {
         )?;
         let mult = processor.rate_multiplier();
 
+        // The EQ site is live from here to every exit of this run; `eq_run` hands the return queue's
+        // producer back and clears the site on drop.
+        let mut eq_run = EqRun::start(
+            &control.eq,
+            processor.cascade_input_rate(),
+            processor.channels(),
+        );
+        let mut eq_resolver = EqResolver::new(
+            self.eq.clone(),
+            processor.cascade_input_rate(),
+            processor.channels(),
+            processor.eq_fade_samples(),
+        );
+
         // Deadline-miss aggregation is enabled for every live streaming pipeline. The
         // aggregator owns its own non-real-time thread and only reads atomics updated by
         // the audio loop.
@@ -1757,6 +1885,10 @@ impl LivePipeline {
             // lock-free atomic publish; the audio loop adds no I/O or formatting.
             processor.set_buffer_fill_ms(input.buffer_fill_secs().map(|s| s * 1000.0));
 
+            let eq_returns = eq_run
+                .returns
+                .as_mut()
+                .expect("producer taken at run start");
             let controls = InputTileControls {
                 frame_gains: &frame_gains[..baseband_frames],
                 gain: gain_slew.next(
@@ -1766,9 +1898,7 @@ impl LivePipeline {
                     f64::from(asrc_in_rate.get()),
                 ),
                 drift_ppm: current_drift_ppm,
-                // Static for the life of this pipeline: an EQ edit takes effect at the next
-                // rebuild or rate switch until stage C2 adds the live chain slot and crossfade.
-                eq: EqControls::current(self.eq.as_deref()),
+                eq: eq_resolver.begin(&control.eq.slot, &control.eq.generation, eq_returns),
             };
             let t_dsp0 = Instant::now();
             let proc_len = if read_raw_dsd {
@@ -1782,6 +1912,7 @@ impl LivePipeline {
                     in_channels.iter().map(|ch| &ch[..input_units]).collect();
                 processor.process_input_pcm(&slices, controls)?
             };
+            eq_resolver.advance(proc_len, eq_returns);
             loop_probe.record_stages(
                 t_read1.saturating_duration_since(t_read0),
                 t_dsp0.saturating_duration_since(t_read1),

@@ -492,3 +492,71 @@ fn live_pipeline_compiles_the_eq_for_the_running_rate_and_positions() {
     assert_eq!(result.unwrap(), audigma_engine::StreamExitReason::Stopped);
     assert!(written > 0);
 }
+
+/// A chain published mid-stream is taken and faded in by the loop; chains it retires come back
+/// through the return queue and are freed by the next `publish_eq`; the run ends cleanly, clears
+/// the running site and hands the queue back (a second run on the same handle works).
+#[test]
+fn live_pipeline_takes_published_eq_chains_and_returns_retired_ones() {
+    use audigma_dsp::{CompiledEq, EqFilter, EqFilterType, PreampMode};
+    use std::sync::Arc;
+
+    let input_rate = PcmRateHz::PCM_44100;
+    let pipeline =
+        LivePipeline::prepare(Settings::default_offline(OutputContainer::Raw), input_rate).unwrap();
+    let rate = pipeline.intermediate_rate();
+    let chain = |gain_db: f64| {
+        let mut peak = EqFilter::new(EqFilterType::Peaking, 1000.0);
+        peak.gain_db = Some(gain_db);
+        Arc::new(
+            CompiledEq::compile(&[peak], None, &["FL", "FR"], rate, PreampMode::Auto)
+                .unwrap()
+                .unwrap(),
+        )
+    };
+    let control = DaemonControlHandle::new(
+        44100,
+        DaemonOutputFormat::Dsd,
+        11289600,
+        "linear, apodization off",
+        0.0,
+    );
+    assert_eq!(control.eq_running_site(), None);
+
+    for _run in 0..2 {
+        let frames = 44100 * 20;
+        let info = AudioStreamInfo::new_pcm(input_rate, 2, Some(frames as u64), Some(32));
+        let mut mock_in = MockAudioInput::new(info, vec![0.1; frames], vec![0.1; frames], false);
+        let mut mock_out = TestOutputSink::default();
+        let (pipeline, ctrl) = (pipeline.clone(), control.clone());
+        let handle =
+            std::thread::spawn(move || pipeline.run_streaming(&mut mock_in, &mut mock_out, ctrl));
+
+        for _ in 0..400 {
+            if control.eq_running_site().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(control.eq_running_site(), Some((rate, 2)));
+
+        let (c1, c2) = (chain(3.0), chain(-2.0));
+        control.publish_eq(Some(Arc::clone(&c1)));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        control.publish_eq(Some(Arc::clone(&c2)));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // c1 was promoted away by c2's fade and retired by the loop; this publish frees it here.
+        control.publish_eq(None);
+        assert_eq!(Arc::strong_count(&c1), 1, "retired chain not returned");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        control.stop();
+        let res = handle.join().expect("Thread join");
+        assert_eq!(res.unwrap(), audigma_engine::StreamExitReason::Stopped);
+        assert_eq!(control.eq_running_site(), None);
+        control.set_state(DaemonState::Running);
+        control
+            .running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}

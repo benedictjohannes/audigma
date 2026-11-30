@@ -385,3 +385,59 @@ fn save_keeps_lines_that_did_not_change() {
     assert!(text.contains("preamp_db = -4.5"), "{text}");
     assert!(text.contains("[input.dsd]\ngain_db = 0\n"), "{text}");
 }
+
+const EQ_PRESETS: &str = "\n[eq]\nprimary = \"a\"\n\n[eq.presets.a]\nfilters = \
+                          [{ type = \"peaking\", freq_hz = 1000.0, gain_db = 3.0 }]\n";
+
+#[test]
+fn eq_edits_publish_a_chain_and_gain_edits_do_not() {
+    use audigma_dsp::PcmRateHz;
+    let f = fixture("eq");
+    wait_running(&f);
+    let rate = PcmRateHz::PCM_44100;
+
+    // No pipeline running: the edit is applied but nothing is published.
+    let g0 = f.control.eq_generation();
+    apply_file(&f, EQ_PRESETS, false).unwrap();
+    assert_eq!(f.control.eq_generation(), g0);
+
+    f.control.set_eq_running_site(Some((rate, 2)));
+    let g0 = f.control.eq_generation();
+    // The first live apply with a site publishes the EQ the pipeline does not have yet (the
+    // daemon reconciles that at pipeline start); a further gain-only apply must not.
+    apply_file(
+        &f,
+        &format!("{EQ_PRESETS}\n[gain]\npreamp_db = -2.0\n"),
+        false,
+    )
+    .unwrap();
+    let g0 = g0 + 1;
+    assert_eq!(f.control.eq_generation(), g0);
+    let live = apply_file(
+        &f,
+        &format!("{EQ_PRESETS}\n[gain]\npreamp_db = -3.0\n"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(live.applied, Some(ApplyTier::Live));
+    assert_eq!(
+        f.control.eq_generation(),
+        g0,
+        "a gain-only apply does not fade"
+    );
+
+    // A preset edit publishes.
+    let edited = EQ_PRESETS.replace("3.0", "4.0");
+    let live = apply_file(&f, &edited, false).unwrap();
+    assert_eq!(live.applied, Some(ApplyTier::Live));
+    assert_eq!(f.control.eq_generation(), g0 + 1);
+
+    // So does switching the EQ off.
+    apply_file(
+        &f,
+        &format!("{edited}\n").replace("primary = \"a\"", "primary = \"off\""),
+        false,
+    )
+    .unwrap();
+    assert_eq!(f.control.eq_generation(), g0 + 2);
+}
