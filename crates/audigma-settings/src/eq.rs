@@ -116,10 +116,16 @@ impl EqConfig {
         };
         match self.presets.get(name) {
             Some(preset) => Ok(Some((name, preset))),
-            None => Err(SettingsError::invalid(
-                format!("eq.{slot}"),
-                format!("unknown preset `{name}`"),
-            )),
+            None => {
+                let message = if self.presets.is_empty() {
+                    format!("unknown preset `{name}`; no presets are defined")
+                } else {
+                    let defined = self.presets.keys().map(String::as_str);
+                    let defined = defined.collect::<Vec<_>>().join(", ");
+                    format!("unknown preset `{name}`; defined presets: {defined}")
+                };
+                Err(SettingsError::invalid(format!("eq.{slot}"), message))
+            }
         }
     }
 
@@ -420,6 +426,31 @@ freq_hz = 2000
 gain_db = -2
 channels = ["FL"]
 "#;
+
+    #[test]
+    fn an_unknown_preset_lists_the_defined_ones() {
+        let message = |extra: &str| match parse(extra).expect_err("must be rejected") {
+            SettingsError::Validation { path, message } => {
+                assert_eq!(path, "eq.primary");
+                message
+            }
+            other => panic!("{other}"),
+        };
+        let with_presets = format!("[eq]\nprimary = \"nosuch\"\n{HD650}");
+        assert_eq!(
+            message(&with_presets),
+            "unknown preset `nosuch`; defined presets: hd650"
+        );
+        let two = format!("{with_presets}\n[eq.presets.a]\nfilters = []\n");
+        assert_eq!(
+            message(&two),
+            "unknown preset `nosuch`; defined presets: a, hd650"
+        );
+        assert_eq!(
+            message("[eq]\nprimary = \"nosuch\"\n"),
+            "unknown preset `nosuch`; no presets are defined"
+        );
+    }
 
     #[test]
     fn a_preset_parses_and_converts() {
