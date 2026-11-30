@@ -8,6 +8,7 @@ import {
   type Curve,
   channelColor,
   channelsView,
+  clampValue,
   createEditQueue,
   type DraftEdit,
   dbOfY,
@@ -17,6 +18,8 @@ import {
   EQ_FREQ_MIN,
   EQ_PALETTE,
   errorsUnder,
+  FILTER_TYPE_SHORT,
+  FILTER_TYPES,
   type FilterValue,
   FREQ_TICKS,
   freqLabel,
@@ -35,6 +38,7 @@ import {
   removeChannelToken,
   removeFilter,
   renameEdit,
+  roundValue,
   setAsButtons,
   setDescription,
   setFilterChannels,
@@ -42,8 +46,11 @@ import {
   setFilterType,
   slotChips,
   slotPreset,
+  stepSize,
+  stepValue,
   under,
   uniqueName,
+  wheelSteps,
   xOfFreq,
   yOfDb,
 } from "./eq";
@@ -677,5 +684,237 @@ describe("createEditQueue", () => {
       return null;
     });
     expect(seen).toEqual([[9]]);
+  });
+});
+
+describe("stepSize", () => {
+  test("maps the modifier matrix: alt fine, shift coarse, both or neither normal", () => {
+    expect(stepSize({ altKey: true, shiftKey: false })).toBe("fine");
+    expect(stepSize({ altKey: false, shiftKey: true })).toBe("coarse");
+    expect(stepSize({ altKey: true, shiftKey: true })).toBe("normal");
+    expect(stepSize({ altKey: false, shiftKey: false })).toBe("normal");
+  });
+});
+
+describe("roundValue", () => {
+  test("rounds freq to 4 significant digits, gain to 0.01 dB, Q to 3 significant digits", () => {
+    expect(roundValue("freq_hz", 1029.3)).toBe(1029);
+    expect(roundValue("freq_hz", 12345)).toBe(12350);
+    expect(roundValue("freq_hz", 10.0724)).toBe(10.07);
+    expect(roundValue("gain_db", -6.006)).toBe(-6.01);
+    expect(roundValue("gain_db", -0.001)).toBe(0);
+    expect(Object.is(roundValue("gain_db", -0.001), 0)).toBe(true);
+    expect(roundValue("q", 0.7491)).toBe(0.749);
+    expect(roundValue("q", 12.34)).toBe(12.3);
+  });
+});
+
+describe("clampValue", () => {
+  test("clamps each field to its limits at both ends", () => {
+    expect(clampValue("freq_hz", 5)).toBe(10);
+    expect(clampValue("freq_hz", 30000)).toBe(20000);
+    expect(clampValue("gain_db", -40)).toBe(-30);
+    expect(clampValue("gain_db", 25)).toBe(20);
+    expect(clampValue("q", 0.01)).toBe(0.1);
+    expect(clampValue("q", 50)).toBe(20);
+    expect(clampValue("q", 1)).toBe(1);
+  });
+});
+
+describe("stepValue", () => {
+  test("steps frequency by 2^(1/96), 2^(1/24), 2^(1/3) in both directions", () => {
+    expect(stepValue("freq_hz", 1000, 1, "fine")).toBe(1007);
+    expect(stepValue("freq_hz", 1000, -1, "fine")).toBe(992.8);
+    expect(stepValue("freq_hz", 1000, 1, "normal")).toBe(1029);
+    expect(stepValue("freq_hz", 1000, -1, "normal")).toBe(971.5);
+    expect(stepValue("freq_hz", 1000, 1, "coarse")).toBe(1260);
+    expect(stepValue("freq_hz", 1000, -1, "coarse")).toBe(793.7);
+  });
+  test("steps gain by 0.01, 0.1, 1 dB in both directions", () => {
+    expect(stepValue("gain_db", -6, 1, "fine")).toBe(-5.99);
+    expect(stepValue("gain_db", -6, -1, "fine")).toBe(-6.01);
+    expect(stepValue("gain_db", -6, 1, "normal")).toBe(-5.9);
+    expect(stepValue("gain_db", -6, -1, "normal")).toBe(-6.1);
+    expect(stepValue("gain_db", -6, 1, "coarse")).toBe(-5);
+    expect(stepValue("gain_db", -6, -1, "coarse")).toBe(-7);
+    expect(stepValue("gain_db", 0.1, -1, "normal")).toBe(0);
+  });
+  test("steps Q by 2^(1/48), 2^(1/12), 2^(1/3) in both directions", () => {
+    expect(stepValue("q", 1, 1, "fine")).toBe(1.01);
+    expect(stepValue("q", 1, -1, "fine")).toBe(0.986);
+    expect(stepValue("q", 1, 1, "normal")).toBe(1.06);
+    expect(stepValue("q", 1, -1, "normal")).toBe(0.944);
+    expect(stepValue("q", 1, 1, "coarse")).toBe(1.26);
+    expect(stepValue("q", 1, -1, "coarse")).toBe(0.794);
+  });
+  test("moves by one unit of the last kept digit when rounding gives the same value", () => {
+    expect(stepValue("q", 0.1, 1, "fine")).toBe(0.101);
+    expect(stepValue("freq_hz", 10, 1, "fine")).toBe(10.07);
+    expect(stepValue("freq_hz", 100, -1, "fine")).toBeLessThan(100);
+    expect(stepValue("freq_hz", 100, -1, "fine")).toBe(99.28);
+    expect(stepValue("q", 20, -1, "fine")).toBe(19.7);
+    expect(stepValue("q", 1, 1, "fine")).toBeGreaterThan(1);
+  });
+  test("goes to the limit past it and stays when already at it", () => {
+    expect(stepValue("freq_hz", 10, -1, "normal")).toBe(10);
+    expect(stepValue("freq_hz", 20000, 1, "normal")).toBe(20000);
+    expect(stepValue("freq_hz", 19500, 1, "coarse")).toBe(20000);
+    expect(stepValue("gain_db", -30, -1, "fine")).toBe(-30);
+    expect(stepValue("gain_db", 20, 1, "coarse")).toBe(20);
+    expect(stepValue("gain_db", 19.5, 1, "coarse")).toBe(20);
+    expect(stepValue("q", 0.1, -1, "fine")).toBe(0.1);
+    expect(stepValue("q", 20, 1, "normal")).toBe(20);
+    expect(stepValue("freq_hz", 50000, -1, "fine")).toBe(20000);
+    expect(stepValue("gain_db", -50, 1, "fine")).toBe(-30);
+  });
+  test("starts an absent value from freq 1000, gain 0, Q 1/sqrt(2)", () => {
+    expect(stepValue("freq_hz", null, 1, "normal")).toBe(1029);
+    expect(stepValue("freq_hz", null, -1, "normal")).toBe(971.5);
+    expect(stepValue("gain_db", null, 1, "normal")).toBe(0.1);
+    expect(stepValue("gain_db", null, -1, "coarse")).toBe(-1);
+    expect(stepValue("q", null, 1, "normal")).toBe(0.749);
+    expect(stepValue("q", null, -1, "normal")).toBe(0.667);
+  });
+});
+
+describe("wheelSteps", () => {
+  const ev = (deltaY: number, deltaMode = 0, deltaX = 0) => ({ deltaX, deltaY, deltaMode });
+  test("line and page mode give one step per event, wheel up increases", () => {
+    expect(wheelSteps(0, ev(-3, 1))).toEqual({ steps: 1, accum: 0 });
+    expect(wheelSteps(0, ev(3, 1))).toEqual({ steps: -1, accum: 0 });
+    expect(wheelSteps(20, ev(-1, 2))).toEqual({ steps: 1, accum: 20 });
+    expect(wheelSteps(0, ev(0, 1))).toEqual({ steps: 0, accum: 0 });
+  });
+  test("pixel mode accumulates small deltas and keeps the remainder", () => {
+    let r = wheelSteps(0, ev(-20));
+    expect(r).toEqual({ steps: 0, accum: 20 });
+    r = wheelSteps(r.accum, ev(-20));
+    expect(r).toEqual({ steps: 0, accum: 40 });
+    r = wheelSteps(r.accum, ev(-20));
+    expect(r).toEqual({ steps: 1, accum: 10 });
+    expect(wheelSteps(0, ev(-120))).toEqual({ steps: 2, accum: 20 });
+  });
+  test("pixel mode steps down on positive deltas, keeping the remainder", () => {
+    expect(wheelSteps(0, ev(120))).toEqual({ steps: -2, accum: -20 });
+    expect(wheelSteps(-40, ev(20))).toEqual({ steps: -1, accum: -10 });
+  });
+  test("falls back to deltaX when deltaY is 0", () => {
+    expect(wheelSteps(0, ev(0, 1, -2))).toEqual({ steps: 1, accum: 0 });
+    expect(wheelSteps(0, ev(0, 0, 60))).toEqual({ steps: -1, accum: -10 });
+    expect(wheelSteps(0, ev(-5, 1, 99))).toEqual({ steps: 1, accum: 0 });
+  });
+});
+
+describe("FILTER_TYPE_SHORT", () => {
+  test("has a distinct label for every filter type", () => {
+    expect(Object.keys(FILTER_TYPE_SHORT).sort()).toEqual([...FILTER_TYPES].sort());
+    const labels = FILTER_TYPES.map((t) => FILTER_TYPE_SHORT[t]);
+    expect(new Set(labels).size).toBe(FILTER_TYPES.length);
+    expect(labels).toEqual(["P", "LS", "HS", "LP", "HP", "N", "AP"]);
+  });
+});
+
+describe("createEditQueue coalescing", () => {
+  const freqEdit = (v: number): DraftEdit => ({
+    set: { "eq.presets.a": { filters: [{ type: "notch", freq_hz: v }] } },
+    unset: [],
+  });
+  const make = () => {
+    const sent: number[] = [];
+    const gates: (() => void)[] = [];
+    const queue = createEditQueue(
+      async (set) => {
+        const t = set["eq.presets.a"] as { filters: { freq_hz: number }[] };
+        sent.push(t.filters[0]?.freq_hz ?? -1);
+        await new Promise<void>((r) => gates.push(r));
+        return true;
+      },
+      () => ({ "eq.presets": { a: { filters: [] } } }),
+    );
+    const release = async () => {
+      await new Promise((r) => setTimeout(r, 0));
+      gates.shift()?.();
+    };
+    return { queue, sent, release };
+  };
+  const key = { coalesce: "k" };
+  test("three keyed tasks behind a running one: only the last runs and all promises resolve with its result", async () => {
+    const { queue, sent, release } = make();
+    const first = queue.run(() => freqEdit(1));
+    await new Promise((r) => setTimeout(r, 0));
+    const built: number[] = [];
+    const traced = (n: number) => {
+      built.push(n);
+      return freqEdit(n);
+    };
+    const a = queue.run(() => traced(2), key);
+    const b = queue.run(() => traced(3), key);
+    const c = queue.run(() => traced(4), key);
+    await release();
+    await release();
+    expect(await Promise.all([first, a, b, c])).toEqual([true, true, true, true]);
+    expect(sent).toEqual([1, 4]);
+    expect(built).toEqual([4]);
+  });
+  test("all replaced promises carry the replacing task's result", async () => {
+    const queue = createEditQueue(
+      async (set) => (set["eq.presets.a"] as { filters: unknown[] }).filters.length === 1,
+      () => ({}),
+    );
+    const block = queue.run(() => null);
+    const a = queue.run(() => ({ set: { "eq.presets.a": { filters: [] } }, unset: [] }), key);
+    const b = queue.run(() => freqEdit(1), key);
+    expect(await Promise.all([block, a, b])).toEqual([false, true, true]);
+  });
+  test("a running keyed task is not replaced", async () => {
+    const { queue, sent, release } = make();
+    const a = queue.run(() => freqEdit(1), key);
+    await new Promise((r) => setTimeout(r, 0));
+    const b = queue.run(() => freqEdit(2), key);
+    await release();
+    await release();
+    expect(await Promise.all([a, b])).toEqual([true, true]);
+    expect(sent).toEqual([1, 2]);
+  });
+  test("unkeyed tasks are unaffected and order is kept", async () => {
+    const { queue, sent, release } = make();
+    const p1 = queue.run(() => freqEdit(1));
+    const p2 = queue.run(() => freqEdit(2));
+    const p3 = queue.run(() => freqEdit(3), key);
+    const p4 = queue.run(() => freqEdit(4));
+    for (let i = 0; i < 4; i++) await release();
+    await Promise.all([p1, p2, p3, p4]);
+    expect(sent).toEqual([1, 2, 3, 4]);
+  });
+  test("different keys do not replace each other", async () => {
+    const { queue, sent, release } = make();
+    const block = queue.run(() => freqEdit(0));
+    const a = queue.run(() => freqEdit(1), { coalesce: "x" });
+    const b = queue.run(() => freqEdit(2), { coalesce: "y" });
+    for (let i = 0; i < 3; i++) await release();
+    await Promise.all([block, a, b]);
+    expect(sent).toEqual([0, 1, 2]);
+  });
+  test("a replacement keeps the waiting task's place in line", async () => {
+    const { queue, sent, release } = make();
+    const block = queue.run(() => freqEdit(0));
+    const a = queue.run(() => freqEdit(1), key);
+    const mid = queue.run(() => freqEdit(2));
+    const b = queue.run(() => freqEdit(3), key);
+    for (let i = 0; i < 3; i++) await release();
+    await Promise.all([block, a, mid, b]);
+    expect(sent).toEqual([0, 3, 2]);
+  });
+  test("a keyed task after the key's task started runs as its own", async () => {
+    const { queue, sent, release } = make();
+    const a = queue.run(() => freqEdit(1), key);
+    await release();
+    await release();
+    await a;
+    const b = queue.run(() => freqEdit(2), key);
+    await release();
+    await release();
+    await b;
+    expect(sent).toEqual([1, 2]);
   });
 });

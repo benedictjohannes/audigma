@@ -279,6 +279,17 @@ export const FILTER_TYPES = [
 ] as const;
 export const MAX_FILTERS = 32;
 
+/** Short button labels of the filter types, same order as `FILTER_TYPES`. */
+export const FILTER_TYPE_SHORT: Record<(typeof FILTER_TYPES)[number], string> = {
+  peaking: "P",
+  "low-shelf": "LS",
+  "high-shelf": "HS",
+  "low-pass": "LP",
+  "high-pass": "HP",
+  notch: "N",
+  "all-pass": "AP",
+};
+
 /** A filter as stored: unknown keys survive every edit. */
 export type FilterValue = { [key: string]: ConfigValue };
 export interface PresetValue {
@@ -429,6 +440,88 @@ export function removeFilter(p: PresetValue, i: number): PresetValue {
   return { ...p, filters: p.filters.filter((_, j) => j !== i) };
 }
 
+// ---- stepping -------------------------------------------------------------------------------
+
+export type StepSize = "fine" | "normal" | "coarse";
+
+/** Alt = fine, Shift = coarse, both or neither = normal. */
+export function stepSize(mods: { altKey: boolean; shiftKey: boolean }): StepSize {
+  if (mods.altKey === mods.shiftKey) return "normal";
+  return mods.altKey ? "fine" : "coarse";
+}
+
+const LIMITS: Record<NumberField, [number, number]> = {
+  freq_hz: [10, 20000],
+  gain_db: [-30, 20],
+  q: [0.1, 20],
+};
+const SIGNIFICANT: Record<"freq_hz" | "q", number> = { freq_hz: 4, q: 3 };
+const START: Record<NumberField, number> = { freq_hz: 1000, gain_db: 0, q: Math.SQRT1_2 };
+/** Gain steps in dB; freq and Q steps as octave fractions. */
+const STEP: Record<NumberField, Record<StepSize, number>> = {
+  freq_hz: { fine: 1 / 96, normal: 1 / 24, coarse: 1 / 3 },
+  gain_db: { fine: 0.01, normal: 0.1, coarse: 1 },
+  q: { fine: 1 / 48, normal: 1 / 12, coarse: 1 / 3 },
+};
+
+/** Rounds to the field's precision: freq 4 significant digits, gain 0.01 dB, Q 3 significant digits. */
+export function roundValue(field: NumberField, v: number): number {
+  const r =
+    field === "gain_db" ? Math.round(v * 100) / 100 : Number(v.toPrecision(SIGNIFICANT[field]));
+  return r + 0;
+}
+
+/** Clamps to freq 10..20000 Hz, gain −30..+20 dB, Q 0.1..20. */
+export function clampValue(field: NumberField, v: number): number {
+  const [lo, hi] = LIMITS[field];
+  return Math.min(hi, Math.max(lo, v));
+}
+
+/** One unit of the last kept digit of `v`, looking in `direction` (below a power of ten the digits shrink). */
+function lastDigit(field: NumberField, v: number, direction: 1 | -1): number {
+  if (field === "gain_db") return 0.01;
+  const edge = direction === 1 ? v : v * (1 - 1e-9);
+  return 10 ** (Math.floor(Math.log10(edge)) - (SIGNIFICANT[field] - 1));
+}
+
+/**
+ * One step from `value` (null = absent: freq 1000, gain 0, Q 1/√2), rounded then clamped; moves
+ * by one unit of the last kept digit when rounding would not move it. At a limit a step
+ * outward returns `value` unchanged.
+ */
+export function stepValue(
+  field: NumberField,
+  value: number | null,
+  direction: 1 | -1,
+  size: StepSize,
+): number {
+  const start = value ?? START[field];
+  const by = STEP[field][size];
+  const raw = field === "gain_db" ? start + direction * by : start * 2 ** (direction * by);
+  const result = clampValue(field, roundValue(field, raw));
+  if (result !== start) return result;
+  const nudged = start + direction * lastDigit(field, start, direction);
+  return clampValue(field, roundValue(field, nudged));
+}
+
+/** Pixels of wheel travel per step in pixel mode. */
+export const WHEEL_PIXELS_PER_STEP = 50;
+
+/**
+ * Wheel event → whole steps (positive = increase = wheel up). Uses `deltaY`, else `deltaX`.
+ * Line/page mode: one step per event. Pixel mode: accumulates and keeps the remainder.
+ */
+export function wheelSteps(
+  accum: number,
+  e: { deltaX: number; deltaY: number; deltaMode: number },
+): { steps: number; accum: number } {
+  const delta = e.deltaY !== 0 ? e.deltaY : e.deltaX;
+  if (e.deltaMode !== 0) return { steps: delta < 0 ? 1 : delta > 0 ? -1 : 0, accum };
+  const total = accum - delta;
+  const steps = Math.trunc(total / WHEEL_PIXELS_PER_STEP) + 0;
+  return { steps, accum: total - steps * WHEEL_PIXELS_PER_STEP + 0 };
+}
+
 /** "" → null (remove), a finite number → itself, else an error message. */
 export function parseNumberText(text: string): { value: number | null } | { error: string } {
   const t = text.trim();
@@ -487,9 +580,12 @@ export interface EditQueue {
    * Runs `build` after every earlier task settled. `build` receives the draft as the last
    * render holds it with the edits this queue got accepted (since `rendered` last ran idle)
    * applied on top, and returns the edit to send or null to send nothing. Resolves to
-   * whether an edit was sent and accepted.
+   * whether an edit was sent and accepted. A task with `coalesce` that is still waiting is
+   * replaced by a newer task with the same key (the replaced promise resolves with the newer
+   * task's result, the newer task takes the waiting task's place in line); a running task
+   * is never replaced.
    */
-  run(build: (base: Values) => DraftEdit | null): Promise<boolean>;
+  run(build: (base: Values) => DraftEdit | null, opts?: { coalesce?: string }): Promise<boolean>;
   /** The render now holds the accepted edits: forget them, unless a task is running or queued. */
   rendered(): void;
 }
@@ -506,23 +602,40 @@ export function createEditQueue(
   let tail: Promise<unknown> = Promise.resolve();
   let pending = 0;
   let accepted: DraftEdit[] = [];
+  /** Keyed tasks that have not started: the newest `build` and the promise every caller shares. */
+  const waiting = new Map<
+    string,
+    { build: (base: Values) => DraftEdit | null; task: Promise<boolean> }
+  >();
+  const execute = async (build: (base: Values) => DraftEdit | null) => {
+    try {
+      const base = accepted.reduce(applyDraftEdit, current());
+      const edit = build(base);
+      if (edit === null) return false;
+      const ok = await send(edit.set, edit.unset);
+      if (ok) accepted.push(edit);
+      return ok;
+    } finally {
+      pending -= 1;
+    }
+  };
   return {
-    run(build) {
+    run(build, opts) {
+      const key = opts?.coalesce;
+      const queued = key === undefined ? undefined : waiting.get(key);
+      if (queued) {
+        queued.build = build;
+        return queued.task;
+      }
       pending += 1;
-      const task = tail.then(async () => {
-        try {
-          const base = accepted.reduce(applyDraftEdit, current());
-          const edit = build(base);
-          if (edit === null) return false;
-          const ok = await send(edit.set, edit.unset);
-          if (ok) accepted.push(edit);
-          return ok;
-        } finally {
-          pending -= 1;
-        }
+      const entry = { build, task: Promise.resolve(false) };
+      entry.task = tail.then(() => {
+        if (key !== undefined) waiting.delete(key);
+        return execute(entry.build);
       });
-      tail = task.catch(() => undefined);
-      return task;
+      if (key !== undefined) waiting.set(key, entry);
+      tail = entry.task.catch(() => undefined);
+      return entry.task;
     },
     rendered() {
       if (pending === 0) accepted = [];

@@ -15,8 +15,6 @@ import {
   hasGain,
   type NumberField,
   type PresetValue,
-  parseNumberText,
-  positionColor,
   positionsOf,
   presetNameProblem,
   presetNames,
@@ -33,6 +31,7 @@ import {
   under,
   uniqueName,
 } from "../lib/eq";
+import { ChannelToggles, StepperInput } from "./EqWidgets";
 import { control } from "./Form";
 import { Btn } from "./Navbar";
 import { Alert, Tag } from "./ui";
@@ -135,15 +134,23 @@ export function PresetChips(p: EditorProps) {
 // ---- editor ---------------------------------------------------------------------------------
 
 /** Sends a change of one preset, built from the value the queue last accepted. */
-function writePreset(queue: EditQueue, name: string, f: (p: PresetValue) => PresetValue) {
-  return queue.run((base) => {
-    const table = base["eq.presets"];
-    if (typeof table !== "object" || table === null || !(name in table)) return null;
-    return {
-      set: { [`eq.presets.${name}`]: presetTable(f(presetValue(base, name))) },
-      unset: [],
-    };
-  });
+function writePreset(
+  queue: EditQueue,
+  name: string,
+  f: (p: PresetValue) => PresetValue,
+  coalesce?: string,
+) {
+  return queue.run(
+    (base) => {
+      const table = base["eq.presets"];
+      if (typeof table !== "object" || table === null || !(name in table)) return null;
+      return {
+        set: { [`eq.presets.${name}`]: presetTable(f(presetValue(base, name))) },
+        unset: [],
+      };
+    },
+    { coalesce },
+  );
 }
 
 export function PresetEditor(p: EditorProps & { name: string }) {
@@ -392,15 +399,24 @@ function FilterRow(
   ];
   const bad = (field: string) => p.issues.some((x) => x.path === `${row}.${field}`);
   const gain = hasGain(p.filter.type);
-  const num = (field: NumberField, placeholder?: string) => (
-    <NumberCell
-      label={`${field} of filter ${i + 1}`}
-      value={typeof p.filter[field] === "number" ? String(p.filter[field]) : ""}
-      placeholder={placeholder}
-      invalid={bad(field)}
-      onCommit={(v) => change((x) => setFilterNumber(x, i, field, v))}
-    />
-  );
+  const num = (field: NumberField, noun: string, placeholder?: string) => {
+    const v = p.filter[field];
+    const write = (to: number | null, key?: string) =>
+      writePreset(queue, name, (x) => setFilterNumber(x, i, field, to), key);
+    return (
+      <StepperInput
+        field={field}
+        label={`${field} of filter ${i + 1}`}
+        name={`${noun} of filter ${i + 1}`}
+        value={typeof v === "number" ? v : null}
+        placeholder={placeholder}
+        invalid={bad(field)}
+        wheel="focus"
+        onStep={(to) => write(to, `${row}.${field}`)}
+        onCommit={(to) => write(to)}
+      />
+    );
+  };
   const view = channelsView(preset, i, p.positions);
   return (
     <>
@@ -424,53 +440,25 @@ function FilterRow(
             ))}
           </select>
         </td>
-        <td className="px-1 py-1">{num("freq_hz")}</td>
+        <td className="px-1 py-1">{num("freq_hz", "Frequency")}</td>
         <td className="px-1 py-1">
-          {gain ? num("gain_db") : <span title="No gain for this type">—</span>}
+          {gain ? num("gain_db", "Gain") : <span title="No gain for this type">—</span>}
         </td>
-        <td className="px-1 py-1">{num("q", "0.707")}</td>
+        <td className="px-1 py-1">{num("q", "Q", "0.707")}</td>
         <td className="px-1 py-1">
-          <div className="flex flex-wrap items-center gap-1">
-            <button
-              type="button"
-              aria-pressed={view.all}
-              onClick={() => change((x) => ({ ...x, filters: setAll(x, i) }))}
-              className={`${control} h-7 px-2 ${view.all ? "border-primary bg-primary-bg text-primary" : ""}`}
-            >
-              All
-            </button>
-            {view.toggles.map((t) => (
-              <button
-                key={t.position}
-                type="button"
-                aria-pressed={t.checked}
-                disabled={t.disabled !== null}
-                title={t.disabled ?? undefined}
-                onClick={() => change(() => t.next)}
-                className={`${control} h-7 px-2 ${t.checked ? "bg-primary-bg" : ""}`}
-                style={{ borderColor: positionColor(p.positions, t.position) }}
-              >
-                {t.position}
-              </button>
-            ))}
-            {view.unknown.map((tok) => (
-              <button
-                key={tok}
-                type="button"
-                title={`${tok} is not a channel of this setup; remove it`}
-                aria-label={`Remove unknown channel ${tok}`}
-                onClick={() => change((x) => removeChannelToken(x, i, tok))}
-                className="inline-flex h-7 items-center gap-1 rounded-sm border border-danger bg-danger-bg px-2 text-danger"
-              >
-                {tok} <X size={12} aria-hidden />
-              </button>
-            ))}
+          <ChannelToggles
+            view={view}
+            positions={p.positions}
+            onAll={() => change((x) => ({ ...x, filters: setAll(x, i) }))}
+            onToggle={(t) => change(() => t.next)}
+            onRemoveUnknown={(tok) => change((x) => removeChannelToken(x, i, tok))}
+          >
             {p.skipped.includes(row) && (
               <Tag tone="warning" title="This filter is invalid and left out of the curve">
                 not in curve
               </Tag>
             )}
-          </div>
+          </ChannelToggles>
         </td>
         <td className="px-1 py-1">
           <button
@@ -503,45 +491,4 @@ function setAll(x: PresetValue, i: number) {
     const { channels: _drop, ...rest } = f;
     return rest;
   });
-}
-
-function NumberCell(p: {
-  label: string;
-  value: string;
-  placeholder?: string;
-  invalid: boolean;
-  onCommit: (v: number | null) => void;
-}) {
-  const [text, setText] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const commit = () => {
-    if (text === null) return;
-    const r = parseNumberText(text);
-    if ("error" in r) return setError(r.error);
-    setError(null);
-    setText(null);
-    const was = p.value === "" ? null : Number(p.value);
-    if (r.value !== was) p.onCommit(r.value);
-  };
-  return (
-    <div className="flex flex-col">
-      <input
-        aria-label={p.label}
-        inputMode="decimal"
-        placeholder={p.placeholder}
-        className={`${control} w-24 font-mono ${p.invalid || error ? DANGER : ""}`}
-        value={text ?? p.value}
-        onChange={(e) => setText(e.target.value)}
-        onBlur={commit}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") commit();
-          if (e.key === "Escape") {
-            setText(null);
-            setError(null);
-          }
-        }}
-      />
-      {error && <span className="text-xs text-danger">{error}</span>}
-    </div>
-  );
 }
