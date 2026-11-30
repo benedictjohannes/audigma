@@ -389,7 +389,7 @@ fn make_src(a: &Args) -> PolyphaseResampler {
 }
 
 /// Parses `type:freq_hz:q[:gain_db][@POS+POS]`, filters separated by `,` (an empty string is no filter).
-fn parse_filters(spec: &str) -> Vec<EqFilter> {
+pub(crate) fn parse_filters(spec: &str) -> Vec<EqFilter> {
     spec.split(',')
         .filter(|s| !s.is_empty())
         .map(|item| {

@@ -26,7 +26,7 @@ FAMILIES = {
     ),
     "equalizer": (
         "Parametric EQ",
-        "Parametric EQ sections as realised (`CompiledEq`, impulse through the processing path) against the analog prototype at the six cascade input rates; method check; auto-preamp.",
+        "Parametric EQ sections as realised (`CompiledEq`, impulse through the processing path) against the analog prototype at the six cascade input rates; method check; auto-preamp; the production DSD chain's quality anchors with a boosting preset.",
     ),
 }
 

@@ -152,17 +152,7 @@ fn parse_args() -> HarnessConfig {
             }
             "--tones" => {
                 i += 1;
-                config.tones = args[i]
-                    .split(',')
-                    .filter(|t| !t.is_empty() && *t != "none")
-                    .map(|t| {
-                        let (f, db) = t.split_once(':').expect("tone is <hz>:<dbfs>");
-                        (
-                            f.parse().expect("Invalid tone frequency"),
-                            db.parse().expect("Invalid tone level"),
-                        )
-                    })
-                    .collect();
+                config.tones = parse_tones(&args[i]);
             }
             "--margin-db" => {
                 i += 1;
@@ -191,6 +181,21 @@ fn parse_args() -> HarnessConfig {
     }
 
     config
+}
+
+/// Parses `--tones`: `<hz>:<dbfs>` components separated by `,` (0 Hz is DC); `none` or an empty
+/// string is digital silence.
+fn parse_tones(spec: &str) -> Vec<(f64, f64)> {
+    spec.split(',')
+        .filter(|t| !t.is_empty() && *t != "none")
+        .map(|t| {
+            let (f, db) = t.split_once(':').expect("tone is <hz>:<dbfs>");
+            (
+                f.parse().expect("Invalid tone frequency"),
+                db.parse().expect("Invalid tone level"),
+            )
+        })
+        .collect()
 }
 
 fn parse_rate(rate_str: &str) -> (DsdBitRateHz, u32, usize, u32) {

@@ -4,7 +4,7 @@
 > **Harness:** `crates/audigma-measurements` (`measure_harness`), analysed by `tools/measure/measure_spectral.py`.  
 > **Index:** [README.md](README.md)
 
-Parametric EQ sections as realised (`CompiledEq`, impulse through the processing path) against the analog prototype at the six cascade input rates; method check; auto-preamp.
+Parametric EQ sections as realised (`CompiledEq`, impulse through the processing path) against the analog prototype at the six cascade input rates; method check; auto-preamp; the production DSD chain's quality anchors with a boosting preset.
 
 ---
 
@@ -186,3 +186,116 @@ bin up to Nyquist, preamp included. `auto` must put it at 0 dB (at most 1e-06 dB
 | 384 kHz | boost | +11.3030 | -11.3030 | -0.000000 | 3.0e-14 | yes |
 | 384 kHz | fixed | +11.3030 | -2.5000 | +8.803031 | 3.0e-14 | yes |
 | 384 kHz | cut | +0.0000 | +0.0000 | -0.000000 | 9.0e-16 | yes |
+
+---
+
+## The EQ on the production DSD chain: quality anchors
+
+Does a boosting preset at its auto-preamp keep the production DSD chain within `Design.md §8.6`? Harness mode
+`dsd-chain` builds the chain as `OfflinePipeline` builds it for a DSD target (`TileProcessor::new_with_input`, the
+workers' input stage; FL and FR, inline): input -> profile gain `L - M` -> **parametric EQ** (`InputTileControls.eq`,
+compiled by `CompiledEq::compile` for FL/FR at the cascade input rate with `PreampMode::Auto`, as the offline pipeline
+compiles the configured slots) -> `DcBlocker` -> `HalfBandCascade` (linear, apodization `off`) -> `Modulator` (`reference`
+preset, TPDF dither, channel seeds `seed_base + channel`). Every record is checked bit for bit against a per-sample
+modulator per channel.
+
+**Preset** (`eq-impulse` syntax): `low-shelf:100:0.707:6,peaking:1000:1.4:4@FR,high-shelf:8000:0.707:4`. Peak gain +6.0000 dB (towards DC, the bass shelf),
+auto-preamp -6.0000 dB at 44.1 kHz (-6.0000 dB at 48 kHz). FL/FR gain with the preamp: 1 kHz
+-5.999 / -1.999 dB, 29.6 Hz -0.050 / -0.048 dB (44.1k family).
+
+**Source.** PCM at the family's base rate (44.1/48 kHz; the EQ runs at that rate for every DSD rate). The anchors are not
+judged on a DSD source: its own modulator's in-band noise survives decimation (remodulation.md, "Source noise") and would
+be counted against the chain. Stimuli (dither on, DC blocker on, settled for 30 DC-blocker time constants): signal.md's
+production set (1 kHz at 0 dBFS with `M = 0`, the 1 kHz level sweep 0 to -120 dBFS, silence, DC -40/-80 dBFS, SMPTE, CCIF)
+plus the **input limit at the EQ's peak gain**: a 30 Hz tone at 0 dBFS with `M = 0` (long record, ~2.7 Hz bins), which reaches
+the modulator within 0.05 dB of `L`. Every stimulus runs with and without the EQ.
+
+**Tiers.** DSD64 (tier A: audibility; the 5th-order 44.1k DR (A) exception of §8.6 applies), DSD128 and DSD256 (tier B:
+audibility and 24-bit transparency), both families, both orders. DSD512 is left out: a PCM source runs the EQ at the same
+base rate for every DSD rate, and DSD512 has the most margin to both anchors (signal.md) at the highest cost per record.
+The DSD64 5th-order exception (signal.md: DR (A) 118.1 dB at 44.1k) does not show here, with or without the EQ: at
+-60 dBFS this modulator's in-band noise depends on its trajectory, and these records (the whole chain settled for 30
+DC-blocker time constants) sit 6-8 dB below the `chain` mode's (256-tile warm-up) at -59/-60/-61 dBFS, about where
+both paths are at -70 dBFS; at -20 and -50 dBFS the two paths agree within 2.5 dB in every sub-band. The exception
+stays documented from signal.md.
+
+**Levels.** dBFS re the PCM input's full scale, as in signal.md (DR (A) = full scale minus the A-weighted THD+N of the
+-60 dBFS tone; an EQ that cuts the 1 kHz tone lowers the tone, not the reference). A tone is held to the **requested PCM
+level plus the realised EQ gain at its frequency** on that channel (`CompiledEq::magnitude`, preamp included, written by the
+harness), within signal.md's tolerance (0.01 dB up to 10 kHz, the tier's flatness above, plus the tone-bin reading
+error). Worst error up to 10 kHz with the EQ: 0.0382 dB. Quality figures are the worst over both channels and every
+production record (the input-limit records and the long records included).
+
+### Quality requirements with and without the EQ
+
+| Order | Rate | Tier | EQ | DR (A) (dB) | Worst spur (dBFS) | Max noise (dBFS) | Max harmonic / IMD level (dBFS) | Max level error > 10 kHz (dB) | Verdict |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---|
+| 5 | `DSD64` | A | on | >= 124 | -130.7 (1k_-6 FR) | -115.7 | -116.0 (1k_-40 FL) | 0.0110 | **PASS** |
+| 5 | `DSD64` | A | off | >= 124 | -128.7 (ccif FR) | -115.7 | -115.8 (1k_-40 FR) | 0.0110 | **PASS** |
+| 5 | `DSD128` | B | on | 142.1 | -157.2 (1k_-6 FR) | -146.2 | -141.3 (1k_-40 FL) | 0.0027 | **PASS** |
+| 5 | `DSD128` | B | off | 141.5 | -156.9 (1k_-60 FL) | -144.2 | -143.2 (1k_-60 FR) | 0.0027 | **PASS** |
+| 5 | `DSD256` | B | on | 150.6 | -170.4 (ccif FR) | -161.8 | -151.5 (1k_-60 FL) | 0.0007 | **PASS** |
+| 5 | `DSD256` | B | off | 152.4 | -172.1 (smpte FR) | -162.7 | -152.6 (1k_-60 FR) | 0.0007 | **PASS** |
+| 5 | `DSD64_48` | A | on | 130.2 | -134.1 (1k_-1 FL) | -120.2 | -120.2 (1k_-40 FR) | 0.0092 | **PASS** |
+| 5 | `DSD64_48` | A | off | 128.1 | -137.3 (smpte FL) | -120.2 | -120.5 (1k_-40 FR) | 0.0092 | **PASS** |
+| 5 | `DSD128_48` | B | on | 143.5 | -162.6 (1k_-6 FR) | -148.2 | -141.7 (1k_-40 FL) | 0.0023 | **PASS** |
+| 5 | `DSD128_48` | B | off | 141.9 | -161.8 (1k_-60 FR) | -148.5 | -143.4 (1k_-60 FL) | 0.0023 | **PASS** |
+| 5 | `DSD256_48` | B | on | 154.5 | -174.1 (ccif FR) | -166.3 | -155.3 (1k_-60 FL) | 0.0006 | **PASS** |
+| 5 | `DSD256_48` | B | off | 156.6 | -176.7 (ccif FR) | -167.7 | -156.2 (1k_-60 FL) | 0.0006 | **PASS** |
+| 7 | `DSD64` | A | on | >= 141 | -149.8 (smpte FL) | -134.5 | -136.0 (lf_L FR) | 0.0150 | **PASS** |
+| 7 | `DSD64` | A | off | 139.1 | -148.2 (1k_-6 FR) | -134.5 | -136.0 (lf_L FR) | 0.0150 | **PASS** |
+| 7 | `DSD128` | B | on | 154.6 | -171.2 (1k_-20 FR) | -159.4 | -155.1 (1k_-40 FL) | 0.0038 | **PASS** |
+| 7 | `DSD128` | B | off | 156.1 | -173.2 (dc_-40 FL) | -160.5 | -157.4 (1k_-60 FR) | 0.0038 | **PASS** |
+| 7 | `DSD256` | B | on | 168.4 | -188.2 (1k_-6 FR) | -174.6 | -169.3 (1k_-60 FR) | 0.0009 | **PASS** |
+| 7 | `DSD256` | B | off | 165.8 | -188.6 (ccif FR) | -173.3 | -167.2 (1k_-60 FR) | 0.0009 | **PASS** |
+| 7 | `DSD64_48` | A | on | 148.3 | -154.8 (1k_-6 FR) | -138.3 | -140.8 (lf_L FR) | 0.0127 | **PASS** |
+| 7 | `DSD64_48` | A | off | 143.0 | -155.4 (1k_-3 FR) | -138.3 | -140.7 (lf_L FL) | 0.0127 | **PASS** |
+| 7 | `DSD128_48` | B | on | 146.4 | -165.1 (smpte FR) | -150.7 | -147.4 (1k_-60 FR) | 0.0032 | **PASS** |
+| 7 | `DSD128_48` | B | off | 147.1 | -164.4 (smpte FL) | -151.5 | -148.6 (1k_-40 FR) | 0.0032 | **PASS** |
+| 7 | `DSD256_48` | B | on | 160.8 | -175.4 (smpte FL) | -166.3 | -162.6 (1k_-60 FR) | 0.0008 | **PASS** |
+| 7 | `DSD256_48` | B | off | 162.1 | -177.3 (smpte FR) | -164.8 | -163.3 (1k_-20 FR) | 0.0008 | **PASS** |
+
+### Input limit and overloads
+
+Every record of both channels, with and without the EQ: overloads (any fails the run), the largest integrator state
+(bound 50), and the modulator input peak re `L` for the two input-limit stimuli (0 dBFS at `M = 0`). "EQ gain" is the
+realised gain at the tone, FL / FR.
+
+| Order | Rate | Overloads, EQ / no EQ | Max state, EQ / no EQ | 1 kHz at L: EQ gain (dB) | 1 kHz at L: mod. input re L, EQ / no EQ (dB) | 30 Hz at L: EQ gain (dB) | 30 Hz at L: mod. input re L, EQ / no EQ (dB) |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 5 | `DSD64` | 0 / 0 | 1.103 / 1.126 | -5.999 / -1.999 | -1.999 / -0.000 | -0.050 / -0.048 | -0.053 / -0.005 |
+| 5 | `DSD128` | 0 / 0 | 1.028 / 1.075 | -5.999 / -1.999 | -1.999 / -0.000 | -0.050 / -0.048 | -0.053 / -0.005 |
+| 5 | `DSD256` | 0 / 0 | 0.657 / 0.666 | -5.999 / -1.999 | -1.999 / -0.000 | -0.050 / -0.048 | -0.053 / -0.005 |
+| 5 | `DSD64_48` | 0 / 0 | 1.162 / 1.139 | -5.998 / -1.998 | -1.998 / -0.000 | -0.048 / -0.046 | -0.051 / -0.005 |
+| 5 | `DSD128_48` | 0 / 0 | 0.958 / 0.996 | -5.998 / -1.999 | -1.999 / -0.000 | -0.048 / -0.046 | -0.051 / -0.005 |
+| 5 | `DSD256_48` | 0 / 0 | 0.649 / 0.656 | -5.998 / -1.999 | -1.999 / -0.000 | -0.048 / -0.046 | -0.051 / -0.005 |
+| 7 | `DSD64` | 0 / 0 | 1.179 / 1.227 | -5.999 / -1.999 | -1.999 / -0.000 | -0.050 / -0.048 | -0.053 / -0.005 |
+| 7 | `DSD128` | 0 / 0 | 0.760 / 0.764 | -5.999 / -1.999 | -1.999 / -0.000 | -0.050 / -0.048 | -0.053 / -0.005 |
+| 7 | `DSD256` | 0 / 0 | 0.453 / 0.454 | -5.999 / -1.999 | -1.999 / -0.000 | -0.050 / -0.048 | -0.053 / -0.005 |
+| 7 | `DSD64_48` | 0 / 0 | 1.112 / 1.125 | -5.998 / -1.998 | -1.998 / -0.000 | -0.048 / -0.046 | -0.051 / -0.005 |
+| 7 | `DSD128_48` | 0 / 0 | 0.584 / 0.588 | -5.998 / -1.999 | -1.999 / -0.000 | -0.048 / -0.046 | -0.051 / -0.005 |
+| 7 | `DSD256_48` | 0 / 0 | 0.364 / 0.365 | -5.998 / -1.999 | -1.999 / -0.000 | -0.048 / -0.046 | -0.051 / -0.005 |
+
+### DSD source with the EQ (overload and level check)
+
+The hottest same-rate DSD source (`--source sine:max`, the highest shipped `L` at that rate, through a production modulator)
+at `M = 0` with the EQ, which here runs at the intermediate rate on the decimated stream, ultrasonic source noise included
+(the treble shelf lifts it by up to +4 dB before the preamp). Gated: no overload in the chain or the source modulator, and
+the 1 kHz level within signal.md's tolerance of the requested level plus the EQ gain. Not an anchor record (see "Source").
+
+| Order | Rate | EQ rate (kHz) | Preamp (dB) | Source level (dBFS) | Overloads | Max state | Mod. input peak re L (dB) | Level error FL / FR (dB) |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 5 | `DSD64` | 176.4 | -6.0000 | -3.00 | 0 | 0.921 | -3.884 | +0.0001 / +0.0001 |
+| 5 | `DSD128` | 352.8 | -6.0000 | -2.00 | 0 | 0.847 | -3.571 | +0.0000 / +0.0000 |
+| 5 | `DSD256` | 352.8 | -6.0000 | -1.75 | 0 | 0.564 | -3.608 | -0.0000 / -0.0000 |
+| 5 | `DSD64_48` | 192 | -6.0000 | -2.75 | 0 | 0.927 | -3.611 | +0.0001 / +0.0001 |
+| 5 | `DSD128_48` | 384 | -6.0000 | -1.75 | 0 | 0.820 | -3.112 | +0.0000 / +0.0000 |
+| 5 | `DSD256_48` | 384 | -6.0000 | -1.75 | 0 | 0.565 | -3.604 | -0.0000 / -0.0000 |
+| 7 | `DSD64` | 176.4 | -6.0000 | -3.00 | 0 | 0.939 | -3.884 | +0.0001 / +0.0001 |
+| 7 | `DSD128` | 352.8 | -6.0000 | -2.00 | 0 | 0.652 | -3.571 | +0.0000 / +0.0000 |
+| 7 | `DSD256` | 352.8 | -6.0000 | -1.75 | 0 | 0.393 | -3.608 | +0.0000 / +0.0000 |
+| 7 | `DSD64_48` | 192 | -6.0000 | -2.75 | 0 | 0.945 | -3.611 | +0.0001 / +0.0001 |
+| 7 | `DSD128_48` | 384 | -6.0000 | -1.75 | 0 | 0.515 | -3.112 | +0.0000 / +0.0000 |
+| 7 | `DSD256_48` | 384 | -6.0000 | -1.75 | 0 | 0.314 | -3.604 | -0.0000 / -0.0000 |
+
+**Failing checks:** none.

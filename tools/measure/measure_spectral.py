@@ -24,7 +24,8 @@ Writes one report per measurement family to docs/measurements/ plus an index (RE
   modulator) with DSD sources from 50% modulation up to 100% (all ones, square wave): overloads, modulator input peak
   re L, remodulated tone level against the requested level and the PCM chain.
 - equalizer.md: the parametric EQ's realised sections (CompiledEq, impulse through the processing path) against the scipy analog
-  prototype at the six cascade input rates, the method check against the library's |H|, and the auto-preamp.
+  prototype at the six cascade input rates, the method check against the library's |H|, the auto-preamp, and the quality
+  anchors (Design.md §8.6) of the production DSD chain with a boosting preset at its auto-preamp (harness mode dsd-chain).
 Usage:
     uv run tools/measure/measure_spectral.py                       # all spectral families + index
     uv run tools/measure/measure_spectral.py --only resampler      # one family; the index is not updated
@@ -45,6 +46,7 @@ from spectral import (  # noqa: E402
     cascade_filters,
     compliance,
     direct,
+    eq_anchors,
     oracle,
     parametric_eq,
     presets,
@@ -78,7 +80,7 @@ def main():
     print(f"Rust Compiler:  {env_info['rustc']}")
     print(f"HW FTZ/DAZ:     {env_info['ftz_daz_status']}")
 
-    need_oracle = bool(families & {"modulator", "cascade", "signal"}) or full
+    need_oracle = bool(families & {"modulator", "cascade", "signal", "equalizer"}) or full
     oracle_results = oracle.synthesize_oracle() if need_oracle else None
     design = oracle.load_halfband_design() if "cascade" in families or full else None
 
@@ -177,10 +179,13 @@ def main():
 
     if "equalizer" in families or full:
         eq = parametric_eq.run(harness_bin)
-        eq_sec = parametric_eq.render(eq)
-        report.write_family("equalizer", [eq_sec])
-        failures["equalizer"] = eq_sec.failures
-        headlines["equalizer"] = parametric_eq.headline(eq, failures["equalizer"])
+        anchors = eq_anchors.run(harness_bin, oracle_results)
+        eq_sec, a_sec = parametric_eq.render(eq), eq_anchors.render(anchors)
+        report.write_family("equalizer", [eq_sec, a_sec])
+        failures["equalizer"] = eq_sec.failures + a_sec.failures
+        headlines["equalizer"] = (
+            f"{eq_anchors.headline(a_sec.failures)}; {parametric_eq.headline(eq, failures['equalizer'])}"
+        )
 
     # Benchmark orchestration moved to tools/benchmark/benchmark.py
     if full:
