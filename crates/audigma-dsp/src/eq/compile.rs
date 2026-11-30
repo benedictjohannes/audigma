@@ -142,7 +142,8 @@ impl CompiledEq {
             .map(|c| chain_peak_db(c, rate))
             .fold(f64::NEG_INFINITY, f64::max);
         let preamp_db = match preamp {
-            PreampMode::Auto => -peak_gain_db.max(0.0),
+            // `min` rather than `-max`: a chain that never boosts gets `0.0`, not `-0.0`.
+            PreampMode::Auto => (-peak_gain_db).min(0.0),
             PreampMode::Fixed(db) => db,
         };
         Ok(Some(Self {

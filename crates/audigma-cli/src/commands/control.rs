@@ -242,6 +242,8 @@ fn eq_line(eq: &audigma_engine::EqStatus) -> String {
         });
     }
     if let Some(preamp) = eq.preamp_db {
+        // A preamp that rounds to zero (a fitted cut a few µdB above 0 dB) prints as `0.0`.
+        let preamp = (preamp * 10.0).round() / 10.0 + 0.0;
         parts.push(format!("preamp {preamp:.1} dB"));
     }
     parts.join(", ")
@@ -478,6 +480,10 @@ mod tests {
         assert_eq!(
             line(status(true, None, Some("vocal"), true, Some(-2.5))),
             "primary off, overlay vocal, preamp -2.5 dB"
+        );
+        assert_eq!(
+            line(status(true, Some("bassless"), None, false, Some(-2.25e-6))),
+            "primary bassless, preamp 0.0 dB"
         );
         assert_eq!(
             line(status(true, Some("hd650"), Some("hd650"), false, None)),
