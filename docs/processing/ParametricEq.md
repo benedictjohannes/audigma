@@ -63,6 +63,7 @@ channels = ["FL"]       # optional, default every channel
 - **Selection surfaces:**
   - `audigma set eq PRESET|off` and `audigma set eq-overlay PRESET|off` change the running configuration (`Design.md §7`). The change is applied like `config apply`, leaves the state `unsaved`, and does not write the file.
   - The tray's *EQ* and *EQ overlay* submenus do the same.
+  - `audigma configure tui` (with or without `--live`) picks a slot's preset from a list of the defined presets and `off`; with `--live` the change is applied like any other edit.
   - `convert` and `play` read the slots, and `--eq PRESET|off` / `--eq-overlay PRESET|off` override them. Both commands check the names before any file or device is opened.
   - The configurator edits the other `[eq]` keys. It hides `eq.presets`, which are edited in TOML.
 - **Reporting:**
