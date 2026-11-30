@@ -29,13 +29,19 @@ pub struct FakeDaemon {
 
 impl FakeDaemon {
     pub fn new() -> Arc<Self> {
+        Self::with("")
+    }
+
+    /// A daemon whose document is the base followed by `extra`.
+    pub fn with(extra: &str) -> Arc<Self> {
+        let doc = format!("{BASE}{extra}");
         Arc::new(Self {
-            state: Mutex::new((Settings::from_toml_str(BASE).unwrap(), 1)),
+            state: Mutex::new((Settings::from_toml_str(&doc).unwrap(), 1)),
             save_fails: AtomicBool::new(false),
             saves: Mutex::new(Vec::new()),
             unreachable_gets: AtomicU32::new(0),
             refuse: Mutex::new(None),
-            file: Mutex::new(Settings::from_toml_str(BASE).unwrap()),
+            file: Mutex::new(Settings::from_toml_str(&doc).unwrap()),
             file_override: Mutex::new(None),
         })
     }

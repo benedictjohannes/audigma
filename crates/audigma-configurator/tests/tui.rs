@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use audigma_configurator::assist::benchmark::BenchmarkEvent;
 use audigma_configurator::assist::probe::ProbeReport;
+use audigma_configurator::tui::app::Row;
 use audigma_configurator::tui::{App, Effect, ListItem, Mode, Popup, Screen, draw};
 use audigma_settings::meta::UseCase;
 use ratatui::Terminal;
@@ -824,6 +825,64 @@ fn picker_prefers_the_value_already_set() {
     assert_eq!(popup_list(&app).1, 1);
 }
 
+const SLOTS: &str = "schema_version = 1\n[target]\nformat = \"pcm\"\npcm_rate_hz = 192000\n\
+                     [eq]\nprimary = \"b\"\n[eq.presets.b]\ndescription = \"Bass\"\n\
+                     [eq.presets.a]\n";
+
+fn slots_app() -> App {
+    let mut app = existing(SLOTS);
+    into_form(&mut app);
+    key(&mut app, KeyCode::Esc);
+    app
+}
+
+fn slot_labels(app: &App) -> Vec<&str> {
+    popup_list(app).0.iter().map(|i| i.label.as_str()).collect()
+}
+
+#[test]
+fn the_eq_slots_keep_their_rows_and_the_presets_do_not() {
+    let app = slots_app();
+    let rows = app.rows();
+    assert!(rows.contains(&Row::Field("eq.primary".into())));
+    assert!(rows.contains(&Row::Field("eq.overlay".into())));
+    assert!(!rows.contains(&Row::Field("eq.presets".into())));
+}
+
+#[test]
+fn an_eq_slot_picker_lists_off_and_the_presets_with_the_cursor_on_the_value() {
+    let mut app = slots_app();
+    focus(&mut app, "eq.primary");
+    enter(&mut app);
+    assert_eq!(slot_labels(&app), ["off", "a", "b"]);
+    let (items, sel) = popup_list(&app);
+    assert_eq!(sel, 2);
+    assert_eq!(items[2].summary, "Bass");
+    key(&mut app, KeyCode::Up);
+    enter(&mut app);
+    assert_eq!(
+        app.set_value("eq.primary").and_then(|v| v.as_str()),
+        Some("a")
+    );
+    focus(&mut app, "eq.primary");
+    enter(&mut app);
+    key(&mut app, KeyCode::Up);
+    enter(&mut app);
+    assert_eq!(
+        app.set_value("eq.primary").and_then(|v| v.as_str()),
+        Some("off")
+    );
+}
+
+#[test]
+fn an_unset_eq_slot_starts_on_off() {
+    let mut app = slots_app();
+    focus(&mut app, "eq.overlay");
+    enter(&mut app);
+    assert_eq!(slot_labels(&app), ["off", "a", "b"]);
+    assert_eq!(popup_list(&app).1, 0);
+}
+
 // ---- guided screens --------------------------------------------------------------------
 
 fn k17_probe() -> ProbeReport {
@@ -1261,4 +1320,22 @@ fn quitting_applies_the_waiting_edit_and_does_not_ask() {
     assert_eq!(daemon.running().1, 2);
     assert!(app.popup.is_none());
     assert!(app.quit);
+}
+
+#[test]
+fn a_live_eq_slot_pick_is_applied_to_the_daemon() {
+    let daemon = FakeDaemon::with("\n[eq.presets.a]\n\n[eq.presets.b]\n");
+    let mut app = App::open_live(daemon.clone(), "default").unwrap();
+    app.set_auto_apply_delay(Duration::ZERO);
+    focus(&mut app, "eq.primary");
+    enter(&mut app);
+    assert_eq!(popup_list(&app).1, 0);
+    key(&mut app, KeyCode::Down);
+    enter(&mut app);
+    assert!(app.popup.is_none());
+    assert!(
+        running_toml(&daemon).contains("primary = \"a\""),
+        "{}",
+        running_toml(&daemon)
+    );
 }

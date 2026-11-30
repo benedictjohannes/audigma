@@ -24,6 +24,7 @@ default = true
 [[field]]
 key = "primary"
 apply = "live"
+widget = "eq-preset-ref"
 summary = "Name of the preset in the primary slot."
 description = """
 The name of one of the presets defined in this section, or `off`. A missing key also means off.
@@ -35,6 +36,7 @@ default_text = "off"
 [[field]]
 key = "overlay"
 apply = "live"
+widget = "eq-preset-ref"
 summary = "Name of the preset in the overlay slot, applied on top of the primary."
 description = """
 The name of one of the presets defined in this section, or `off`. A missing key also means off.

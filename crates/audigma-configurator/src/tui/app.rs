@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use audigma_settings::Settings;
-use audigma_settings::meta::{AssistKind, Catalog, Command, Field, FieldKind, UseCase};
+use audigma_settings::meta::{AssistKind, Catalog, Command, Field, FieldKind, UseCase, Widget};
+use audigma_settings::{EQ_SLOT_OFF, Settings};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::Value;
 
@@ -419,8 +419,8 @@ impl App {
                 .fields()
                 .iter()
                 .filter(|f| f.path.split('.').next() == Some(section))
-                // A key with its own editor has no form row.
-                .filter(|f| f.widget.is_none())
+                // A key whose widget replaces the row (the presets) has no form row.
+                .filter(|f| f.widget.is_none_or(|w| !w.replaces_row()))
                 .filter(|f| self.show_all || self.hidden_reason(f).is_none())
                 .collect();
             let section_hidden = meta.is_some_and(|m| !self.applies(&m.applies_to));
@@ -540,7 +540,9 @@ impl App {
         if f.kind == FieldKind::Group {
             return;
         }
-        if !f.options.is_empty() {
+        if f.widget == Some(Widget::EqPresetRef) {
+            self.popup = Some(self.preset_picker(&f));
+        } else if !f.options.is_empty() {
             let recommended = self
                 .use_case
                 .and_then(|u| f.recommended.get(&u).map(|r| (u, option_text(&r.value))));
@@ -634,6 +636,34 @@ impl App {
                 path: f.path.clone(),
                 integer_only: false,
             });
+        }
+    }
+
+    /// The list for an EQ slot: `off`, then the presets the draft defines, in name order.
+    fn preset_picker(&self, f: &Field) -> Popup {
+        let item = |label: &str, summary: &str| ListItem {
+            label: label.to_string(),
+            summary: summary.to_string(),
+            option: None,
+            action: ListAction::Set(vec![(f.path.clone(), Value::String(label.to_string()))]),
+        };
+        let mut items = vec![item(EQ_SLOT_OFF, "No preset in this slot")];
+        let presets = &self.draft.settings().eq_config().presets;
+        items.extend(
+            presets
+                .iter()
+                .map(|(name, p)| item(name, p.description.as_deref().unwrap_or_default())),
+        );
+        let sel = self
+            .set
+            .get(&f.path)
+            .and_then(Value::as_str)
+            .and_then(|v| items.iter().position(|i| i.label == v))
+            .unwrap_or(0);
+        Popup::List {
+            title: f.key.clone(),
+            items,
+            sel,
         }
     }
 

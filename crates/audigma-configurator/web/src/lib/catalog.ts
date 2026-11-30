@@ -9,6 +9,7 @@ import type {
   SectionBundle,
   UseCase,
   ValueTree,
+  Widget,
 } from "../generated/types";
 import { evalCondition } from "./condition";
 
@@ -149,6 +150,11 @@ export function inputHint(f: Field): string {
   return parts.join(" ");
 }
 
+/** Whether the widget replaces the key's row in the generic form (mirrors `Widget::replaces_row`). */
+function replacesRow(widget: Widget | null): boolean {
+  return widget === "eq-presets";
+}
+
 /** Everything the form derives from the metadata and the draft's values. */
 export class Catalog {
   readonly sections: SectionBundle[];
@@ -168,9 +174,9 @@ export class Catalog {
     return this.byPath.get(path)?.kind === "value";
   }
 
-  /** The fields of a section the generic form lists: those with a dedicated widget are left out. */
+  /** The fields of a section the generic form lists: those whose widget replaces the row are left out. */
   formFields(s: SectionBundle): Field[] {
-    return s.fields.filter((f) => f.widget === null);
+    return s.fields.filter((f) => !replacesRow(f.widget));
   }
 
   field(path: string): Field | undefined {

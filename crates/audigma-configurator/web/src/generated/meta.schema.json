@@ -555,7 +555,8 @@
     "Widget": {
       "type": "string",
       "enum": [
-        "eq-presets"
+        "eq-presets",
+        "eq-preset-ref"
       ]
     }
   }

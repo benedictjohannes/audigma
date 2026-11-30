@@ -86,8 +86,8 @@ const meta: MetaBundle = {
       applies_to: [],
       fields: [
         f({ path: "eq.enabled", key: "enabled", default: false }),
-        f({ path: "eq.primary", key: "primary" }),
-        f({ path: "eq.overlay", key: "overlay" }),
+        f({ path: "eq.primary", key: "primary", widget: "eq-preset-ref" }),
+        f({ path: "eq.overlay", key: "overlay", widget: "eq-preset-ref" }),
         f({ path: "eq.presets", key: "presets", widget: "eq-presets" }),
       ],
     },
@@ -137,7 +137,7 @@ describe("values", () => {
     expect(out["eq.presets"]).toEqual(tree.eq.presets);
     expect(Object.keys(out).sort()).toEqual(["eq.presets", "eq.primary"]);
   });
-  test("the generic form lists eq.primary/overlay/enabled but not eq.presets", () => {
+  test("the generic form keeps the eq-preset-ref slots and drops the eq-presets row", () => {
     const paths = cat.formFields(cat.section("eq") as never).map((x) => x.path);
     expect(paths).toEqual(["eq.enabled", "eq.primary", "eq.overlay"]);
     expect(() => cat.resolved({ "eq.presets": { a: { filters: [] } } })).not.toThrow();

@@ -131,14 +131,24 @@ pub enum ConfigValue {
     TableList(Vec<BTreeMap<String, ConfigValue>>),
 }
 
-/// A dedicated editor for a key the generic form cannot edit (a table-valued key). Generic
-/// forms, the TUI rows and the web form, skip a key that names one.
+/// A dedicated editor for a key, instead of the generic one for its kind.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Widget {
     /// `eq.presets`: the named parametric EQ presets.
     EqPresets,
+    /// `eq.primary` / `eq.overlay`: a preset name of `eq.presets`, or `off`; frontends offer the
+    /// defined presets and `off`.
+    EqPresetRef,
+}
+
+impl Widget {
+    /// The widget replaces the key's row in the generic forms (it edits a table-valued key
+    /// elsewhere); otherwise the row stays and the frontend renders the widget in it.
+    pub const fn replaces_row(self) -> bool {
+        matches!(self, Self::EqPresets)
+    }
 }
 
 /// A recommended value for one use case.
@@ -237,7 +247,8 @@ pub struct Field {
     /// A whole number the key also accepts besides `options` (needs at least one option).
     #[serde(default)]
     pub also_integer: Option<IntegerOption>,
-    /// The dedicated editor of a table-valued key; generic forms skip the key.
+    /// The key's dedicated editor; [`Widget::replaces_row`] decides whether the generic forms
+    /// drop the key's row.
     #[serde(default)]
     pub widget: Option<Widget>,
 }
@@ -913,13 +924,22 @@ mod tests {
             assert!(!m.title.is_empty() && !m.summary.is_empty() && !m.description.is_empty());
         }
         assert_eq!(c.sections(), all);
-        // Only the table-valued `eq.presets` has its own editor.
+        // The slots are picked from the presets; the table-valued `eq.presets` has its own editor.
         let widgets: Vec<_> = c
             .fields()
             .iter()
             .filter_map(|f| Some((f.path.as_str(), f.widget?)))
             .collect();
-        assert_eq!(widgets, [("eq.presets", Widget::EqPresets)]);
+        assert_eq!(
+            widgets,
+            [
+                ("eq.primary", Widget::EqPresetRef),
+                ("eq.overlay", Widget::EqPresetRef),
+                ("eq.presets", Widget::EqPresets)
+            ]
+        );
+        assert!(Widget::EqPresets.replaces_row());
+        assert!(!Widget::EqPresetRef.replaces_row());
         // Every non-advanced section comes before every advanced one.
         let adv: Vec<bool> = c
             .sections()
