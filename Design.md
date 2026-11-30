@@ -1,8 +1,8 @@
 # audigma — Technical Specification
 
-`audigma` is an open-source Rust audio engine, CLI, and Linux audio service for high-precision PCM resampling and PCM-to-1-bit Delta-Sigma Modulation (DSD). Inspired by foobar2000's `foo_dsd_processor`, it integrates with PipeWire and ALSA so Linux desktop applications and dedicated music players (such as MPD) can output high-rate PCM (back into PipeWire or directly to ALSA) or 1-bit DSD (Native or DoP via exclusive ALSA) without manual device switching.
+`audigma` is an open-source Rust audio engine, CLI, and Linux audio service for high-precision PCM resampling and PCM-to-1-bit Delta-Sigma Modulation (DSD), with headroom-safe pre-modulator correction (parametric EQ). Inspired by foobar2000's `foo_dsd_processor`, it integrates with PipeWire and ALSA so Linux desktop applications and dedicated music players (such as MPD) can output high-rate PCM (back into PipeWire or directly to ALSA) or 1-bit DSD (Native or DoP via exclusive ALSA) without manual device switching.
 
-This file describes audio behavior, formulas and configuration. Backend-specific behavior is in [docs/backends/PipeWire.md](docs/backends/PipeWire.md) and [docs/backends/ALSA.md](docs/backends/ALSA.md), `status` and log events in [docs/Telemetry.md](docs/Telemetry.md), and planned features in [docs/Roadmap.md](docs/Roadmap.md).
+This file describes audio behavior, formulas and configuration. Backend-specific behavior is in [docs/backends/PipeWire.md](docs/backends/PipeWire.md) and [docs/backends/ALSA.md](docs/backends/ALSA.md), the internals of optional processing stages in `docs/processing/` ([ParametricEq.md](docs/processing/ParametricEq.md)), `status` and log events in [docs/Telemetry.md](docs/Telemetry.md), and planned features in [docs/Roadmap.md](docs/Roadmap.md).
 
 ---
 
@@ -134,6 +134,7 @@ decode / unpack / DSD decimation
   → channel validation & ordering (explicit channel_positions, order strictly preserved)
   → volume control (software PCM scale if active) + preamp_db + profile headroom gain (f64 PCM)
   → low-rate adaptive/rational polyphase SRC (R_asrc × R_rational)
+  → parametric EQ (`[eq]`, per channel at the cascade input rate, auto-preamp; optional)
   → DC blocker (first-order 1 Hz high-pass; DSD targets only)
   → staged 2× half-band FIR interpolation cascade (2^K)
   → modulator-input peak meter & overload guard
@@ -141,6 +142,15 @@ decode / unpack / DSD decimation
   → transport packer (Native DSD_U32_BE / DoP s32le|s24le|s24_3le / DSF / PCM)
   → backend output (hardware mixer volume if active)
 ```
+
+- **Optional processing stages** (internals in `docs/processing/`) run at the cascade input rate, the rate the half-band cascade starts from. That is the source rate for same-family PCM, the target tier after PCM decimation or SRC, and the decimated rate for DSD input.
+  - **Parametric EQ** (`[eq]`, [ParametricEq.md](docs/processing/ParametricEq.md)), per channel on the channel's worker:
+    - It never adds gain at any frequency (automatic preamp), so it needs no term in the headroom inequality (§4.4).
+    - It is LTI, so two-pass analysis stays valid; pass 1 runs it.
+    - Every live change crossfades (20 ms).
+    - With no preset selected or `enabled = false`, the output is bit-identical to a pipeline without it.
+    - It has no latency.
+    - Presets are selected through the slots `eq.primary` and `eq.overlay`, also live through `audigma set eq` and the tray (§7).
 
 - **Channels & `channel_positions`:**
   - Configured via `[input] channels = N` and `channel_positions = [ ... ]` (e.g. `[ "FL", "FR" ]`).
@@ -233,7 +243,8 @@ decode / unpack / DSD decimation
 - **Required Attenuation Equation:** Given a predicted or measured post-interpolation peak of $P\text{ dBFS}$, the selected modulator's maximum stable input limit $L\text{ dBFS}$ (§4.3, e.g. $-4.25\text{ dBFS}$ for the 5th order at DSD64), and a safety margin $M\text{ dB}$ (`[gain] dsd_safety_margin_db`: exactly `0`, `0.25` or `0.5`; default `0.25`; DSD targets only: sets the profile headroom `L - M` and the two-pass gain; PCM targets use `M = 0`; `0` is proven for the measured stimuli, not arbitrary inter-sample peaks, and overloads fall back to the overload policy), the total applied pre-modulator gain must satisfy:
   $$\text{gain\_db} \le L - M - P$$
 - **PCM targets:** The profile attenuation and the input limit $L$ describe the 1-bit modulator, so they apply to DSD targets only. For PCM targets the profile headroom is $0\text{ dB}$ and $L = 0\text{ dBFS}$ (full scale).
-- **Offline Two-Pass Gain (`peak_analysis = "two-pass"`, `convert` only; `run` and `play` ignore it):** Because the PCM SRC + $2\times$ FIR interpolation cascade is Linear and Time-Invariant (LTI), scaling the pre-SRC input by gain $G$ scales the reconstructed peak entering the modulator by exactly $G$. Therefore, **Pass 1 runs only the PCM interpolation cascade** (with the DC blocker of §4.1 ahead of it for DSD targets, also LTI; skipping the 1-bit DSM loop and bit packing) to measure the true inter-sample peak $P\text{ dBFS}$, solves $\text{gain\_db} = \min(\text{configured\_gain\_db},\; L - M - P)$, and **Pass 2 runs the complete pipeline**.
+- **Parametric EQ (§3.4):** the EQ carries its own preamp, $-\max(0, \max_f |H(f)|_\text{dB})$ of the realised chain over every channel, from DC to the running Nyquist. The stage therefore never raises the level at any frequency, and `gain_db` above needs no EQ term. A live EQ change crossfades between two such compensated chains, and a mix of the two never exceeds the louder one, so an EQ boost cannot overload the modulator even while it fades in ([ParametricEq.md](docs/processing/ParametricEq.md) §5).
+- **Offline Two-Pass Gain (`peak_analysis = "two-pass"`, `convert` only; `run` and `play` ignore it):** Because the PCM SRC, the parametric EQ and the $2\times$ FIR interpolation cascade are Linear and Time-Invariant (LTI), scaling the pre-SRC input by gain $G$ scales the reconstructed peak entering the modulator by exactly $G$. Therefore, **Pass 1 runs only the PCM interpolation cascade** (with the EQ and, for DSD targets, the DC blocker of §4.1 ahead of it, also LTI; skipping the 1-bit DSM loop and bit packing) to measure the true inter-sample peak $P\text{ dBFS}$, solves $\text{gain\_db} = \min(\text{configured\_gain\_db},\; L - M - P)$, and **Pass 2 runs the complete pipeline**.
 - **Live Overload Guard (`overload_policy = "mute-recover"`):** Monitors the PCM signal entering the modulator and the internal integrator states. If an unexpected transient exceeds the modulator's stable envelope or drives states toward instability:
   1. Immediately bypass the filter tail and switch the output to the verified DSD idle stream at the modulator boundary.
   2. Reset and reprime the modulator state vector to zero.
@@ -555,8 +566,9 @@ Every filter setting and modulator order is verified by automated measurements i
    - Measurements drive the production DSP code and never re-implement it; constants the analysis needs (tap and phase counts, resampling ratio) are read back from the implementation, so the analysis cannot drift from it.
    - **Cascade:** the impulse response of the implemented cascade (every phase x apodization at a 44.1 kHz stage 0, `off` and the apodizing design at a 48 kHz stage 0, K in {1, 2, 3, 4, 6, 9}) gives passband ripple, droop, image rejection in the bands $k \cdot f_s \pm 20\text{ kHz}$ and group delay; it must equal, sample by sample, the cascade rebuilt from the `design_halfband.py` taps of every stage, stage 0 must reproduce the design's ripple and rejection, and coherent tones must agree with the impulse-response prediction.
    - **Resampler:** coherent tones through rational resampling (every 44.1k/48k matched tier, both directions) and ASRC (several drifts and ratios) plus multi-tier downsampling (96k → 44.1k, 88.2k → 48k) and stopband tones (alias levels) give gain, worst spur and residual; every filter bank a resampler builds must equal `design_src.py` to 1e-14.
+   - **Parametric EQ:** the impulse response of every type, over a matrix of corner frequency, $Q$ and gain, through the compiled chain at the six cascade input rates (44.1 to 384 kHz), is compared with the analog prototype (`scipy.signal.freqs`). The worst error per rate and band is gated against the stated tolerances ([ParametricEq.md](docs/processing/ParametricEq.md) §4). The impulse FFT must equal the chain's own $|H(f)|$ (method check), and a boosting chain's measured peak must be at most 0 dB (auto-preamp). With a boosting preset at its auto-preamp, the production DSD chain must still meet its item 6 anchors with no overload.
    - Quality figures are gated by the requirements of item 6 (image rejection and passband deviation for the cascade, in-band error for the resampler); the method checks (design match, tone vs impulse, tables vs generator) also fail the run.
-   - Reports: one file per family in `docs/measurements/` (`modulator.md`, `cascade.md`, `resampler.md`, `signal.md`, `presets.md`, `remodulation.md`) and an index `README.md`. Spectral verification is fully deterministic and machine-independent.
+   - Reports: one file per family in `docs/measurements/` (`modulator.md`, `cascade.md`, `resampler.md`, `signal.md`, `presets.md`, `remodulation.md`, `equalizer.md`) and an index `README.md`. Spectral verification is fully deterministic and machine-independent.
 3. **Signal-Dependent Measurements of the Production Chain (`signal.md`):**
    - The chain as `audigma run` builds it with the default settings: baseband PCM -> profile gain $L - M$ -> DC blocker (1 Hz, settled for 30 time constants before the record; can be switched off for comparison) -> half-band cascade (linear, apodization `off`) -> modulator with TPDF dither (0.005), every 44.1k/48k DSD rate, both orders. Levels are relative to PCM full scale (0 dBFS reaches the modulator at $L - M$).
    - Stimuli: 1 kHz level sweep (0 dBFS at $M = 0$ and $M = 0.25$ down to -120 dBFS), digital silence, DC offsets (-40/-80 dBFS), the low-level set without dither, two-tone IMD (SMPTE 60 Hz + 7 kHz 4:1, CCIF 19 + 20 kHz 1:1) at 0 dBFS peak, and the DC offsets again with the DC blocker off (comparison).
