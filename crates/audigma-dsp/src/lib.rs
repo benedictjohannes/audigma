@@ -6,6 +6,7 @@
 pub mod config;
 pub mod dc_blocker;
 pub mod defaults;
+pub mod eq;
 pub mod fir;
 pub mod ftz;
 pub mod modulator;
@@ -29,6 +30,12 @@ pub use dc_blocker::{DC_BLOCKER_CORNER_HZ, DcBlocker};
 pub use defaults::{
     DEFAULT_MODULATOR_ORDER, DEFAULT_SAFETY_MARGIN_DB, DSD_IDLE_BYTE, DSD_IDLE_U32_BE,
     FILTER_REJECTION_TARGET_DB,
+};
+pub use eq::{
+    Biquad, CompiledEq, EQ_DEFAULT_Q, EQ_FC_CLAMP_FRACTION, EQ_FREQ_MAX_HZ, EQ_FREQ_MIN_HZ,
+    EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EQ_MAX_FILTERS_PER_PRESET, EQ_MAX_SECTIONS_PER_CHANNEL,
+    EQ_MIN_RATE_HZ, EQ_Q_MAX, EQ_Q_MIN, EqChannelChain, EqError, EqFilter, EqFilterType, EqSlot,
+    FilterProblem, PreampMode, SvfSection, SvfState, prototype_magnitude,
 };
 pub use fir::{
     DSD_BYTE_TO_FLOATS, FirError, HalfBandCascade, HalfBandDecimationCascade,
