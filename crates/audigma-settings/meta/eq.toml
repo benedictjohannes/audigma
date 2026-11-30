@@ -27,6 +27,8 @@ apply = "live"
 summary = "Name of the preset in the primary slot."
 description = """
 The name of one of the presets defined in this section, or `off`. A missing key also means off.
+
+On a running daemon, `audigma set eq NAME` (or `off`) and the tray's *EQ* submenu change it without editing the file; `audigma config save` writes the change.
 """
 default_text = "off"
 
@@ -38,6 +40,8 @@ description = """
 The name of one of the presets defined in this section, or `off`. A missing key also means off.
 
 An overlay that names the same preset as `primary` is ignored.
+
+On a running daemon, `audigma set eq-overlay NAME` (or `off`) and the tray's *EQ overlay* submenu change it without editing the file; `audigma config save` writes the change.
 """
 default_text = "off"
 
