@@ -724,7 +724,8 @@ export function Form(fp: FormProps) {
 
   // Per section: the rows to show.
   const view = catalog.sections.map((s) => {
-    const rows = s.fields
+    const rows = catalog
+      .formFields(s)
       .map((f) => ({ f, hidden: catalog.hiddenReason(f, fp.controls.mode, resolved) }))
       .filter(
         (r) =>

@@ -115,7 +115,10 @@ export function App() {
   useEffect(() => () => closeDiscovery.current?.(), []);
 
   const catalog = useMemo(() => (meta ? new Catalog(meta) : null), [meta]);
-  const set: Values = useMemo(() => (draft ? flatten(draft.values as never) : {}), [draft]);
+  const set: Values = useMemo(
+    () => (draft && catalog ? flatten(draft.values as never, (p) => catalog.isKey(p)) : {}),
+    [draft, catalog],
+  );
   const touched = useMemo(() => new Set(draft?.touched ?? []), [draft]);
 
   const refresh = useCallback(() => {

@@ -181,7 +181,12 @@ test("request bodies are typed", () => {
   expect(
     req.draft_edit.safeParse({ set: { "target.pcm_rate_hz": 88200 }, use_case: null }).success,
   ).toBe(true);
-  expect(req.draft_edit.safeParse({ set: { "target.format": { nested: 1 } } }).success).toBe(false);
+  // A table value is accepted: one EQ preset is set as one table.
+  expect(
+    req.draft_edit.safeParse({ set: { "eq.presets": { hd650: { filters: [{ gain_db: -3 }] } } } })
+      .success,
+  ).toBe(true);
+  expect(req.draft_edit.safeParse({ set: { "target.format": Symbol("x") } }).success).toBe(false);
   expect(req.save.safeParse({ comment_level: "full", only_changed: false }).success).toBe(true);
   expect(req.save.safeParse({ comment_level: "loud" }).success).toBe(false);
   expect(req.guided_answer.safeParse({}).success).toBe(false);

@@ -28,6 +28,7 @@ const base: Field = {
   required_if: null,
   show_if: null,
   summary: "",
+  widget: null,
 };
 const f = (o: Partial<Field>): Field => ({ ...base, ...o });
 const opt = (key: string) => ({
@@ -77,6 +78,20 @@ const meta: MetaBundle = {
       ],
     },
     {
+      name: "eq",
+      title: "E",
+      summary: "",
+      description: "",
+      advanced: false,
+      applies_to: [],
+      fields: [
+        f({ path: "eq.enabled", key: "enabled", default: false }),
+        f({ path: "eq.primary", key: "primary" }),
+        f({ path: "eq.overlay", key: "overlay" }),
+        f({ path: "eq.presets", key: "presets", widget: "eq-presets" }),
+      ],
+    },
+    {
       name: "resampler",
       title: "R",
       summary: "",
@@ -100,12 +115,32 @@ const cat = new Catalog(meta);
 describe("values", () => {
   test("flatten walks nested tables", () => {
     expect(
-      flatten({ schema_version: 1, output: { backend: "alsa" }, input: { dsd: { gain_db: 1.5 } } }),
+      flatten(
+        { schema_version: 1, output: { backend: "alsa" }, input: { dsd: { gain_db: 1.5 } } },
+        (p) => cat.isKey(p),
+      ),
     ).toEqual({
       schema_version: 1,
       "output.backend": "alsa",
       "input.dsd.gain_db": 1.5,
     });
+  });
+  test("flatten keeps a table-valued key as one value", () => {
+    const tree = {
+      eq: {
+        primary: "hd650",
+        presets: { hd650: { description: "d", filters: [{ type: "peaking", freq_hz: 100 }] } },
+      },
+    };
+    const out = flatten(tree, (p) => cat.isKey(p));
+    expect(out["eq.primary"]).toBe("hd650");
+    expect(out["eq.presets"]).toEqual(tree.eq.presets);
+    expect(Object.keys(out).sort()).toEqual(["eq.presets", "eq.primary"]);
+  });
+  test("the generic form lists eq.primary/overlay/enabled but not eq.presets", () => {
+    const paths = cat.formFields(cat.section("eq") as never).map((x) => x.path);
+    expect(paths).toEqual(["eq.enabled", "eq.primary", "eq.overlay"]);
+    expect(() => cat.resolved({ "eq.presets": { a: { filters: [] } } })).not.toThrow();
   });
   test("parseInput reads TOML-like scalars and arrays, else a bare string", () => {
     expect(parseInput("5")).toBe(5);

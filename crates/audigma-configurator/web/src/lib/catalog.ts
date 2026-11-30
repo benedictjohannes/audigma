@@ -51,12 +51,20 @@ export function modeForUseCase(u: UseCase | null): Mode {
 
 export type Values = Record<string, ConfigValue>;
 
-/** Dotted path -> value for every leaf of the draft's nested value tree. */
-export function flatten(tree: ValueTree, prefix = "", out: Values = {}): Values {
+/**
+ * Dotted path -> value for every leaf of the draft's nested value tree. Recursion stops at a path
+ * `isKey` accepts (a catalog value key), so a table-valued key such as `eq.presets` stays one value.
+ */
+export function flatten(
+  tree: ValueTree,
+  isKey: (path: string) => boolean,
+  prefix = "",
+  out: Values = {},
+): Values {
   for (const [k, v] of Object.entries(tree)) {
     const path = prefix ? `${prefix}.${k}` : k;
-    if (v !== null && typeof v === "object" && !Array.isArray(v))
-      flatten(v as ValueTree, path, out);
+    if (v !== null && typeof v === "object" && !Array.isArray(v) && !isKey(path))
+      flatten(v as ValueTree, isKey, path, out);
     else out[path] = v as ConfigValue;
   }
   return out;
@@ -153,6 +161,16 @@ export class Catalog {
     this.assists = meta.assists;
     this.fields = meta.sections.flatMap((s) => s.fields);
     for (const f of this.fields) this.byPath.set(f.path, f);
+  }
+
+  /** Whether `path` is a value key (a leaf of the draft tree, whatever its value's shape). */
+  isKey(path: string): boolean {
+    return this.byPath.get(path)?.kind === "value";
+  }
+
+  /** The fields of a section the generic form lists: those with a dedicated widget are left out. */
+  formFields(s: SectionBundle): Field[] {
+    return s.fields.filter((f) => f.widget === null);
   }
 
   field(path: string): Field | undefined {
