@@ -123,8 +123,8 @@ impl Draft {
         match self.settings.validate() {
             Err(e) => vec![Issue {
                 path: e.path().map(str::to_string),
-                message: match &e {
-                    SettingsError::Validation { message, .. } => (*message).to_string(),
+                message: match e {
+                    SettingsError::Validation { message, .. } => message,
                     other => other.to_string(),
                 },
                 error: true,
@@ -134,7 +134,7 @@ impl Draft {
                 .warnings()
                 .into_iter()
                 .map(|w| Issue {
-                    path: Some(w.path.to_string()),
+                    path: Some(w.path),
                     message: w.message,
                     error: false,
                 })

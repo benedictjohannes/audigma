@@ -1,0 +1,58 @@
+# Configurator metadata for the [eq] section. Shape: see `Field` in src/meta/mod.rs.
+# `key` is relative to the section; the file name gives the section.
+
+[section]
+title = "Equalizer"
+summary = "Parametric EQ presets and the two slots that select them."
+description = """
+Named presets of parametric filters, and two slots that pick which presets run: `primary` (for example a headphone correction) and `overlay` (for example a taste or content EQ on top). Both run as one chain at the rate the upsampling cascade starts from (the source rate for most PCM, the decimated rate for DSD and high-rate PCM), with an automatic preamp that keeps the chain from adding gain at any frequency.
+
+Every change here takes effect while playing, with a short crossfade.
+"""
+
+[[field]]
+key = "enabled"
+apply = "live"
+summary = "Run the selected presets."
+description = """
+Turning it off bypasses the EQ without changing the slots or the presets, so turning it back on restores the same sound.
+
+With EQ off, or with no slot set, there is no EQ stage at all and the output is bit-identical to a configuration without this section.
+"""
+default = true
+
+[[field]]
+key = "primary"
+apply = "live"
+summary = "Name of the preset in the primary slot."
+description = """
+The name of one of the presets defined in this section, or `off`. A missing key also means off.
+"""
+default_text = "off"
+
+[[field]]
+key = "overlay"
+apply = "live"
+summary = "Name of the preset in the overlay slot, applied on top of the primary."
+description = """
+The name of one of the presets defined in this section, or `off`. A missing key also means off.
+
+An overlay that names the same preset as `primary` is ignored.
+"""
+default_text = "off"
+
+[[field]]
+key = "presets"
+apply = "live"
+widget = "eq-presets"
+summary = "Named parametric EQ presets."
+description = """
+Each preset is a table `[eq.presets.NAME]` with an optional `description` and up to 32 filters, each a `[[eq.presets.NAME.filters]]` table. A preset without filters is valid and flat. Names use letters, digits, `_` and `-` (at most 32 characters); `off` is reserved.
+
+A filter has a `type` (`peaking`, `low-shelf`, `high-shelf`, `low-pass`, `high-pass`, `notch` or `all-pass`), a `freq_hz` from 10 to 20000, a `gain_db` from -30 to +20 (required for peaking and the shelves, not accepted for the other types), and a `q` from 0.1 to 20 (default 0.7071, the RBJ cookbook Q for every type, shelves included).
+
+`channels` limits a filter to some input channel positions, for example `["FL"]`; it follows the position label, not the channel number. Omitted, the filter applies to every channel. Every token must be one of `input.channel_positions`, in every preset, selected or not.
+
+A corner above 0.45 times the rate the EQ runs at is lowered to that frequency (above 19845 Hz at 44.1 kHz); `audigma config explain` lists the filters this affects.
+"""
+default_text = "no presets"

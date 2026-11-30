@@ -10,11 +10,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod apply;
+mod eq;
 #[cfg(feature = "meta")]
 pub mod meta;
 mod name;
 
 pub use apply::{ApplyTier, Change};
+pub use eq::{EQ_SLOT_OFF, EqConfig, EqExplain, EqFilterConfig, EqPreset};
 pub use name::is_valid_instance_name;
 
 /// Supported schema version (`schema_version = 1`).
@@ -34,25 +36,31 @@ pub enum SettingsError {
     UnsupportedSchemaVersion { got: u32 },
 
     /// A rule on one key (or one key's relation to others). `path` is the absolute dotted config
-    /// path the message is about, e.g. `output.device`, so a form can show it next to the field.
+    /// path the message is about, e.g. `output.device` or `eq.presets.hd650.filters[3].q`, so a
+    /// form can show it next to the field.
     #[error("invalid configuration at `{path}`: {message}")]
-    Validation {
-        path: &'static str,
-        message: &'static str,
-    },
+    Validation { path: String, message: String },
 
     #[error("unable to resolve target rate for input rate {0}")]
     UnresolvedTargetRate(PcmRateHz),
+
+    /// An EQ compile refusal that belongs to no config key (e.g. a running rate below the EQ's
+    /// minimum); refusals about a key are [`Self::Validation`].
+    #[error("EQ: {0}")]
+    Eq(audigma_dsp::EqError),
 }
 
 impl SettingsError {
     /// A validation failure attributed to the config key `path`.
-    pub const fn invalid(path: &'static str, message: &'static str) -> Self {
-        Self::Validation { path, message }
+    pub fn invalid(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Validation {
+            path: path.into(),
+            message: message.into(),
+        }
     }
 
     /// The config key this error is about, when it is attributed to one.
-    pub fn path(&self) -> Option<&'static str> {
+    pub fn path(&self) -> Option<&str> {
         match self {
             Self::Validation { path, .. } => Some(path),
             _ => None,
@@ -64,7 +72,7 @@ impl SettingsError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldIssue {
     /// Absolute dotted config path, e.g. `output.keep_audio_sink_ms`.
-    pub path: &'static str,
+    pub path: String,
     pub message: String,
 }
 
@@ -1036,6 +1044,7 @@ pub struct Settings {
     pub output: Option<OutputConfig>,
     pub target: Option<TargetConfig>,
     pub gain: Option<GainConfig>,
+    pub eq: Option<EqConfig>,
     pub resampler: Option<ResamplerConfig>,
     pub offline: Option<OfflineConfig>,
     pub logging: Option<LoggingConfig>,
@@ -1138,6 +1147,7 @@ impl Settings {
                     dsf_pad_mode: DsfPadMode::SpecZero,
                 }),
                 logging: None,
+                eq: None,
                 runtime: None,
             },
             OutputContainer::Wav => Self {
@@ -1199,6 +1209,7 @@ impl Settings {
                     dsf_pad_mode: DsfPadMode::SpecZero,
                 }),
                 logging: None,
+                eq: None,
                 runtime: None,
             },
             OutputContainer::Flac => Self {
@@ -1260,6 +1271,7 @@ impl Settings {
                     dsf_pad_mode: DsfPadMode::SpecZero,
                 }),
                 logging: None,
+                eq: None,
                 runtime: None,
             },
             OutputContainer::Raw => Self {
@@ -1317,6 +1329,7 @@ impl Settings {
                 }),
                 offline: None,
                 logging: None,
+                eq: None,
                 runtime: None,
             },
         }
@@ -1399,6 +1412,16 @@ impl Settings {
                     "must be between 5 and 500 ms",
                 ));
             }
+        }
+
+        // [eq] presets and slots, whether or not EQ is enabled (`enabled` only bypasses it).
+        if let Some(eq) = &self.eq {
+            let positions = self
+                .input
+                .clone()
+                .unwrap_or_default()
+                .resolved_channel_positions();
+            eq.validate(&positions)?;
         }
 
         // Validate [gain] ranges against the representable volume span.
@@ -1509,7 +1532,7 @@ impl Settings {
             let keep = output.keep_audio_sink_ms();
             if wait > 0 && keep > wait {
                 warnings.push(FieldIssue {
-                    path: "output.keep_audio_sink_ms",
+                    path: "output.keep_audio_sink_ms".to_string(),
                     message: format!(
                         "{keep} ms is greater than device_wait_ms ({wait} ms); daemon will {} before sink grace period expires",
                         match output.device_wait_expiry() {
@@ -1524,7 +1547,7 @@ impl Settings {
             && self.output_backend() == Some(OutputBackend::Pipewire)
         {
             warnings.push(FieldIssue {
-                path: "resampler.drift_correction",
+                path: "resampler.drift_correction".to_string(),
                 message: "\"on\" with a PipeWire output adds drift handling to a rate-matched stream; no benefit expected".to_string(),
             });
         }
@@ -1535,11 +1558,12 @@ impl Settings {
                 .is_some_and(|t| t.format == TargetFormat::Pcm && t.sample_format.is_some())
         {
             warnings.push(FieldIssue {
-                path: "target.sample_format",
+                path: "target.sample_format".to_string(),
                 message: "ignored with a PipeWire output, which always carries unquantized f32"
                     .to_string(),
             });
         }
+        self.eq_config().warnings(&mut warnings);
         warnings
     }
 

@@ -6,11 +6,14 @@
 //! walked here and given a tier. The configurator shows the same tiers from the meta catalog
 //! (`apply = "..."` in `meta/*.toml`); a catalog test keeps both equal.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::{
-    DEFAULT_MAX_CLOCK_DRIFT_PPM, DsdInputConfig, GainConfig, InputConfig, LoggingConfig,
+    DEFAULT_MAX_CLOCK_DRIFT_PPM, DsdInputConfig, EqConfig, GainConfig, InputConfig, LoggingConfig,
     OfflineConfig, OutputConfig, ResamplerConfig, RuntimeConfig, Settings, SettingsError,
     TargetConfig,
 };
+use audigma_dsp::EqSlot;
 use serde::{Deserialize, Serialize};
 
 /// How a running daemon takes a change of one key. Ordered by cost: an apply uses the highest
@@ -59,6 +62,7 @@ impl Settings {
             output: None,
             target: None,
             gain: None,
+            eq: None,
             resampler: None,
             offline: None,
             logging: None,
@@ -145,8 +149,23 @@ impl Walk<'_> {
         old: T,
         new: T,
     ) {
+        let same = old == new;
+        self.key_by(key, tier, same, old, new);
+    }
+
+    /// Like [`Walk::key`], with the comparison done by the caller: `same` compares the resolved
+    /// values, while `old`/`new` are the values as written (they go into the [`Change`], so a
+    /// merge writes them back in the user's form).
+    fn key_by<T: Serialize>(
+        &mut self,
+        key: &'static str,
+        tier: ApplyTier,
+        same: bool,
+        old: T,
+        new: T,
+    ) {
         match self {
-            Walk::Diff(out) if old != new => out.push(Change {
+            Walk::Diff(out) if !same => out.push(Change {
                 key: key.to_string(),
                 tier,
                 old: value(&old),
@@ -154,6 +173,38 @@ impl Walk<'_> {
             }),
             Walk::Diff(_) => {}
             Walk::Tiers(out) => out.push((key, tier)),
+        }
+    }
+
+    /// A map of named entries (e.g. `eq.presets`): each entry is one value, so an edit inside
+    /// one entry is one change keyed `<key>.<name>`. [`Settings::apply_tiers`] lists `key`.
+    fn entries<V: Serialize>(
+        &mut self,
+        key: &'static str,
+        tier: ApplyTier,
+        old: &BTreeMap<String, V>,
+        new: &BTreeMap<String, V>,
+        same: impl Fn(&V, &V) -> bool,
+    ) {
+        let out = match self {
+            Walk::Diff(out) => out,
+            Walk::Tiers(out) => return out.push((key, tier)),
+        };
+        let names: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+        for name in names {
+            let (o, n) = (old.get(name), new.get(name));
+            let unchanged = match (o, n) {
+                (Some(o), Some(n)) => same(o, n),
+                _ => false,
+            };
+            if !unchanged {
+                out.push(Change {
+                    key: format!("{key}.{name}"),
+                    tier,
+                    old: o.and_then(value),
+                    new: n.and_then(value),
+                });
+            }
         }
     }
 }
@@ -170,6 +221,7 @@ fn walk(o: &Settings, n: &Settings, w: &mut Walk) {
         output: _,
         target: _,
         gain: _,
+        eq: _,
         resampler: _,
         offline: _,
         logging: _,
@@ -195,6 +247,7 @@ fn walk(o: &Settings, n: &Settings, w: &mut Walk) {
         n.gain.as_ref().unwrap_or(&gain_d),
         w,
     );
+    eq(o.eq_config(), n.eq_config(), w);
     resampler(
         o.resampler.as_ref().unwrap_or(&resampler_d),
         n.resampler.as_ref().unwrap_or(&resampler_d),
@@ -446,6 +499,36 @@ fn gain(o: &GainConfig, n: &GainConfig, w: &mut Walk) {
     );
 }
 
+/// Every `[eq]` key is published to the running pipeline, which crossfades to the new chain.
+/// The slots compare by the preset they select, so `"off"` and a missing key are no change.
+fn eq(o: &EqConfig, n: &EqConfig, w: &mut Walk) {
+    use ApplyTier::*;
+    let EqConfig {
+        enabled: _,
+        primary: _,
+        overlay: _,
+        presets: _,
+    } = o;
+    w.key("eq.enabled", Live, o.enabled(), n.enabled());
+    w.key_by(
+        "eq.primary",
+        Live,
+        o.slot(EqSlot::Primary) == n.slot(EqSlot::Primary),
+        &o.primary,
+        &n.primary,
+    );
+    w.key_by(
+        "eq.overlay",
+        Live,
+        o.slot(EqSlot::Overlay) == n.slot(EqSlot::Overlay),
+        &o.overlay,
+        &n.overlay,
+    );
+    w.entries("eq.presets", Live, &o.presets, &n.presets, |a, b| {
+        a.same_as(b)
+    });
+}
+
 fn resampler(o: &ResamplerConfig, n: &ResamplerConfig, w: &mut Walk) {
     use ApplyTier::*;
     let ResamplerConfig {
@@ -665,6 +748,74 @@ dsd_rate = "dsd256"
                 },
             ]
         );
+    }
+
+    const PRESETS: &str = r#"
+[eq]
+primary = "hd650"
+[[eq.presets.hd650.filters]]
+type = "peaking"
+freq_hz = 1000
+gain_db = -3
+[[eq.presets.hd650.filters]]
+type = "low-shelf"
+freq_hz = 100
+gain_db = 4
+[eq.presets.spare]
+description = "spare"
+"#;
+
+    #[test]
+    fn a_preset_edit_is_one_change_keyed_by_the_preset() {
+        let old = with(PRESETS);
+        let new = with(&PRESETS.replace("gain_db = 4", "gain_db = 5\nq = 2.0"));
+        let changes = old.diff(&new);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].key, "eq.presets.hd650");
+        assert_eq!(changes[0].tier, Live);
+        let filters =
+            |v: &Option<toml::Value>| v.as_ref().unwrap()["filters"].as_array().unwrap().len();
+        assert_eq!((filters(&changes[0].old), filters(&changes[0].new)), (2, 2));
+
+        // Adding and removing a preset name it too; an explicit default `q` is no change.
+        let added = with(&format!("{PRESETS}[eq.presets.extra]\n"));
+        let keys = |c: Vec<Change>| c.into_iter().map(|c| (c.key, c.tier)).collect::<Vec<_>>();
+        assert_eq!(
+            keys(old.diff(&added)),
+            [("eq.presets.extra".to_string(), Live)]
+        );
+        assert_eq!(added.diff(&old)[0].new, Option::None);
+        let explicit_q =
+            with(&PRESETS.replace("gain_db = 4", "gain_db = 4\nq = 0.7071067811865476"));
+        assert_eq!(old.diff(&explicit_q), []);
+        assert!(Settings::apply_tiers().contains(&("eq.presets", Live)));
+    }
+
+    #[test]
+    fn off_and_a_missing_slot_are_no_change() {
+        let missing = with(&PRESETS.replace("primary = \"hd650\"", ""));
+        let off = with(&PRESETS.replace(
+            "primary = \"hd650\"",
+            "primary = \"off\"\noverlay = \"off\"",
+        ));
+        assert_eq!(missing.diff(&off), []);
+        assert_eq!(off.diff(&missing), []);
+        // Selecting and deselecting is a change that carries the values as written.
+        let on = with(PRESETS);
+        assert_eq!(
+            off.diff(&on),
+            [Change {
+                key: "eq.primary".into(),
+                tier: Live,
+                old: Some(toml::Value::String("off".into())),
+                new: Some(toml::Value::String("hd650".into())),
+            }]
+        );
+        let disabled = with(&PRESETS.replace(
+            "primary = \"hd650\"",
+            "primary = \"hd650\"\nenabled = false",
+        ));
+        assert_eq!(tiers(&on, &disabled), [("eq.enabled", Live)]);
     }
 
     #[test]

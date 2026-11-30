@@ -177,6 +177,74 @@ fn a_key_i_removed_is_removed_in_the_merge_too() {
     );
 }
 
+const PRESETS: &str = r#"
+[eq]
+primary = "hd650"
+
+[eq.presets.hd650]
+description = "HD 650"
+
+[[eq.presets.hd650.filters]]
+type = "peaking"
+freq_hz = 1000.0
+gain_db = -3.0
+
+[eq.presets.spare]
+"#;
+
+/// Presets go through the merge as whole entries: my edit of one preset and their edit of
+/// another both survive, and a slot keeps the form it was written in.
+#[test]
+fn merge_round_trips_presets_entry_by_entry() {
+    let daemon = FakeDaemon::new();
+    daemon.others_apply(PRESETS);
+    let (mut editor, mut draft) = LiveEditor::connect(daemon.clone()).unwrap();
+    set(
+        &mut draft,
+        "eq.presets.hd650",
+        json!({
+            "description": "HD 650, softer",
+            "filters": [{ "type": "peaking", "freq_hz": 1000.0, "gain_db": -2.0 }],
+        }),
+    );
+    set(&mut draft, "eq.primary", json!("off"));
+    daemon.others_apply(&PRESETS.replace(
+        "[eq.presets.spare]",
+        "[eq.presets.spare]\ndescription = \"theirs\"",
+    ));
+    let c = conflict_of(&editor, &draft);
+    let keys: Vec<(&str, Side)> = c
+        .rows
+        .iter()
+        .map(|r| (r.key.as_str(), r.changed_by))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            ("eq.primary", Side::Mine),
+            ("eq.presets.hd650", Side::Mine),
+            ("eq.presets.spare", Side::Theirs),
+        ]
+    );
+    editor
+        .resolve(&mut draft, &c, Resolution::Merge, false)
+        .unwrap();
+    let (running, _) = daemon.running();
+    let eq = running.eq.as_ref().unwrap();
+    assert_eq!(
+        eq.primary.as_deref(),
+        Some("off"),
+        "the slot keeps its form"
+    );
+    assert_eq!(
+        eq.presets["hd650"].description.as_deref(),
+        Some("HD 650, softer")
+    );
+    assert_eq!(eq.presets["hd650"].filters[0].gain_db, Some(-2.0));
+    assert_eq!(eq.presets["spare"].description.as_deref(), Some("theirs"));
+    assert_eq!(draft.settings(), &running);
+}
+
 #[test]
 fn a_failed_save_leaves_the_apply_in_place() {
     let daemon = FakeDaemon::new();

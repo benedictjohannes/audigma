@@ -605,6 +605,21 @@
           "items": {
             "$ref": "#/$defs/ConfigScalar"
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ConfigValue"
+          }
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/ConfigValue"
+            }
+          }
         }
       ]
     },

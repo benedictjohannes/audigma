@@ -214,6 +214,21 @@
           "items": {
             "$ref": "#/$defs/ConfigScalar"
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ConfigValue"
+          }
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/ConfigValue"
+            }
+          }
         }
       ]
     },
@@ -357,6 +372,17 @@
         },
         "summary": {
           "type": "string"
+        },
+        "widget": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Widget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "additionalProperties": false,
@@ -377,7 +403,8 @@
         "assist",
         "recommended",
         "options",
-        "also_integer"
+        "also_integer",
+        "widget"
       ]
     },
     "FieldKind": {
@@ -523,6 +550,12 @@
         "applies_to",
         "advanced",
         "fields"
+      ]
+    },
+    "Widget": {
+      "type": "string",
+      "enum": [
+        "eq-presets"
       ]
     }
   }

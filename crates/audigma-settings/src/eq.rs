@@ -1,0 +1,540 @@
+//! `[eq]`: parametric EQ presets and the two slots that select them.
+//!
+//! The types here are what a config file holds. They convert into the config-free
+//! [`audigma_dsp::EqFilter`] values that `audigma-dsp` validates and compiles, so the accepted
+//! ranges and the `gain_db` rule live in one place ([`EqFilter::validate`] and the `EQ_*`
+//! constants). Every slot read goes through [`EqConfig::slot`], so `"off"` and a missing key are
+//! the same everywhere: validation, compile, explain and the apply diff.
+
+use std::collections::BTreeMap;
+
+use audigma_dsp::{
+    CompiledEq, EQ_DEFAULT_Q, EQ_FC_CLAMP_FRACTION, EQ_MAX_FILTERS_PER_PRESET, EqError, EqFilter,
+    EqFilterType, EqSlot, FilterProblem, PcmRateHz, PreampMode,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{FieldIssue, Settings, SettingsError, is_valid_instance_name};
+
+/// The slot value that turns a slot off, the same as omitting the key. It is reserved, so no
+/// preset can be named like it.
+pub const EQ_SLOT_OFF: &str = "off";
+
+/// `[eq]` section.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EqConfig {
+    /// Global bypass (default `true`). Presets and slots stay set while it is `false`.
+    pub enabled: Option<bool>,
+    /// Preset name, or `"off"` (read through [`EqConfig::slot`]).
+    pub primary: Option<String>,
+    /// Preset name, or `"off"` (read through [`EqConfig::slot`]).
+    pub overlay: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presets: BTreeMap<String, EqPreset>,
+}
+
+/// One named preset, `[eq.presets.<name>]`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EqPreset {
+    pub description: Option<String>,
+    /// May be empty or omitted: a flat preset compiles to no chain.
+    #[serde(default)]
+    pub filters: Vec<EqFilterConfig>,
+}
+
+/// One filter of a preset, `[[eq.presets.<name>.filters]]`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EqFilterConfig {
+    #[serde(rename = "type")]
+    pub filter_type: EqFilterType,
+    pub freq_hz: f64,
+    pub gain_db: Option<f64>,
+    /// Defaults to [`EQ_DEFAULT_Q`].
+    pub q: Option<f64>,
+    /// Channel position tokens of `input.channel_positions`; omitted means every channel.
+    pub channels: Option<Vec<String>>,
+}
+
+impl EqFilterConfig {
+    /// The library filter value (defaults filled in, nothing validated).
+    pub fn to_filter(&self) -> EqFilter {
+        EqFilter {
+            filter_type: self.filter_type,
+            freq_hz: self.freq_hz,
+            q: self.q.unwrap_or(EQ_DEFAULT_Q),
+            gain_db: self.gain_db,
+            channels: self.channels.clone(),
+        }
+    }
+}
+
+impl EqPreset {
+    /// The filters as library values, in file order.
+    pub fn to_filters(&self) -> Vec<EqFilter> {
+        self.filters.iter().map(EqFilterConfig::to_filter).collect()
+    }
+
+    /// Equal once defaults are filled in (an explicit default `q` is no change).
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        self.description == other.description && self.to_filters() == other.to_filters()
+    }
+}
+
+/// `[eq]` with every key unset, for a configuration without the section.
+static NO_EQ: EqConfig = EqConfig {
+    enabled: None,
+    primary: None,
+    overlay: None,
+    presets: BTreeMap::new(),
+};
+
+impl EqConfig {
+    /// `enabled` (default `true`).
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    /// The preset name `slot` selects: `None` when the key is missing or `"off"`.
+    pub fn slot(&self, slot: EqSlot) -> Option<&str> {
+        match slot {
+            EqSlot::Primary => self.primary.as_deref(),
+            EqSlot::Overlay => self.overlay.as_deref(),
+        }
+        .filter(|name| *name != EQ_SLOT_OFF)
+    }
+
+    /// The preset `slot` selects with its name; an unknown name is an error on `eq.<slot>`.
+    fn selected(&self, slot: EqSlot) -> Result<Option<(&str, &EqPreset)>, SettingsError> {
+        let Some(name) = self.slot(slot) else {
+            return Ok(None);
+        };
+        match self.presets.get(name) {
+            Some(preset) => Ok(Some((name, preset))),
+            None => Err(SettingsError::invalid(
+                format!("eq.{slot}"),
+                format!("unknown preset `{name}`"),
+            )),
+        }
+    }
+
+    /// Checks every preset, selected or not, and both slots. Channel tokens are checked in every
+    /// preset because the slots also change at runtime (`audigma set eq`): a bad token must fail
+    /// here, not when a preset is selected later.
+    pub(crate) fn validate(&self, positions: &[String]) -> Result<(), SettingsError> {
+        for (name, preset) in &self.presets {
+            let at = format!("eq.presets.{name}");
+            if name == EQ_SLOT_OFF {
+                return Err(SettingsError::invalid(
+                    at,
+                    "`off` is reserved: as a slot value it turns the slot off",
+                ));
+            }
+            if !is_valid_instance_name(name) {
+                return Err(SettingsError::invalid(
+                    at,
+                    "a preset name is 1 to 32 characters of A-Z, a-z, 0-9, `_` and `-`",
+                ));
+            }
+            if preset.filters.len() > EQ_MAX_FILTERS_PER_PRESET {
+                return Err(SettingsError::invalid(
+                    format!("{at}.filters"),
+                    format!(
+                        "has {} filters; at most {EQ_MAX_FILTERS_PER_PRESET} are allowed",
+                        preset.filters.len()
+                    ),
+                ));
+            }
+            for (index, filter) in preset.filters.iter().enumerate() {
+                let filter_at = format!("{at}.filters[{index}]");
+                if let Err(problem) = filter.to_filter().validate() {
+                    return Err(SettingsError::invalid(
+                        format!("{filter_at}.{}", problem_key(&problem)),
+                        problem.to_string(),
+                    ));
+                }
+                if let Some(token) = filter
+                    .channels
+                    .iter()
+                    .flatten()
+                    .find(|t| !positions.contains(t))
+                {
+                    return Err(SettingsError::invalid(
+                        format!("{filter_at}.channels"),
+                        unknown_channel(token, positions),
+                    ));
+                }
+            }
+        }
+        for slot in [EqSlot::Primary, EqSlot::Overlay] {
+            self.selected(slot)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn warnings(&self, out: &mut Vec<FieldIssue>) {
+        if let (Some(primary), Some(overlay)) =
+            (self.slot(EqSlot::Primary), self.slot(EqSlot::Overlay))
+            && primary == overlay
+        {
+            out.push(FieldIssue {
+                path: "eq.overlay".to_string(),
+                message: format!(
+                    "selects `{overlay}`, the preset of eq.primary; the overlay is ignored"
+                ),
+            });
+        }
+    }
+}
+
+/// The filter key a [`FilterProblem`] is about.
+fn problem_key(problem: &FilterProblem) -> &'static str {
+    match problem {
+        FilterProblem::FreqOutOfRange(_) => "freq_hz",
+        FilterProblem::QOutOfRange(_) => "q",
+        FilterProblem::GainOutOfRange(_)
+        | FilterProblem::GainRequired(_)
+        | FilterProblem::GainNotAllowed(_) => "gain_db",
+        FilterProblem::NoChannels => "channels",
+    }
+}
+
+fn unknown_channel<S: AsRef<str>>(token: &str, positions: &[S]) -> String {
+    let known: Vec<&str> = positions.iter().map(AsRef::as_ref).collect();
+    format!(
+        "`{token}` is not an input channel position (input.channel_positions: {})",
+        known.join(", ")
+    )
+}
+
+/// The EQ a configuration runs at one running rate (`audigma config explain`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EqExplain {
+    /// The rate the chain runs at: the cascade input rate.
+    pub running_rate: PcmRateHz,
+    /// The primary preset, `None` when the slot is off.
+    pub primary: Option<String>,
+    /// The overlay preset, `None` when the slot is off or the overlay is ignored (same filters as
+    /// the primary).
+    pub overlay: Option<String>,
+    /// [`CompiledEq::peak_gain_db`].
+    pub peak_gain_db: f64,
+    /// The auto-preamp ([`PreampMode::Auto`]).
+    pub preamp_db: f64,
+    /// One warning per realised filter whose `freq_hz` is clamped to
+    /// [`EQ_FC_CLAMP_FRACTION`] × the running rate, keyed by the filter's `freq_hz` path.
+    pub clamped: Vec<FieldIssue>,
+}
+
+impl Settings {
+    /// The `[eq]` section, with every key unset when the section is absent.
+    pub fn eq_config(&self) -> &EqConfig {
+        self.eq.as_ref().unwrap_or(&NO_EQ)
+    }
+
+    /// Compiles the EQ the slots select for `channel_positions` at `rate` (the running rate, i.e.
+    /// the cascade input rate). `Ok(None)` is no chain: `enabled = false`, no slot set, or only
+    /// flat filters. A refused input names its key, e.g. `eq.presets.hd650.filters[2].channels`
+    /// for a token that is not in `channel_positions`; errors with no key are
+    /// [`SettingsError::Eq`].
+    pub fn compile_eq<S: AsRef<str>>(
+        &self,
+        channel_positions: &[S],
+        rate: PcmRateHz,
+        preamp: PreampMode,
+    ) -> Result<Option<CompiledEq>, SettingsError> {
+        let eq = self.eq_config();
+        if !eq.enabled() {
+            return Ok(None);
+        }
+        let primary = eq.selected(EqSlot::Primary)?;
+        let overlay = eq.selected(EqSlot::Overlay)?;
+        if primary.is_none() && overlay.is_none() {
+            return Ok(None);
+        }
+        let primary_filters = primary.map(|(_, p)| p.to_filters()).unwrap_or_default();
+        let overlay_filters = overlay.map(|(_, p)| p.to_filters());
+        CompiledEq::compile(
+            &primary_filters,
+            overlay_filters.as_deref(),
+            channel_positions,
+            rate,
+            preamp,
+        )
+        .map_err(|e| {
+            let name = |slot| match slot {
+                EqSlot::Primary => primary.map_or("", |(n, _)| n),
+                EqSlot::Overlay => overlay.map_or("", |(n, _)| n),
+            };
+            match e {
+                EqError::TooManyFilters { slot, count } => SettingsError::invalid(
+                    format!("eq.presets.{}.filters", name(slot)),
+                    format!("has {count} filters; at most {EQ_MAX_FILTERS_PER_PRESET} are allowed"),
+                ),
+                EqError::InvalidFilter {
+                    slot,
+                    index,
+                    problem,
+                } => SettingsError::invalid(
+                    format!(
+                        "eq.presets.{}.filters[{index}].{}",
+                        name(slot),
+                        problem_key(&problem)
+                    ),
+                    problem.to_string(),
+                ),
+                EqError::UnknownChannel { slot, index, token } => SettingsError::invalid(
+                    format!("eq.presets.{}.filters[{index}].channels", name(slot)),
+                    unknown_channel(&token, channel_positions),
+                ),
+                other => SettingsError::Eq(other),
+            }
+        })
+    }
+
+    /// The EQ this configuration runs at `running_rate` with the auto-preamp, over
+    /// `input.channel_positions`. `Ok(None)` when there is no chain ([`Self::compile_eq`]).
+    pub fn explain_eq(&self, running_rate: PcmRateHz) -> Result<Option<EqExplain>, SettingsError> {
+        let positions = self
+            .input
+            .clone()
+            .unwrap_or_default()
+            .resolved_channel_positions();
+        let Some(chain) = self.compile_eq(&positions, running_rate, PreampMode::Auto)? else {
+            return Ok(None);
+        };
+        let eq = self.eq_config();
+        let primary = eq.slot(EqSlot::Primary);
+        let overlay = eq.slot(EqSlot::Overlay).filter(|_| chain.overlay_active());
+        let mut clamped = Vec::new();
+        for name in primary.into_iter().chain(overlay) {
+            for (index, filter) in eq.presets[name].to_filters().iter().enumerate() {
+                if filter.is_flat() || !filter.is_clamped_at(running_rate) {
+                    continue;
+                }
+                clamped.push(FieldIssue {
+                    path: format!("eq.presets.{name}.filters[{index}].freq_hz"),
+                    message: format!(
+                        "{} Hz runs at {} Hz: at {} Hz the corner is clamped to {EQ_FC_CLAMP_FRACTION} × the running rate",
+                        filter.freq_hz,
+                        filter.design_freq_hz(running_rate),
+                        running_rate.get()
+                    ),
+                });
+            }
+        }
+        Ok(Some(EqExplain {
+            running_rate,
+            primary: primary.map(str::to_string),
+            overlay: overlay.map(str::to_string),
+            peak_gain_db: chain.peak_gain_db(),
+            preamp_db: chain.preamp_db(),
+            clamped,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = "schema_version = 1\n[target]\nformat = \"pcm\"\npcm_rate_hz = 96000\n";
+
+    fn parse(extra: &str) -> Result<Settings, SettingsError> {
+        Settings::from_toml_str(&format!("{BASE}{extra}"))
+    }
+
+    fn error_path(extra: &str) -> String {
+        let e = parse(extra).expect_err("must be rejected");
+        e.path()
+            .unwrap_or_else(|| panic!("no path: {e}"))
+            .to_string()
+    }
+
+    const HD650: &str = r#"
+[eq.presets.hd650]
+description = "HD 650"
+
+[[eq.presets.hd650.filters]]
+type = "low-shelf"
+freq_hz = 105
+gain_db = 5.5
+q = 0.7
+
+[[eq.presets.hd650.filters]]
+type = "peaking"
+freq_hz = 2000
+gain_db = -2
+channels = ["FL"]
+"#;
+
+    #[test]
+    fn a_preset_parses_and_converts() {
+        let s = parse(&format!("[eq]\nprimary = \"hd650\"\n{HD650}")).unwrap();
+        let eq = s.eq_config();
+        assert!(eq.enabled());
+        assert_eq!(eq.slot(EqSlot::Primary), Some("hd650"));
+        let filters = eq.presets["hd650"].to_filters();
+        assert_eq!(filters[1].q, EQ_DEFAULT_Q);
+        assert_eq!(
+            filters[1].channels.as_deref(),
+            Some(&["FL".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn off_and_a_missing_slot_are_the_same() {
+        let off = parse(&format!("[eq]\nprimary = \"off\"\n{HD650}")).unwrap();
+        let missing = parse(HD650).unwrap();
+        assert_eq!(off.eq_config().slot(EqSlot::Primary), None);
+        assert_eq!(missing.eq_config().slot(EqSlot::Primary), None);
+        let rate = PcmRateHz::PCM_44100;
+        assert_eq!(off.explain_eq(rate).unwrap(), None);
+        assert_eq!(missing.explain_eq(rate).unwrap(), None);
+    }
+
+    #[test]
+    fn errors_name_the_filter_key() {
+        let mut filters = String::new();
+        for _ in 0..3 {
+            filters.push_str("[[eq.presets.hd650.filters]]\ntype = \"notch\"\nfreq_hz = 50\n");
+        }
+        filters.push_str(
+            "[[eq.presets.hd650.filters]]\ntype = \"peaking\"\nfreq_hz = 50\ngain_db = 1\nq = 25\n",
+        );
+        assert_eq!(error_path(&filters), "eq.presets.hd650.filters[3].q");
+        let e = parse(&filters).unwrap_err().to_string();
+        assert!(
+            e.contains("`eq.presets.hd650.filters[3].q`") && e.contains("q 25"),
+            "{e}"
+        );
+
+        let gain = "[[eq.presets.x.filters]]\ntype = \"notch\"\nfreq_hz = 50\ngain_db = 1\n";
+        assert_eq!(error_path(gain), "eq.presets.x.filters[0].gain_db");
+        let no_gain = "[[eq.presets.x.filters]]\ntype = \"peaking\"\nfreq_hz = 50\n";
+        assert_eq!(error_path(no_gain), "eq.presets.x.filters[0].gain_db");
+        let freq = "[[eq.presets.x.filters]]\ntype = \"notch\"\nfreq_hz = 5\n";
+        assert_eq!(error_path(freq), "eq.presets.x.filters[0].freq_hz");
+        let empty = "[[eq.presets.x.filters]]\ntype = \"notch\"\nfreq_hz = 50\nchannels = []\n";
+        assert_eq!(error_path(empty), "eq.presets.x.filters[0].channels");
+    }
+
+    #[test]
+    fn too_many_filters_is_an_error_and_none_is_fine() {
+        let one = "[[eq.presets.x.filters]]\ntype = \"notch\"\nfreq_hz = 50\n";
+        assert_eq!(
+            error_path(&one.repeat(EQ_MAX_FILTERS_PER_PRESET + 1)),
+            "eq.presets.x.filters"
+        );
+        parse(&one.repeat(EQ_MAX_FILTERS_PER_PRESET)).unwrap();
+        // D16: a preset without filters is valid, selected or not.
+        parse("[eq]\nprimary = \"flat\"\n[eq.presets.flat]\n").unwrap();
+        parse("[eq]\nprimary = \"flat\"\n[eq.presets.flat]\nfilters = []\n").unwrap();
+    }
+
+    #[test]
+    fn slots_must_name_a_preset() {
+        assert_eq!(error_path("[eq]\nprimary = \"nope\"\n"), "eq.primary");
+        assert_eq!(
+            error_path(&format!("[eq]\noverlay = \"nope\"\n{HD650}")),
+            "eq.overlay"
+        );
+        // Also while EQ is bypassed.
+        assert_eq!(
+            error_path("[eq]\nenabled = false\nprimary = \"nope\"\n"),
+            "eq.primary"
+        );
+    }
+
+    #[test]
+    fn preset_names_follow_the_name_rule_and_off_is_reserved() {
+        assert_eq!(error_path("[eq.presets.off]\n"), "eq.presets.off");
+        assert!(
+            parse("[eq.presets.off]\n")
+                .unwrap_err()
+                .to_string()
+                .contains("reserved")
+        );
+        assert_eq!(error_path("[eq.presets.\"a b\"]\n"), "eq.presets.a b");
+        parse("[eq.presets.Az09_-]\n").unwrap();
+    }
+
+    #[test]
+    fn tokens_of_an_unselected_preset_must_be_input_positions() {
+        let bad =
+            "[[eq.presets.spare.filters]]\ntype = \"notch\"\nfreq_hz = 50\nchannels = [\"FC\"]\n";
+        assert_eq!(
+            error_path(&format!("[eq]\nprimary = \"hd650\"\n{HD650}{bad}")),
+            "eq.presets.spare.filters[0].channels"
+        );
+        // The same token is fine once the input has that position.
+        parse(&format!(
+            "[input]\nchannels = 3\nchannel_positions = [\"FL\", \"FR\", \"FC\"]\n{bad}"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn overlay_equal_to_primary_warns() {
+        let s = parse(&format!(
+            "[eq]\nprimary = \"hd650\"\noverlay = \"hd650\"\n{HD650}"
+        ))
+        .unwrap();
+        let w = s.warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0].path, "eq.overlay");
+        let explain = s.explain_eq(PcmRateHz::PCM_48000).unwrap().unwrap();
+        assert_eq!(explain.overlay, None);
+    }
+
+    #[test]
+    fn explain_reports_peak_preamp_and_clamped_filters() {
+        let hi =
+            "[[eq.presets.air.filters]]\ntype = \"high-shelf\"\nfreq_hz = 19900\ngain_db = 2\n";
+        let s = parse(&format!(
+            "[eq]\nprimary = \"hd650\"\noverlay = \"air\"\n{HD650}{hi}"
+        ))
+        .unwrap();
+        let at_44 = s.explain_eq(PcmRateHz::PCM_44100).unwrap().unwrap();
+        assert_eq!(at_44.primary.as_deref(), Some("hd650"));
+        assert_eq!(at_44.overlay.as_deref(), Some("air"));
+        assert!(at_44.peak_gain_db > 5.0, "{at_44:?}");
+        assert_eq!(at_44.preamp_db, -at_44.peak_gain_db);
+        assert_eq!(at_44.clamped.len(), 1);
+        assert_eq!(at_44.clamped[0].path, "eq.presets.air.filters[0].freq_hz");
+        let at_48 = s.explain_eq(PcmRateHz::PCM_48000).unwrap().unwrap();
+        assert!(at_48.clamped.is_empty());
+    }
+
+    #[test]
+    fn no_chain_when_disabled_or_flat() {
+        let disabled = parse(&format!(
+            "[eq]\nenabled = false\nprimary = \"hd650\"\n{HD650}"
+        ))
+        .unwrap();
+        assert_eq!(disabled.explain_eq(PcmRateHz::PCM_44100).unwrap(), None);
+        let flat = parse(
+            "[eq]\nprimary = \"flat\"\n[[eq.presets.flat.filters]]\ntype = \"peaking\"\nfreq_hz = 100\ngain_db = 0\n",
+        )
+        .unwrap();
+        assert_eq!(flat.explain_eq(PcmRateHz::PCM_44100).unwrap(), None);
+    }
+
+    #[test]
+    fn compile_names_the_key_of_a_token_outside_the_given_positions() {
+        let s = parse(
+            "[input]\nchannels = 3\nchannel_positions = [\"FL\", \"FR\", \"FC\"]\n[eq]\nprimary = \"c\"\n\
+             [[eq.presets.c.filters]]\ntype = \"notch\"\nfreq_hz = 50\nchannels = [\"FC\"]\n",
+        )
+        .unwrap();
+        let e = s
+            .compile_eq(&["FL", "FR"], PcmRateHz::PCM_44100, PreampMode::Auto)
+            .unwrap_err();
+        assert_eq!(e.path(), Some("eq.presets.c.filters[0].channels"));
+    }
+}

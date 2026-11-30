@@ -2,6 +2,16 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
+    "eq": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EqConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "gain": {
       "anyOf": [
         {
@@ -194,6 +204,107 @@
           "minimum": 1
         }
       ]
+    },
+    "EqConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "overlay": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "presets": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/EqPreset"
+          }
+        },
+        "primary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "EqFilterConfig": {
+      "type": "object",
+      "properties": {
+        "channels": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "freq_hz": {
+          "type": "number",
+          "format": "double"
+        },
+        "gain_db": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "q": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "type": {
+          "$ref": "#/$defs/EqFilterType"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "freq_hz"
+      ]
+    },
+    "EqFilterType": {
+      "type": "string",
+      "enum": [
+        "peaking",
+        "low-shelf",
+        "high-shelf",
+        "low-pass",
+        "high-pass",
+        "notch",
+        "all-pass"
+      ]
+    },
+    "EqPreset": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filters": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/EqFilterConfig"
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "FilterPhase": {
       "type": "string",

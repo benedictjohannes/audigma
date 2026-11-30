@@ -136,7 +136,7 @@ impl From<SettingsError> for ConfigError {
         ConfigError::Invalid {
             path: e.path().map(str::to_string),
             message: match e {
-                SettingsError::Validation { message, .. } => message.to_string(),
+                SettingsError::Validation { message, .. } => message,
                 other => other.to_string(),
             },
         }

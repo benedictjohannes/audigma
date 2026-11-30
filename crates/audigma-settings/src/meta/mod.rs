@@ -115,10 +115,11 @@ pub enum ConfigScalar {
     String(String),
 }
 
-/// The shape of every literal the metadata carries (defaults, recommendations, preset values,
-/// condition operands) and of every value a draft holds: a scalar, or a list of scalars (for
-/// example `input.allowed_rates`). Only the schema uses this type; the structs hold
-/// `serde_json::Value`, and a catalog test checks that every literal has this shape.
+/// The shape of every value a draft holds: a scalar, a list of scalars (for example
+/// `input.allowed_rates`), or for a table-valued key (one `eq.presets.<name>` preset) a table
+/// whose values may also be lists of tables. Literals the metadata carries (defaults,
+/// recommendations, preset values, condition operands) use only the first two (catalog test).
+/// Only the schema uses this type; the structs hold `serde_json::Value`.
 #[cfg(feature = "schema")]
 #[derive(schemars::JsonSchema)]
 #[serde(untagged)]
@@ -126,6 +127,18 @@ pub enum ConfigScalar {
 pub enum ConfigValue {
     Scalar(ConfigScalar),
     List(Vec<ConfigScalar>),
+    Table(BTreeMap<String, ConfigValue>),
+    TableList(Vec<BTreeMap<String, ConfigValue>>),
+}
+
+/// A dedicated editor for a key the generic form cannot edit (a table-valued key). Generic
+/// forms, the TUI rows and the web form, skip a key that names one.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Widget {
+    /// `eq.presets`: the named parametric EQ presets.
+    EqPresets,
 }
 
 /// A recommended value for one use case.
@@ -224,6 +237,9 @@ pub struct Field {
     /// A whole number the key also accepts besides `options` (needs at least one option).
     #[serde(default)]
     pub also_integer: Option<IntegerOption>,
+    /// The dedicated editor of a table-valued key; generic forms skip the key.
+    #[serde(default)]
+    pub widget: Option<Widget>,
 }
 
 /// An assist: a probe, benchmark or check a UI can offer on a key.
@@ -349,6 +365,7 @@ const SECTION_SOURCES: &[(&str, &str)] = &[
     ("output", include_str!("../../meta/output.toml")),
     ("target", include_str!("../../meta/target.toml")),
     ("gain", include_str!("../../meta/gain.toml")),
+    ("eq", include_str!("../../meta/eq.toml")),
     ("resampler", include_str!("../../meta/resampler.toml")),
     ("offline", include_str!("../../meta/offline.toml")),
     ("runtime", include_str!("../../meta/runtime.toml")),
@@ -615,7 +632,8 @@ impl Catalog {
                     || !f.recommended.is_empty()
                     || !f.assist.is_empty()
                     || !f.required_for.is_empty()
-                    || f.required_if.is_some())
+                    || f.required_if.is_some()
+                    || f.widget.is_some())
             {
                 return invalid(format!(
                     "`{p}`: a group may only have summary, description and show_if"
@@ -876,35 +894,32 @@ mod tests {
     #[test]
     fn embedded_metadata_loads_and_validates() {
         let c = catalog();
-        for section in [
+        let all = [
             "input",
             "output",
             "target",
             "gain",
+            "eq",
             "resampler",
             "offline",
             "runtime",
             "logging",
-        ] {
+        ];
+        for section in all {
             assert!(c.sections().contains(&section), "{section}");
             let m = c
                 .section(section)
                 .unwrap_or_else(|| panic!("{section}: no [section]"));
             assert!(!m.title.is_empty() && !m.summary.is_empty() && !m.description.is_empty());
         }
-        assert_eq!(
-            c.sections(),
-            [
-                "input",
-                "output",
-                "target",
-                "gain",
-                "resampler",
-                "offline",
-                "runtime",
-                "logging"
-            ]
-        );
+        assert_eq!(c.sections(), all);
+        // Only the table-valued `eq.presets` has its own editor.
+        let widgets: Vec<_> = c
+            .fields()
+            .iter()
+            .filter_map(|f| Some((f.path.as_str(), f.widget?)))
+            .collect();
+        assert_eq!(widgets, [("eq.presets", Widget::EqPresets)]);
         // Every non-advanced section comes before every advanced one.
         let adv: Vec<bool> = c
             .sections()
@@ -1143,6 +1158,12 @@ mod tests {
         assert!(
             e("[[field]]\nkey='g'\nkind='group'\nsummary='s.'\napply='live'").contains("group")
         );
+        assert!(
+            e("[[field]]\nkey='g'\nkind='group'\nsummary='s.'\nwidget='eq-presets'")
+                .contains("group")
+        );
+        // unknown widget
+        assert!(e("[[field]]\nkey='a'\nsummary='s.'\nwidget='nope'").contains("widget"));
     }
 
     /// The daemon decides with [`crate::Settings::apply_tiers`]; the configurator shows the
