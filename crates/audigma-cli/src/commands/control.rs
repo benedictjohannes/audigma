@@ -3,6 +3,8 @@
 use clap::{Args, Subcommand};
 use serde_json::json;
 
+use audigma_dsp::EqSlot;
+
 use super::InstanceArgs;
 use crate::error::CliError;
 use crate::ipc::{ControlClient, Instance, IpcError, IpcRequest, IpcResponse, list_live_instances};
@@ -56,6 +58,10 @@ pub enum SetCommands {
         #[arg(allow_hyphen_values = true)]
         value: String,
     },
+    /// Select the primary EQ preset, or `off`; applied live, not saved to the config file
+    Eq { preset: String },
+    /// Select the overlay EQ preset, or `off`; applied live, not saved to the config file
+    EqOverlay { preset: String },
 }
 
 /// Picks the instance a control command targets.
@@ -163,6 +169,9 @@ fn print_telemetry(telem: &audigma_engine::DaemonTelemetry) {
         "  Configured Gain:     {:.1} dB (preamp {:.1}, modulator headroom {:.1}{decimator})",
         telem.configured_gain_db, telem.preamp_db, telem.profile_headroom_db
     );
+    if let Some(eq) = &telem.eq {
+        println!("  EQ:                  {}", eq_line(eq));
+    }
     println!(
         "  Frames In / Out:     {} / {}",
         telem.total_input_frames, telem.total_output_frames
@@ -203,6 +212,39 @@ fn print_telemetry(telem: &audigma_engine::DaemonTelemetry) {
     if telem.rate_switch_count > 0 {
         println!("  Rate Switches:       {}", telem.rate_switch_count);
     }
+}
+
+/// The `status` line of the EQ.
+fn eq_line(eq: &audigma_engine::EqStatus) -> String {
+    let set: Vec<String> = [("primary", &eq.primary), ("overlay", &eq.overlay)]
+        .into_iter()
+        .filter_map(|(slot, name)| name.as_ref().map(|n| format!("{slot} {n}")))
+        .collect();
+    if !eq.enabled {
+        return if set.is_empty() {
+            "disabled".to_string()
+        } else {
+            format!("disabled ({})", set.join(", "))
+        };
+    }
+    if set.is_empty() {
+        return "off".to_string();
+    }
+    let mut parts = vec![format!(
+        "primary {}",
+        eq.primary.as_deref().unwrap_or("off")
+    )];
+    if let Some(overlay) = &eq.overlay {
+        parts.push(if eq.overlay_active {
+            format!("overlay {overlay}")
+        } else {
+            format!("overlay {overlay} (inactive: same as primary)")
+        });
+    }
+    if let Some(preamp) = eq.preamp_db {
+        parts.push(format!("preamp {preamp:.1} dB"));
+    }
+    parts.join(", ")
 }
 
 /// Sends a request that must reach a running daemon (`pause`/`resume`); `verb` names it in output.
@@ -344,9 +386,46 @@ pub fn run_status(args: StatusArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Sends `SetEq` for `slot` (`off` clears it) and reports what the daemon did.
+fn set_eq(target: &Instance, slot: EqSlot, preset: &str) -> Result<(), CliError> {
+    let name = (preset != "off").then(|| preset.to_string());
+    let request = IpcRequest::SetEq { slot, preset: name };
+    match ControlClient::send(target, request) {
+        Ok(IpcResponse::ConfigApplied(report)) => {
+            print!("{}", eq_set_message(slot, preset, &report));
+            Ok(())
+        }
+        Ok(IpcResponse::ConfigError(e)) => Err(CliError::Daemon(e.to_string())),
+        Ok(IpcResponse::Error(msg)) => Err(CliError::Daemon(msg)),
+        Ok(_) => Ok(()),
+        Err(e) => Err(CliError::Ipc(e)),
+    }
+}
+
+/// What `audigma set eq` prints for the daemon's report.
+fn eq_set_message(
+    slot: EqSlot,
+    preset: &str,
+    report: &audigma_configurator::live::ApplyReport,
+) -> String {
+    if report.changes.is_empty() {
+        return format!("EQ {slot} is already {preset}.\n");
+    }
+    let mut text = format!(
+        "EQ {slot} set to {preset} (revision {}). Run `audigma config save` to keep it.\n",
+        report.revision
+    );
+    if report.deferred {
+        text.push_str("The daemon is paused: it takes effect at resume.\n");
+    }
+    text
+}
+
 pub fn run_set(args: SetArgs) -> Result<(), CliError> {
     let target = resolve_target(args.instance.instance.as_deref())?;
     let req = match args.command {
+        SetCommands::Eq { preset } => return set_eq(&target, EqSlot::Primary, &preset),
+        SetCommands::EqOverlay { preset } => return set_eq(&target, EqSlot::Overlay, &preset),
         SetCommands::Volume { value } => {
             match parse_volume_arg(&value).map_err(CliError::Volume)? {
                 VolumeArg::Percent(percent) => IpcRequest::SetVolumePercent { percent },
@@ -365,5 +444,49 @@ pub fn run_set(args: SetArgs) -> Result<(), CliError> {
         Ok(IpcResponse::Error(msg)) => Err(CliError::Daemon(msg)),
         Ok(_) => Ok(()),
         Err(e) => Err(CliError::Ipc(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audigma_engine::EqStatus;
+
+    fn status(
+        enabled: bool,
+        primary: Option<&str>,
+        overlay: Option<&str>,
+        overlay_active: bool,
+        preamp_db: Option<f64>,
+    ) -> EqStatus {
+        EqStatus {
+            enabled,
+            primary: primary.map(str::to_string),
+            overlay: overlay.map(str::to_string),
+            overlay_active,
+            preamp_db,
+        }
+    }
+
+    #[test]
+    fn the_eq_line_names_the_slots_and_the_preamp() {
+        let line = |s| eq_line(&s);
+        assert_eq!(
+            line(status(true, Some("hd650"), Some("vocal"), true, Some(-4.0))),
+            "primary hd650, overlay vocal, preamp -4.0 dB"
+        );
+        assert_eq!(
+            line(status(true, None, Some("vocal"), true, Some(-2.5))),
+            "primary off, overlay vocal, preamp -2.5 dB"
+        );
+        assert_eq!(
+            line(status(true, Some("hd650"), Some("hd650"), false, None)),
+            "primary hd650, overlay hd650 (inactive: same as primary)"
+        );
+        assert_eq!(
+            line(status(false, Some("hd650"), None, false, None)),
+            "disabled (primary hd650)"
+        );
+        assert_eq!(line(status(true, None, None, false, None)), "off");
     }
 }

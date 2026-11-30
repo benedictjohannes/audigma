@@ -5,6 +5,7 @@
 use audigma_cli::ipc::{ControlClient, ControlServer, Instance, IpcRequest, IpcResponse};
 use audigma_cli::live_config::{ApplySource, DaemonConfig, build_id};
 use audigma_configurator::live::{ApplyReport, ConfigDocument, ConfigError};
+use audigma_dsp::EqSlot;
 use audigma_engine::{ConfigState, DaemonControlHandle, DaemonOutputFormat, DaemonState};
 use audigma_settings::{ApplyTier, Settings};
 use std::path::PathBuf;
@@ -440,4 +441,102 @@ fn eq_edits_publish_a_chain_and_gain_edits_do_not() {
     )
     .unwrap();
     assert_eq!(f.control.eq_generation(), g0 + 2);
+}
+
+const TWO_PRESETS: &str = "\n[eq]\n\n[eq.presets.a]\nfilters = \
+    [{ type = \"peaking\", freq_hz = 1000.0, gain_db = 3.0 }]\n\n[eq.presets.b]\nfilters = \
+    [{ type = \"peaking\", freq_hz = 2000.0, gain_db = -3.0 }]\n";
+
+fn set_eq(f: &Fixture, slot: EqSlot, preset: Option<&str>) -> Result<ApplyReport, ConfigError> {
+    let preset = preset.map(str::to_string);
+    match send(f, IpcRequest::SetEq { slot, preset }) {
+        IpcResponse::ConfigApplied(r) => Ok(*r),
+        IpcResponse::ConfigError(e) => Err(e),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn change_keys(report: &ApplyReport) -> Vec<&str> {
+    report.changes.iter().map(|c| c.key.as_str()).collect()
+}
+
+#[test]
+fn set_eq_applies_live_and_leaves_the_file_alone() {
+    let f = fixture("seteq");
+    wait_running(&f);
+    apply_file(&f, TWO_PRESETS, false).unwrap();
+    let revision = get(&f).revision;
+    let file = std::fs::read(&f.path).unwrap();
+
+    let report = set_eq(&f, EqSlot::Primary, Some("a")).unwrap();
+    assert_eq!(change_keys(&report), ["eq.primary"]);
+    assert_eq!(report.applied, Some(ApplyTier::Live));
+    assert_eq!(report.revision, revision + 1);
+    let st = status(&f);
+    assert_eq!(st.config_state, Some(ConfigState::Unsaved));
+    assert_eq!(st.eq.unwrap().primary.as_deref(), Some("a"));
+    assert_eq!(
+        std::fs::read(&f.path).unwrap(),
+        file,
+        "the file is untouched"
+    );
+
+    let g0 = f.control.eq_generation();
+    let again = set_eq(&f, EqSlot::Primary, Some("a")).unwrap();
+    assert!(again.changes.is_empty());
+    assert_eq!(f.control.eq_generation(), g0, "nothing is published");
+    assert_eq!(again.revision, revision + 1);
+    assert_eq!(get(&f).revision, revision + 1);
+
+    set_eq(&f, EqSlot::Primary, None).unwrap();
+    assert_eq!(status(&f).eq.unwrap().primary, None);
+}
+
+#[test]
+fn set_eq_refuses_an_unknown_preset() {
+    let f = fixture("seteq-unknown");
+    wait_running(&f);
+    apply_file(&f, TWO_PRESETS, false).unwrap();
+    let revision = get(&f).revision;
+
+    match set_eq(&f, EqSlot::Overlay, Some("nosuch")) {
+        Err(ConfigError::Invalid { path, message }) => {
+            assert_eq!(path.as_deref(), Some("eq.overlay"));
+            assert!(message.contains("defined presets: a, b"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(get(&f).revision, revision);
+}
+
+#[test]
+fn save_writes_the_selected_slot() {
+    let f = fixture("seteq-save");
+    wait_running(&f);
+    apply_file(&f, TWO_PRESETS, false).unwrap();
+    save(&f, false).unwrap();
+
+    set_eq(&f, EqSlot::Primary, Some("a")).unwrap();
+    save(&f, false).unwrap();
+    let saved = Settings::from_toml_str(&std::fs::read_to_string(&f.path).unwrap()).unwrap();
+    assert_eq!(saved.eq_config().slot(EqSlot::Primary), Some("a"));
+    assert_eq!(saved.eq_config().presets.len(), 2);
+
+    set_eq(&f, EqSlot::Primary, None).unwrap();
+    save(&f, false).unwrap();
+    let text = std::fs::read_to_string(&f.path).unwrap();
+    assert!(text.contains("primary = \"off\""), "{text}");
+}
+
+#[test]
+fn an_overlay_equal_to_the_primary_is_inactive() {
+    let f = fixture("seteq-overlay");
+    wait_running(&f);
+    apply_file(&f, TWO_PRESETS, false).unwrap();
+
+    set_eq(&f, EqSlot::Primary, Some("a")).unwrap();
+    set_eq(&f, EqSlot::Overlay, Some("a")).unwrap();
+    assert!(!status(&f).eq.unwrap().overlay_active);
+    set_eq(&f, EqSlot::Overlay, Some("b")).unwrap();
+    assert!(status(&f).eq.unwrap().overlay_active);
 }

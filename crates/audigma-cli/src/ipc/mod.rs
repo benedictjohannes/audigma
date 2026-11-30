@@ -9,11 +9,13 @@
 //! - `SetVolume` / `SetVolumePercent` /  `SetMute` / `Stop` -> `Ok`
 //! - `ConfigGet` -> `ConfigDocument`; `ConfigApply` -> `ConfigApplied`; `ConfigSave` ->
 //!   `ConfigSaved`; any of them may answer `ConfigError`
+//! - `SetEq` -> `ConfigApplied` (or `ConfigError`)
 //!
 //! The server runs on an independent I/O thread and talks to audio threads via atomics and mutexes.
 
 use crate::live_config::{ApplySource, DaemonConfig};
 use audigma_configurator::live::{ApplyReport, ConfigDocument, ConfigError, SaveOutcome};
+use audigma_dsp::EqSlot;
 use audigma_engine::DaemonControlHandle;
 use audigma_settings::is_valid_instance_name;
 use serde::{Deserialize, Serialize};
@@ -63,6 +65,11 @@ pub enum IpcRequest {
     ConfigApply {
         source: ApplySource,
         dry_run: bool,
+    },
+    /// Select a preset for an EQ slot (`None`: off); applied like `ConfigApply`, never saved.
+    SetEq {
+        slot: EqSlot,
+        preset: Option<String>,
     },
     /// Write the desired configuration to the daemon's config file. `base_revision` and
     /// `build_id` come from an editor's `ConfigGet`; the CLI sends neither.
@@ -292,6 +299,10 @@ fn handle_client(
                     Err(e) => IpcResponse::ConfigError(e),
                 }
             }
+            Ok(IpcRequest::SetEq { slot, preset }) => match config.set_eq(slot, preset) {
+                Ok(report) => IpcResponse::ConfigApplied(Box::new(report)),
+                Err(e) => IpcResponse::ConfigError(e),
+            },
             Ok(IpcRequest::ConfigSave {
                 base_revision,
                 build_id,

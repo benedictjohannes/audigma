@@ -9,6 +9,7 @@ Bare `status` lists all live instances (Design.md §7). Per instance it reports:
 - Input negotiated format/rate, PipeWire graph rate, and active channel positions.
 - Output bit/sample/transport rate and active physical device/endpoint.
 - Daemon and device state (`Running`, `WaitingForDevice`, `Paused`, ...) and `disconnect_duration_ms`. While paused only the state, uptime and volume are shown, with `pause_reason` (`Requested` or `DeviceWaitExpired`).
+- EQ: `eq` (`enabled`, `primary`, `overlay`, `overlay_active`, `preamp_db`: the auto-preamp of the chain running now, absent when none runs); absent until the configuration is published.
 - Configuration: `config_path`, `revision` (bumped by every change of the running configuration, whatever its source), `config_state` (`saved` or `unsaved`: the running configuration differs from the config file) and `pending_restart` (keys whose new value waits for a restart; Design.md §7). `status` lists no keys for `unsaved`.
 - Active volume mode (`hardware`, `software`, `none`) and current volume attenuation levels.
 - Active filter (phase and apodization), profile hash, and configured gain breakdown (`preamp_db`, user volume, profile headroom). The filter names what stage 0 runs for the current stream (Design.md §4.2), e.g. `linear, apodization off` or `minimum, apodization 19000 Hz`. When that differs from the configured apodization, the configured edge follows in brackets:
@@ -34,6 +35,7 @@ The feed loop and DSP workers are timed continuously. *Worker execution* is the 
 - **`output_loop` / `output_loop_cleared`:** the PipeWire output stream is (no longer) linked into audigma's own virtual sink ([PipeWire.md](backends/PipeWire.md) §3).
 - **`volume_persist`:** the volume state file could not be read, parsed or written (Design.md §6.3).
 - **`config_apply`:** a configuration was applied (`config apply`, `SIGHUP` or a live editor), with `applied` (the deepest rebuild it needed), `deferred` (stored while paused, applied at `resume`), `changes`, `pending_restart` and `revision`. **`config_apply_failed`** is a refused apply (validation, a stale editor revision, a different build) and carries the error. Dry runs log nothing.
+- **`eq_apply`:** an EQ chain was published to the running pipeline or the pipeline started with one, with `enabled`, `primary` and `overlay` (preset name or `off`), `overlay_active`, `chain` (false: bypassed), `preamp_db` and `peak_gain_db` (0 without a chain) and `running_rate_hz`.
 - **`config_pending_restart`:** a WARN listing `keys` that were applied to the running configuration but take effect only after a restart.
 - **`config_save`:** the running configuration was written to the config file (`path`, `backup`, `unchanged`, `revision`).
 - **`session_restart`** and **`pipeline_rebuilt`:** an applied change restarted the pipeline session (output released and reacquired) or rebuilt the pipeline in place at the current rate (output reopened only if its format changed).

@@ -1084,6 +1084,7 @@ fn run_session(
                         // An EQ edit applied since `prepare` saw no running site: reconcile it now.
                         if let Err(e) = config.eq_pipeline_starting(
                             &current_settings,
+                            pipeline.eq(),
                             pipeline.intermediate_rate(),
                             usize::from(channels),
                         ) {

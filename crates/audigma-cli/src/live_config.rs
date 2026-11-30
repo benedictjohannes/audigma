@@ -21,9 +21,9 @@ use audigma_configurator::live::{
     ApplyReport, ConfigDocument, ConfigError, FileComparison, SaveOutcome,
 };
 use audigma_configurator::writer::{self, CommentLevel, WriteOptions};
-use audigma_dsp::PreampMode;
 use audigma_dsp::rates::PcmRateHz;
-use audigma_engine::{ConfigStatus, DaemonControlHandle, DaemonState, LivePipeline};
+use audigma_dsp::{CompiledEq, EqSlot, PreampMode};
+use audigma_engine::{ConfigStatus, DaemonControlHandle, DaemonState, EqSelection, LivePipeline};
 use audigma_settings::{ApplyTier, Change, EqConfig, Settings, SettingsError};
 use serde::{Deserialize, Serialize};
 
@@ -117,10 +117,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Parses and validates a configuration document, logging its warnings.
 fn parse(text: &str) -> Result<Settings, SettingsError> {
     let settings = Settings::from_toml_str(text)?;
+    log_warnings(&settings);
+    Ok(settings)
+}
+
+fn log_warnings(settings: &Settings) {
     for warning in settings.warnings() {
         tracing::warn!(event = "config_warning", "{warning}");
     }
-    Ok(settings)
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>, std::io::Error> {
@@ -243,15 +247,18 @@ impl DaemonConfig {
                 chain.channel_count()
             ));
         }
-        self.control.publish_eq(chain.map(Arc::new));
+        let chain = chain.map(Arc::new);
+        log_eq_apply(settings, chain.as_deref(), rate);
+        self.control.publish_eq(chain);
         Ok(())
     }
 
-    /// Call right before a streaming run starts on a pipeline prepared from `prepared_from`, whose
-    /// EQ site is `rate` and `channels`. Closes the window between `LivePipeline::prepare` and the
-    /// loop going live: an apply in that window saw no running site and published nothing, so if
-    /// the effective settings' EQ differs from `prepared_from`'s it is compiled and published here
-    /// (the loop takes it on its first tile and fades in).
+    /// Call right before a streaming run starts on a pipeline prepared from `prepared_from` with
+    /// the EQ chain `prepared` ([`LivePipeline::eq`]), whose EQ site is `rate` and `channels`.
+    /// Closes the window between `LivePipeline::prepare` and the loop going live: an apply in that
+    /// window saw no running site and published nothing, so if the effective settings' EQ differs
+    /// from `prepared_from`'s it is compiled and published here (the loop takes it on its first
+    /// tile and fades in). Otherwise it logs `eq_apply` for the prepared chain, if there is one.
     ///
     /// The running site is set first, then `eq_published` is locked, the same lock `publish_live`
     /// holds while it reads the site, so an apply lands on one side of this call. An apply that
@@ -260,6 +267,7 @@ impl DaemonConfig {
     pub fn eq_pipeline_starting(
         &self,
         prepared_from: &Settings,
+        prepared: Option<&CompiledEq>,
         rate: PcmRateHz,
         channels: usize,
     ) -> Result<(), String> {
@@ -267,12 +275,15 @@ impl DaemonConfig {
         let mut published = lock(&self.eq_published);
         let effective = self.effective();
         let source = EqSource::of(&effective);
-        let prepared = EqSource::of(prepared_from);
-        if source != prepared {
+        let prepared_source = EqSource::of(prepared_from);
+        if source != prepared_source {
             self.compile_and_publish(&effective, &source, rate, channels)?;
             *published = source;
         } else {
-            *published = prepared;
+            if let Some(chain) = prepared {
+                log_eq_apply(prepared_from, Some(chain), rate);
+            }
+            *published = source;
         }
         Ok(())
     }
@@ -291,6 +302,30 @@ impl DaemonConfig {
         })
     }
 
+    /// Applies the desired configuration with `eq.<slot>` set to `preset` (`None` writes `"off"`),
+    /// exactly as an apply of that document would: validated, revision bumped when it changes
+    /// something, the config file untouched (`audigma set eq`, the tray).
+    pub fn set_eq(&self, slot: EqSlot, preset: Option<String>) -> Result<ApplyReport, ConfigError> {
+        let _serial = lock(&self.apply_lock);
+        let result = self.set_eq_locked(slot, preset);
+        if let Err(e) = &result {
+            log_apply_failed(e);
+        }
+        result
+    }
+
+    fn set_eq_locked(
+        &self,
+        slot: EqSlot,
+        preset: Option<String>,
+    ) -> Result<ApplyReport, ConfigError> {
+        let mut new = lock(&self.state).desired.clone();
+        new.set_eq_slot(slot, preset);
+        new.validate()?;
+        log_warnings(&new);
+        self.apply_locked(new, None, false)
+    }
+
     /// Validates `source` and applies it with the least disruptive mechanism its changes allow.
     /// A failed apply is logged (dry runs are an editor's preview and are not).
     pub fn apply(&self, source: ApplySource, dry_run: bool) -> Result<ApplyReport, ConfigError> {
@@ -298,12 +333,7 @@ impl DaemonConfig {
         if let Err(e) = &result
             && !dry_run
         {
-            tracing::warn!(
-                target: "audigma::daemon",
-                event = audigma_log::CONFIG_APPLY_FAILED,
-                error = %e,
-                "configuration apply failed"
-            );
+            log_apply_failed(e);
         }
         result
     }
@@ -338,7 +368,16 @@ impl DaemonConfig {
                 (parse(&toml)?, None)
             }
         };
+        self.apply_locked(new, file_text, dry_run)
+    }
 
+    /// The part of an apply after the source became settings. The caller holds `apply_lock`.
+    fn apply_locked(
+        &self,
+        new: Settings,
+        file_text: Option<String>,
+        dry_run: bool,
+    ) -> Result<ApplyReport, ConfigError> {
         let (old_desired, old_effective, revision) = {
             let state = lock(&self.state);
             (
@@ -562,8 +601,51 @@ impl DaemonConfig {
             revision: state.revision,
             state: file_comparison(&state).state(),
             pending_restart: self.pending_restart(&state),
+            eq: eq_selection(&state.effective),
         });
     }
+}
+
+/// The EQ selection of `settings` as `status` reports it.
+fn eq_selection(settings: &Settings) -> EqSelection {
+    let eq = settings.eq_config();
+    let primary = eq.slot(EqSlot::Primary);
+    let overlay = eq.slot(EqSlot::Overlay);
+    EqSelection {
+        enabled: eq.enabled(),
+        primary: primary.map(str::to_string),
+        overlay: overlay.map(str::to_string),
+        overlay_active: overlay.is_some() && overlay != primary,
+    }
+}
+
+/// Logs the `eq_apply` event: the selection of `settings` and the `chain` now published
+/// (`None`: bypassed) at the running `rate`.
+fn log_eq_apply(settings: &Settings, chain: Option<&CompiledEq>, rate: PcmRateHz) {
+    let eq = eq_selection(settings);
+    tracing::info!(
+        target: "audigma::daemon",
+        event = audigma_log::EQ_APPLY,
+        enabled = eq.enabled,
+        primary = eq.primary.as_deref().unwrap_or("off"),
+        overlay = eq.overlay.as_deref().unwrap_or("off"),
+        overlay_active = eq.overlay_active,
+        chain = chain.is_some(),
+        preamp_db = chain.map_or(0.0, CompiledEq::preamp_db),
+        peak_gain_db = chain.map_or(0.0, CompiledEq::peak_gain_db),
+        running_rate_hz = rate.get(),
+        "{}",
+        if chain.is_some() { "EQ applied" } else { "EQ bypassed" }
+    );
+}
+
+fn log_apply_failed(error: &ConfigError) {
+    tracing::warn!(
+        target: "audigma::daemon",
+        event = audigma_log::CONFIG_APPLY_FAILED,
+        error = %error,
+        "configuration apply failed"
+    );
 }
 
 /// The config file as the daemon last read or wrote it, against the desired settings. The same
@@ -714,7 +796,7 @@ mod tests {
         );
 
         let rate = PcmRateHz::PCM_44100;
-        config.eq_pipeline_starting(&e1, rate, 2).unwrap();
+        config.eq_pipeline_starting(&e1, None, rate, 2).unwrap();
         assert_eq!(
             control.eq_generation(),
             g0 + 1,
@@ -726,7 +808,13 @@ mod tests {
         assert_eq!(control.eq_generation(), g0 + 1);
 
         // Prepared from what is effective: nothing to reconcile.
-        config.eq_pipeline_starting(&e2, rate, 2).unwrap();
+        let chain = e2
+            .compile_eq(&["FL", "FR"], rate, PreampMode::Auto)
+            .unwrap()
+            .unwrap();
+        config
+            .eq_pipeline_starting(&e2, Some(&chain), rate, 2)
+            .unwrap();
         assert_eq!(control.eq_generation(), g0 + 1);
     }
 }

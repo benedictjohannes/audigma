@@ -244,8 +244,9 @@ pub fn prototype_magnitude(filters: &[EqFilter], position: &str, freq_hz: f64) -
         .product()
 }
 
-/// Which slot a filter list came from (error reporting).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Which slot a filter list came from (error reporting); the wire value of `audigma set eq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum EqSlot {
     Primary,
     Overlay,
