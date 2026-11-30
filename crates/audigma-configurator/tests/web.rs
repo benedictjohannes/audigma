@@ -1181,3 +1181,63 @@ fn eq_response_lists_an_invalid_filter_as_skipped() {
         json!(["eq.presets.a.filters[1]"])
     );
 }
+
+#[test]
+fn eq_unset_removes_one_preset_and_keeps_the_others() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let r = t.put_draft(json!({ "set": { "eq.overlay": "off" }, "unset": ["eq.presets.a2"] }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let d = t.get("/api/draft").json();
+    let presets = d["values"]["eq"]["presets"].as_object().unwrap();
+    assert!(presets.contains_key("a"), "{presets:?}");
+    assert!(!presets.contains_key("a2"), "{presets:?}");
+    assert_eq!(d["issues"], json!([]));
+}
+
+#[test]
+fn eq_rename_of_the_primarys_preset_is_one_accepted_edit() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let old = t.get("/api/draft").json()["values"]["eq"]["presets"]["a"].clone();
+    let r = t.put_draft(json!({
+        "set": { "eq.presets.renamed": old, "eq.primary": "renamed" },
+        "unset": ["eq.presets.a"],
+    }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["issues"], json!([]), "{}", r.body);
+    let d = t.get("/api/draft").json();
+    let presets = d["values"]["eq"]["presets"].as_object().unwrap();
+    assert!(presets.contains_key("renamed") && !presets.contains_key("a"));
+    assert_eq!(d["values"]["eq"]["primary"], "renamed");
+    assert_eq!(d["issues"], json!([]));
+}
+
+#[test]
+fn eq_empty_preset_table_is_accepted_and_flat() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let r = t.put_draft(json!({ "set": { "eq.presets.fresh": {} } }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["issues"], json!([]), "{}", r.body);
+    let d = t.get("/api/draft").json();
+    assert!(
+        d["values"]["eq"]["presets"]
+            .as_object()
+            .unwrap()
+            .contains_key("fresh")
+    );
+    let r = t.get("/api/eq/presets/fresh/response");
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = r.json();
+    for c in r["response"]["channels"].as_array().unwrap() {
+        assert!(
+            c["magnitude_db"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v.as_f64().unwrap().abs() < 1e-9),
+            "{c}"
+        );
+    }
+}

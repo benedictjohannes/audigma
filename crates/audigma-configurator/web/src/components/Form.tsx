@@ -66,7 +66,8 @@ function recommendedFor(f: Field, u: UseCase | null) {
 
 // ---- editors --------------------------------------------------------------------------
 
-const control = "h-8 rounded-ant border border-line bg-card px-2 text-fg disabled:opacity-50";
+export const control =
+  "h-8 rounded-ant border border-line bg-card px-2 text-fg disabled:opacity-50";
 
 function Editor(p: {
   f: Field;

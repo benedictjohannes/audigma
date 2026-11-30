@@ -264,3 +264,268 @@ export function dbOfY(y: number, lo: number, hi: number, height: number): number
 export function freqLabel(f: number): string {
   return f >= 1000 ? `${f / 1000}k` : String(f);
 }
+
+// ---- preset editing -------------------------------------------------------------------------
+
+/** Filter types (docs/processing/ParametricEq.md §2). */
+export const FILTER_TYPES = [
+  "peaking",
+  "low-shelf",
+  "high-shelf",
+  "low-pass",
+  "high-pass",
+  "notch",
+  "all-pass",
+] as const;
+export const MAX_FILTERS = 32;
+
+/** A filter as stored: unknown keys survive every edit. */
+export type FilterValue = { [key: string]: ConfigValue };
+export interface PresetValue {
+  description: string | null;
+  filters: FilterValue[];
+}
+export type NumberField = "freq_hz" | "gain_db" | "q";
+
+const isTable = (v: unknown): v is { [key: string]: ConfigValue } =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** The preset `name` of `set["eq.presets"]`, tolerant of junk. */
+export function presetValue(set: Values, name: string): PresetValue {
+  const table = set["eq.presets"];
+  const p = isTable(table) ? table[name] : undefined;
+  if (!isTable(p)) return { description: null, filters: [] };
+  const filters = Array.isArray(p.filters) ? p.filters.filter(isTable) : [];
+  return {
+    description: typeof p.description === "string" ? p.description : null,
+    filters: filters as FilterValue[],
+  };
+}
+
+/** The table to send for `eq.presets.<name>`: no `description` when null or empty. */
+export function presetTable(p: PresetValue): ConfigValue {
+  const out: { [key: string]: ConfigValue } = {};
+  if (p.description !== null && p.description !== "") out.description = p.description;
+  out.filters = p.filters;
+  return out;
+}
+
+/** Whether the type takes `gain_db`. */
+export function hasGain(type: ConfigValue | undefined): boolean {
+  return type === "peaking" || type === "low-shelf" || type === "high-shelf";
+}
+
+export function setDescription(p: PresetValue, text: string): PresetValue {
+  return { ...p, description: text === "" ? null : text };
+}
+
+function mapFilter(p: PresetValue, i: number, f: (x: FilterValue) => FilterValue): PresetValue {
+  return { ...p, filters: p.filters.map((x, j) => (j === i ? f({ ...x }) : x)) };
+}
+
+/** `null` removes the key. */
+export function setFilterNumber(
+  p: PresetValue,
+  i: number,
+  field: NumberField,
+  value: number | null,
+): PresetValue {
+  return mapFilter(p, i, (f) => {
+    if (value === null) delete f[field];
+    else f[field] = value;
+    return f;
+  });
+}
+
+export function setFilterType(p: PresetValue, i: number, type: string): PresetValue {
+  return mapFilter(p, i, (f) => {
+    f.type = type;
+    if (!hasGain(type)) delete f.gain_db;
+    else if (f.gain_db === undefined || f.gain_db === null) f.gain_db = 0;
+    return f;
+  });
+}
+
+/** `null` = all channels (removes the key). */
+export function setFilterChannels(
+  p: PresetValue,
+  i: number,
+  channels: string[] | null,
+): PresetValue {
+  return mapFilter(p, i, (f) => {
+    if (channels === null) delete f.channels;
+    else f.channels = channels;
+    return f;
+  });
+}
+
+export interface ChannelToggle {
+  position: string;
+  checked: boolean;
+  /** Why it cannot be unchecked (the last checked one), or null. */
+  disabled: string | null;
+  /** The preset after a click. */
+  next: PresetValue;
+}
+export interface ChannelsView {
+  all: boolean;
+  toggles: ChannelToggle[];
+  /** Tokens in the filter that are not in `positions`, in stored order. */
+  unknown: string[];
+}
+
+function tokens(p: PresetValue, i: number): string[] | null {
+  const c = p.filters[i]?.channels;
+  return Array.isArray(c) ? c.filter((x): x is string => typeof x === "string") : null;
+}
+
+export function channelsView(
+  p: PresetValue,
+  i: number,
+  positions: readonly string[],
+): ChannelsView {
+  const list = tokens(p, i);
+  const unknown = (list ?? []).filter((t) => !positions.includes(t));
+  const known = (list ?? []).filter((t) => positions.includes(t));
+  const checkedCount = list === null ? positions.length : known.length;
+  const toggles = positions.map((position): ChannelToggle => {
+    const checked = list === null || known.includes(position);
+    const keep = list === null ? [] : unknown;
+    const set = checked
+      ? positions.filter((x) => (list === null || known.includes(x)) && x !== position)
+      : positions.filter((x) => known.includes(x) || x === position);
+    const all = set.length === positions.length && keep.length === 0;
+    return {
+      position,
+      checked,
+      disabled: checked && checkedCount === 1 ? "at least one channel is required" : null,
+      next: setFilterChannels(p, i, all ? null : [...set, ...keep]),
+    };
+  });
+  return { all: list === null, toggles, unknown };
+}
+
+/** Removes one unknown token; an emptied list becomes "all" (absent). */
+export function removeChannelToken(p: PresetValue, i: number, token: string): PresetValue {
+  const list = tokens(p, i);
+  if (list === null) return p;
+  const rest = list.filter((t) => t !== token);
+  return setFilterChannels(p, i, rest.length === 0 ? null : rest);
+}
+
+export function addFilterRefusal(p: PresetValue): string | null {
+  return p.filters.length >= MAX_FILTERS ? `at most ${MAX_FILTERS} filters per preset` : null;
+}
+
+/** The preset with a new filter, or the reason it is refused. */
+export function addFilter(p: PresetValue): { next: PresetValue } | { refused: string } {
+  const refused = addFilterRefusal(p);
+  if (refused) return { refused };
+  const f: FilterValue = { type: "peaking", freq_hz: 1000, gain_db: 0 };
+  return { next: { ...p, filters: [...p.filters, f] } };
+}
+
+export function removeFilter(p: PresetValue, i: number): PresetValue {
+  return { ...p, filters: p.filters.filter((_, j) => j !== i) };
+}
+
+/** "" → null (remove), a finite number → itself, else an error message. */
+export function parseNumberText(text: string): { value: number | null } | { error: string } {
+  const t = text.trim();
+  if (t === "") return { value: null };
+  const n = Number(t);
+  return Number.isFinite(n) ? { value: n } : { error: "Enter a number" };
+}
+
+export function deleteBlocker(set: Values, name: string): string | null {
+  const p = slotPreset(set["eq.primary"]) === name;
+  const o = slotPreset(set["eq.overlay"]) === name;
+  if (p && o) return "in use as primary and overlay";
+  return p ? "in use as primary" : o ? "in use as overlay" : null;
+}
+
+export function pickSelection(set: Values, current: string | null): string | null {
+  const names = presetNames(set);
+  if (current !== null && names.includes(current)) return current;
+  for (const slot of ["primary", "overlay"] as const) {
+    const n = slotPreset(set[`eq.${slot}`]);
+    if (n !== null && names.includes(n)) return n;
+  }
+  return names[0] ?? null;
+}
+
+// ---- edit ordering --------------------------------------------------------------------------
+
+export interface DraftEdit {
+  set: Values;
+  unset: string[];
+}
+
+const PRESET_PREFIX = "eq.presets.";
+
+/** `set` with an edit applied the way the server applies it (`eq.presets.<name>` writes into the table). */
+export function applyDraftEdit(set: Values, edit: DraftEdit): Values {
+  const out: Values = { ...set };
+  const raw = out["eq.presets"];
+  const table: { [key: string]: ConfigValue } = isTable(raw) ? { ...raw } : {};
+  const write = (path: string, v: ConfigValue | undefined) => {
+    if (path.startsWith(PRESET_PREFIX)) {
+      const name = path.slice(PRESET_PREFIX.length);
+      if (v === undefined) delete table[name];
+      else table[name] = v;
+      out["eq.presets"] = table;
+    } else if (v === undefined) delete out[path];
+    else out[path] = v;
+  };
+  for (const p of edit.unset) write(p, undefined);
+  for (const [p, v] of Object.entries(edit.set)) write(p, v);
+  return out;
+}
+
+export interface EditQueue {
+  /**
+   * Runs `build` after every earlier task settled. `build` receives the draft as the last
+   * render holds it with the edits this queue got accepted (since `rendered` last ran idle)
+   * applied on top, and returns the edit to send or null to send nothing. Resolves to
+   * whether an edit was sent and accepted.
+   */
+  run(build: (base: Values) => DraftEdit | null): Promise<boolean>;
+  /** The render now holds the accepted edits: forget them, unless a task is running or queued. */
+  rendered(): void;
+}
+
+/**
+ * `send` resolves false when the edit was refused; `current` reads the latest draft values.
+ * Accepted edits stay applied after a drain because the render that shows them may come later;
+ * edits are absolute, so applying them over a render that already has them changes nothing.
+ */
+export function createEditQueue(
+  send: (set: Values, unset: string[]) => Promise<boolean>,
+  current: () => Values,
+): EditQueue {
+  let tail: Promise<unknown> = Promise.resolve();
+  let pending = 0;
+  let accepted: DraftEdit[] = [];
+  return {
+    run(build) {
+      pending += 1;
+      const task = tail.then(async () => {
+        try {
+          const base = accepted.reduce(applyDraftEdit, current());
+          const edit = build(base);
+          if (edit === null) return false;
+          const ok = await send(edit.set, edit.unset);
+          if (ok) accepted.push(edit);
+          return ok;
+        } finally {
+          pending -= 1;
+        }
+      });
+      tail = task.catch(() => undefined);
+      return task;
+    },
+    rendered() {
+      if (pending === 0) accepted = [];
+    },
+  };
+}

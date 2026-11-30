@@ -2,25 +2,44 @@ import { describe, expect, test } from "bun:test";
 import type { EqCurrentResponse, EqResponse } from "../generated/types";
 import type { Values } from "./catalog";
 import {
+  addFilter,
+  addFilterRefusal,
+  applyDraftEdit,
   type Curve,
   channelColor,
+  channelsView,
+  createEditQueue,
+  type DraftEdit,
   dbOfY,
   dbRange,
+  deleteBlocker,
   EQ_FREQ_MAX,
   EQ_FREQ_MIN,
   EQ_PALETTE,
   errorsUnder,
+  type FilterValue,
   FREQ_TICKS,
   freqLabel,
   freqOfX,
+  hasGain,
+  parseNumberText,
+  pickSelection,
   positionColor,
   positionsOf,
   presetCurves,
   presetNameProblem,
   presetNames,
+  presetTable,
+  presetValue,
   previewCurves,
+  removeChannelToken,
+  removeFilter,
   renameEdit,
   setAsButtons,
+  setDescription,
+  setFilterChannels,
+  setFilterNumber,
+  setFilterType,
   slotChips,
   slotPreset,
   under,
@@ -384,5 +403,279 @@ describe("axes", () => {
       "10k",
       "20k",
     ]);
+  });
+});
+
+// ---- preset editing ----
+
+const P = (filters: FilterValue[], description: string | null = null) => ({
+  description,
+  filters,
+});
+const PEAK = { type: "peaking", freq_hz: 1000, gain_db: 3 };
+const POS = ["FL", "FR", "FC"];
+
+describe("presetValue / presetTable", () => {
+  test("reads a preset", () => {
+    const set: Values = {
+      "eq.presets": { a: { description: "d", filters: [PEAK] } },
+    };
+    expect(presetValue(set, "a")).toEqual({ description: "d", filters: [PEAK] });
+  });
+  test("junk reads as empty", () => {
+    expect(presetValue({ "eq.presets": { a: 5 } }, "a")).toEqual({
+      description: null,
+      filters: [],
+    });
+    expect(presetValue({ "eq.presets": { a: { filters: "x" } } }, "a")).toEqual({
+      description: null,
+      filters: [],
+    });
+    expect(presetValue({}, "a")).toEqual({ description: null, filters: [] });
+  });
+  test("description is omitted when null or empty, filters always written", () => {
+    expect(presetTable(P([]))).toEqual({ filters: [] });
+    expect(presetTable(P([], ""))).toEqual({ filters: [] });
+    expect(presetTable(P([PEAK], "x"))).toEqual({ description: "x", filters: [PEAK] });
+  });
+  test("unknown keys are preserved", () => {
+    const f = { ...PEAK, extra: "keep", n: [1, 2] };
+    const set: Values = { "eq.presets": { a: { filters: [f] } } };
+    const p = setFilterNumber(presetValue(set, "a"), 0, "q", 2);
+    expect(p.filters[0]).toEqual({ ...f, q: 2 });
+  });
+  test("setDescription", () => {
+    expect(setDescription(P([]), "hi").description).toBe("hi");
+    expect(setDescription(P([], "hi"), "").description).toBeNull();
+  });
+});
+
+describe("filter edits", () => {
+  test("hasGain", () => {
+    for (const t of ["peaking", "low-shelf", "high-shelf"]) expect(hasGain(t)).toBe(true);
+    for (const t of ["low-pass", "high-pass", "notch", "all-pass", "x", undefined])
+      expect(hasGain(t)).toBe(false);
+  });
+  test("numbers set and remove, input unchanged", () => {
+    const p = P([{ ...PEAK, q: 1 }]);
+    const a = setFilterNumber(p, 0, "freq_hz", 50);
+    expect(a.filters[0]?.freq_hz).toBe(50);
+    expect(p.filters[0]?.freq_hz).toBe(1000);
+    const b = setFilterNumber(p, 0, "q", null);
+    expect("q" in (b.filters[0] ?? {})).toBe(false);
+    expect(p.filters[0]?.q).toBe(1);
+  });
+  test("type to a gain type keeps or adds gain", () => {
+    expect(setFilterType(P([{ type: "notch", freq_hz: 5 }]), 0, "peaking").filters[0]).toEqual({
+      type: "peaking",
+      freq_hz: 5,
+      gain_db: 0,
+    });
+    expect(setFilterType(P([PEAK]), 0, "low-shelf").filters[0]?.gain_db).toBe(3);
+  });
+  test("type to a non-gain type removes gain", () => {
+    const f = setFilterType(P([PEAK]), 0, "notch").filters[0];
+    expect(f).toEqual({ type: "notch", freq_hz: 1000 });
+  });
+  test("add filter", () => {
+    const p = P(Array.from({ length: 31 }, () => PEAK));
+    expect(addFilterRefusal(p)).toBeNull();
+    const r = addFilter(p);
+    expect("next" in r && r.next.filters.length).toBe(32);
+    expect("next" in r && r.next.filters[31]).toEqual({
+      type: "peaking",
+      freq_hz: 1000,
+      gain_db: 0,
+    });
+    const full = "next" in r ? r.next : p;
+    expect(typeof addFilterRefusal(full)).toBe("string");
+    expect("refused" in addFilter(full)).toBe(true);
+  });
+  test("remove filter", () => {
+    const p = P([PEAK, { type: "notch", freq_hz: 5 }]);
+    expect(removeFilter(p, 0).filters).toEqual([{ type: "notch", freq_hz: 5 }]);
+    expect(p.filters.length).toBe(2);
+  });
+});
+
+describe("channels", () => {
+  const f = (channels?: string[]) => P([channels ? { ...PEAK, channels } : PEAK]);
+  const click = (p: ReturnType<typeof f>, pos: string) =>
+    channelsView(p, 0, POS).toggles.find((t) => t.position === pos)?.next as ReturnType<typeof f>;
+  test("absent is all, every toggle checked", () => {
+    const v = channelsView(f(), 0, POS);
+    expect(v.all).toBe(true);
+    expect(v.toggles.every((t) => t.checked && t.disabled === null)).toBe(true);
+    expect(v.unknown).toEqual([]);
+  });
+  test("unchecking from all lists the others", () => {
+    expect(click(f(), "FR").filters[0]?.channels).toEqual(["FL", "FC"]);
+  });
+  test("checking the last missing one returns to absent", () => {
+    const p = click(f(["FL", "FC"]), "FR");
+    expect("channels" in (p.filters[0] ?? {})).toBe(false);
+  });
+  test("checking adds in position order", () => {
+    expect(click(f(["FC"]), "FL").filters[0]?.channels).toEqual(["FL", "FC"]);
+  });
+  test("the last checked cannot be unchecked", () => {
+    const t = channelsView(f(["FL"]), 0, POS).toggles;
+    expect(typeof t[0]?.disabled).toBe("string");
+    expect(t[1]?.disabled).toBeNull();
+  });
+  test("unknown tokens stay until removed", () => {
+    const p = f(["FL", "XX"]);
+    const v = channelsView(p, 0, POS);
+    expect(v.unknown).toEqual(["XX"]);
+    expect(v.all).toBe(false);
+    expect(click(p, "FR").filters[0]?.channels).toEqual(["FL", "FR", "XX"]);
+    expect(removeChannelToken(p, 0, "XX").filters[0]?.channels).toEqual(["FL"]);
+    const only = removeChannelToken(f(["XX"]), 0, "XX");
+    expect("channels" in (only.filters[0] ?? {})).toBe(false);
+  });
+  test("null removes the key", () => {
+    expect("channels" in (setFilterChannels(f(["FL"]), 0, null).filters[0] ?? {})).toBe(false);
+  });
+});
+
+describe("parseNumberText", () => {
+  test("cases", () => {
+    expect(parseNumberText("")).toEqual({ value: null });
+    expect(parseNumberText("   ")).toEqual({ value: null });
+    expect(parseNumberText("1e3")).toEqual({ value: 1000 });
+    expect(parseNumberText("  12 ")).toEqual({ value: 12 });
+    expect(parseNumberText("-3.5")).toEqual({ value: -3.5 });
+    expect(parseNumberText("abc")).toEqual({ error: "Enter a number" });
+    expect(parseNumberText("Infinity")).toEqual({ error: "Enter a number" });
+    expect(parseNumberText("1,5")).toEqual({ error: "Enter a number" });
+  });
+});
+
+describe("deleteBlocker / pickSelection", () => {
+  const set = (primary: string, overlay: string): Values => ({
+    "eq.presets": { a: {}, b: {}, c: {} },
+    "eq.primary": primary,
+    "eq.overlay": overlay,
+  });
+  test("blockers", () => {
+    expect(deleteBlocker(set("a", "off"), "b")).toBeNull();
+    expect(deleteBlocker(set("a", "off"), "a")).toBe("in use as primary");
+    expect(deleteBlocker(set("off", "b"), "b")).toBe("in use as overlay");
+    expect(deleteBlocker(set("a", "a"), "a")).toBe("in use as primary and overlay");
+  });
+  test("selection fallbacks", () => {
+    expect(pickSelection(set("a", "b"), "c")).toBe("c");
+    expect(pickSelection(set("b", "c"), "gone")).toBe("b");
+    expect(pickSelection(set("off", "c"), null)).toBe("c");
+    expect(pickSelection(set("zz", "c"), null)).toBe("c");
+    expect(pickSelection(set("off", "off"), "gone")).toBe("a");
+    expect(pickSelection({ "eq.presets": {} }, "x")).toBeNull();
+    expect(pickSelection({}, null)).toBeNull();
+  });
+});
+
+describe("applyDraftEdit", () => {
+  test("writes and removes presets in the table, plain keys directly", () => {
+    const base: Values = { "eq.presets": { a: { filters: [] }, b: {} }, "eq.primary": "a" };
+    const out = applyDraftEdit(base, {
+      set: { "eq.presets.c": { filters: [] }, "eq.primary": "c" },
+      unset: ["eq.presets.a"],
+    });
+    expect(out["eq.presets"]).toEqual({ b: {}, c: { filters: [] } });
+    expect(out["eq.primary"]).toBe("c");
+    expect(Object.keys((base["eq.presets"] as object) ?? {})).toEqual(["a", "b"]);
+  });
+});
+
+describe("createEditQueue", () => {
+  const edit = (name: string, v: number): DraftEdit => ({
+    set: { [`eq.presets.${name}`]: { filters: [{ type: "notch", freq_hz: v }] } },
+    unset: [],
+  });
+  const make = (accept: (n: number) => boolean) => {
+    let draft: Values = { "eq.presets": { a: { filters: [] } } };
+    const sent: DraftEdit[] = [];
+    const queue = createEditQueue(
+      async (set, unset) => {
+        await Promise.resolve();
+        sent.push({ set, unset });
+        return accept(sent.length);
+      },
+      () => draft,
+    );
+    return { queue, sent, setDraft: (d: Values) => (draft = d) };
+  };
+  const freqOf = (base: Values) =>
+    (
+      (base["eq.presets"] as Record<string, { filters: { freq_hz: number }[] }>).a?.filters ?? []
+    ).map((f) => f.freq_hz);
+  test("a second quick edit builds on the first", async () => {
+    const { queue, sent } = make(() => true);
+    const seen: number[][] = [];
+    const a = queue.run((base) => {
+      seen.push(freqOf(base));
+      return edit("a", 1);
+    });
+    const b = queue.run((base) => {
+      seen.push(freqOf(base));
+      return edit("a", 2);
+    });
+    expect(await Promise.all([a, b])).toEqual([true, true]);
+    expect(seen).toEqual([[], [1]]);
+    expect(sent.length).toBe(2);
+  });
+  test("a refused edit is not carried into the next base", async () => {
+    const { queue } = make((n) => n !== 1);
+    const seen: number[][] = [];
+    const a = queue.run(() => edit("a", 1));
+    const b = queue.run((base) => {
+      seen.push(freqOf(base));
+      return edit("a", 2);
+    });
+    expect(await Promise.all([a, b])).toEqual([false, true]);
+    expect(seen).toEqual([[]]);
+  });
+  test("null sends nothing", async () => {
+    const { queue, sent } = make(() => true);
+    expect(await queue.run(() => null)).toBe(false);
+    expect(sent.length).toBe(0);
+  });
+  test("after a drain and before rendered(), the base keeps the last accepted edit", async () => {
+    const { queue } = make(() => true);
+    await queue.run(() => edit("a", 1));
+    const seen: number[][] = [];
+    await queue.run((base) => {
+      seen.push(freqOf(base));
+      return null;
+    });
+    expect(seen).toEqual([[1]]);
+  });
+  test("rendered() while a task is in flight keeps the overlay", async () => {
+    const { queue } = make(() => true);
+    await queue.run(() => edit("a", 1));
+    const seen: number[][] = [];
+    const slow = queue.run((base) => {
+      seen.push(freqOf(base));
+      return edit("a", 2);
+    });
+    queue.rendered();
+    const next = queue.run((base) => {
+      seen.push(freqOf(base));
+      return null;
+    });
+    await Promise.all([slow, next]);
+    expect(seen).toEqual([[1], [2]]);
+  });
+  test("rendered() while idle: the base is the render again", async () => {
+    const { queue, setDraft } = make(() => true);
+    await queue.run(() => edit("a", 1));
+    setDraft({ "eq.presets": { a: { filters: [{ type: "notch", freq_hz: 9 }] } } });
+    queue.rendered();
+    const seen: number[][] = [];
+    await queue.run((base) => {
+      seen.push(freqOf(base));
+      return null;
+    });
+    expect(seen).toEqual([[9]]);
   });
 });

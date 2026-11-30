@@ -1,4 +1,6 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createEditQueue, pickSelection } from "../lib/eq";
+import { PresetChips, PresetEditor } from "./EqEditor";
 import { FieldRow, type FormProps } from "./Form";
 import { Alert } from "./ui";
 
@@ -11,6 +13,28 @@ export function EqPage(fp: EqPageProps) {
   const { catalog } = fp;
   const resolved = useMemo(() => catalog.resolved(fp.set), [catalog, fp.set]);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [chosen, setChosen] = useState<string | null>(null);
+  const selected = pickSelection(fp.set, chosen);
+  const live = useRef({ set: fp.set, edit: fp.edit });
+  live.current = { set: fp.set, edit: fp.edit };
+  const queue = useMemo(
+    () =>
+      createEditQueue(
+        (s, u) => live.current.edit(s, u),
+        () => live.current.set,
+      ),
+    [],
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new draft means the render holds the accepted edits
+  useEffect(() => queue.rendered(), [queue, fp.set]);
+  const ep = {
+    set: fp.set,
+    issues: fp.issues,
+    fieldErrors: fp.fieldErrors,
+    queue,
+    selected,
+    select: setChosen,
+  };
   const fields = PATHS.flatMap((p) => catalog.field(p) ?? []);
   return (
     <fieldset disabled={fp.locked !== null} className="space-y-3">
@@ -33,6 +57,13 @@ export function EqPage(fp: EqPageProps) {
           />
         ))}
       </ul>
+      <h3 className="px-1 pt-2 text-sm font-semibold">Presets</h3>
+      <PresetChips {...ep} />
+      {selected === null ? (
+        <p className="px-1 text-sm text-muted">No presets yet.</p>
+      ) : (
+        <PresetEditor key={selected} {...ep} name={selected} />
+      )}
     </fieldset>
   );
 }
