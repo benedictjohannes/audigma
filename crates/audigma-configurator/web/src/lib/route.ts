@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 
-export type Page = "form" | "review" | "save" | "apply" | "guided";
-const PAGES: Page[] = ["form", "review", "save", "apply", "guided"];
+export type Page = "form" | "review" | "save" | "apply" | "guided" | "eq";
+const PAGES: Page[] = ["form", "review", "save", "apply", "guided", "eq"];
 
 /** The page named by the hash (`#/review`), or `null` (no page chosen yet). No router library. */
 export function pageFromHash(hash: string): Page | null {

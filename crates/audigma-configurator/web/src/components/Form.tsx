@@ -24,6 +24,7 @@ import {
   type Values,
 } from "../lib/catalog";
 import { api } from "../lib/client";
+import { presetNames, slotPreset } from "../lib/eq";
 import { keyed } from "../lib/keys";
 import { TIER_CHIP, TIER_EFFECT, TIER_TONE } from "../lib/live";
 import type { ViewControls } from "../lib/view";
@@ -51,6 +52,8 @@ export interface FormProps {
   onSave: () => void;
   /** Attached to a running daemon: each key shows how it takes effect, and Apply replaces Save. */
   live: boolean;
+  /** Opens the EQ editor page. */
+  onEq: () => void;
 }
 
 const optionLabel = (key: string, label: string) =>
@@ -79,6 +82,7 @@ function Editor(p: {
   const rec = recommendedFor(f, p.useCase);
   const id = `ctl-${f.path}`;
 
+  if (f.widget === "eq-preset-ref") return <EqSlotPicker f={f} id={id} set={set} edit={p.edit} />;
   if (f.options.length > 0) {
     const options = p.catalog.visibleOptions(f, resolved);
     const key = p.catalog.optionKeyOf(f, cur);
@@ -119,6 +123,36 @@ function Editor(p: {
     );
   }
   return <TextEditor {...p} id={id} />;
+}
+
+/** The picker of an EQ slot (`eq.primary`, `eq.overlay`): off, or one of the presets. */
+export function EqSlotPicker(p: { f: Field; id: string; set: Values; edit: FormProps["edit"] }) {
+  const { f } = p;
+  const cur = slotPreset(p.set[f.path]);
+  const table = p.set["eq.presets"] as Record<string, ConfigValue> | undefined;
+  const names = presetNames(p.set);
+  const label = (n: string) => {
+    const d = (table?.[n] as { description?: ConfigValue } | undefined)?.description;
+    return typeof d === "string" && d !== "" ? `${n} - ${d}` : n;
+  };
+  const missing = cur !== null && !names.includes(cur);
+  return (
+    <select
+      id={p.id}
+      aria-label={f.key}
+      className={`${control} max-w-full`}
+      value={cur ?? "off"}
+      onChange={(e) => void p.edit({ [f.path]: e.target.value }, [])}
+    >
+      <option value="off">off</option>
+      {missing && <option value={cur}>{cur} (missing)</option>}
+      {names.map((n) => (
+        <option key={n} value={n}>
+          {label(n)}
+        </option>
+      ))}
+    </select>
+  );
 }
 
 type AlsaReport = AlsaProbeReport;
@@ -565,14 +599,14 @@ function Details({
   );
 }
 
-function FieldRow(p: {
+export function FieldRow(p: {
   f: Field;
   depth: number;
   hidden: string | null;
   required: boolean;
   expanded: boolean;
   onExpand: (open: boolean) => void;
-  fp: FormProps;
+  fp: Omit<FormProps, "controls" | "onReview" | "onSave" | "onEq">;
   resolved: Values;
   issues: Issue[];
   findings: CapabilityFinding[];
@@ -800,6 +834,11 @@ export function Form(fp: FormProps) {
               {isOpen && (
                 <div id={`sec-${s.name}`} className="space-y-2 border-t border-line-soft p-3">
                   <Markdown text={s.description} />
+                  {s.name === "eq" && (
+                    <div>
+                      <Btn onClick={fp.onEq}>Open EQ editor</Btn>
+                    </div>
+                  )}
                   <ul className="space-y-2">
                     {rows.map(({ f, hidden }) => {
                       const depth = f.path.split(".").length - 2;

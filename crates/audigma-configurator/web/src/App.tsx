@@ -1,6 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApplyPage } from "./components/Apply";
 import { AutoApply } from "./components/AutoApply";
+import { EqPage } from "./components/Eq";
 import { Form } from "./components/Form";
 import { GuidedStep } from "./components/Guided";
 import { HeaderNotice } from "./components/HeaderNotice";
@@ -420,7 +421,7 @@ export function App() {
     nav = (
       <FormNavbar
         {...common}
-        showView={page !== "review" && page !== "save" && page !== "apply"}
+        showView={page !== "review" && page !== "save" && page !== "apply" && page !== "eq"}
         useCase={draft?.use_case ?? null}
         onUseCase={setUseCase}
         controls={controls}
@@ -428,6 +429,8 @@ export function App() {
         warnings={warnings}
         onSummary={jumpToFirst}
         onReview={() => goto("review")}
+        eqActive={page === "eq"}
+        onEq={() => goto("eq")}
         onSave={save}
         live={live !== null}
         auto={live?.auto.enabled ?? false}
@@ -531,6 +534,20 @@ export function App() {
                 banner={banner}
                 locked={locked !== null}
               />
+            ) : page === "eq" ? (
+              <EqPage
+                catalog={catalog}
+                useCase={draft.use_case}
+                set={set}
+                touched={touched}
+                issues={issues}
+                findings={draft.findings}
+                locked={locked}
+                fieldErrors={fieldErrors}
+                edit={edit}
+                refresh={refresh}
+                live={live !== null}
+              />
             ) : page === "apply" ? (
               <ApplyPage
                 draft={draft}
@@ -588,6 +605,7 @@ export function App() {
                   refresh={refresh}
                   onReview={() => goto("review")}
                   onSave={save}
+                  onEq={() => goto("eq")}
                   live={live !== null}
                 />
               </>

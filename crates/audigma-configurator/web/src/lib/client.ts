@@ -3,6 +3,8 @@ import type {
   ApplyReportView,
   DraftEdit,
   DraftView,
+  EqCurrentResponse,
+  EqPresetResponse,
   GuidedResponse,
   GuidedState,
   JobEvent,
@@ -58,6 +60,9 @@ export const api = {
   draft: () => call<DraftView>("GET", "/api/draft"),
   edit: (e: DraftEdit) => call<DraftView>("PUT", "/api/draft", e),
   setUseCase: (use_case: UseCase | null) => call<DraftView>("PUT", "/api/draft", { use_case }),
+  eqCurrent: () => call<EqCurrentResponse>("GET", "/api/eq/current"),
+  eqPresetResponse: (name: string) =>
+    call<EqPresetResponse>("GET", `/api/eq/presets/${encodeURIComponent(name)}/response`),
   meta: () => call<MetaBundle>("GET", "/api/meta"),
   validate: () => call<ValidateResponse>("POST", "/api/validate"),
   probeAlsa: () => call<AlsaProbeResponse>("GET", "/api/probe/alsa"),

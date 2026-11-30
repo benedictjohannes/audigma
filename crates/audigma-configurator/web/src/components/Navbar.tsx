@@ -1,4 +1,13 @@
-import { Download, FolderOpen, Menu, Moon, Power, Search, Sun } from "lucide-react";
+import {
+  Download,
+  FolderOpen,
+  Menu,
+  Moon,
+  Power,
+  Search,
+  SlidersVertical,
+  Sun,
+} from "lucide-react";
 import { type ReactNode, useState } from "react";
 import type { UseCase } from "../generated/types";
 import { type Mode, USE_CASES } from "../lib/catalog";
@@ -130,6 +139,9 @@ export interface FormNavbarProps {
   warnings: number;
   onSummary: () => void;
   onReview: () => void;
+  /** The EQ editor page is open. */
+  eqActive: boolean;
+  onEq: () => void;
   onSave: () => void;
   /** Attached to a running daemon: Apply replaces Save unless auto-apply is on. */
   live: boolean;
@@ -241,6 +253,21 @@ export function FormNavbar(p: FormNavbarProps) {
         </span>
       </button>
       <div className="ml-auto flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          title="Equalizer Presets"
+          aria-label="Equalizer Presets"
+          aria-current={p.eqActive ? "page" : undefined}
+          disabled={p.disabled}
+          onClick={p.onEq}
+          className={`inline-flex h-8 items-center rounded-ant border px-3 disabled:cursor-not-allowed disabled:opacity-50 ${
+            p.eqActive
+              ? "border-primary bg-primary text-white"
+              : "border-line bg-card text-fg hover:border-primary hover:text-primary"
+          }`}
+        >
+          <SlidersVertical size={16} aria-hidden />
+        </button>
         <Btn onClick={p.onReview} disabled={p.disabled}>
           Review
         </Btn>
