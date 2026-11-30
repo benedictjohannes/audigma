@@ -560,3 +560,80 @@ fn live_pipeline_takes_published_eq_chains_and_returns_retired_ones() {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
+
+#[test]
+fn telemetry_reports_the_eq_selection_and_the_running_preamp() {
+    use audigma_dsp::{CompiledEq, EqFilter, EqFilterType, PreampMode};
+    use audigma_engine::{ConfigState, ConfigStatus, EqSelection};
+    use std::sync::Arc;
+
+    let input_rate = PcmRateHz::PCM_44100;
+    let pipeline =
+        LivePipeline::prepare(Settings::default_offline(OutputContainer::Raw), input_rate).unwrap();
+    let rate = pipeline.intermediate_rate();
+    let mut peak = EqFilter::new(EqFilterType::Peaking, 1000.0);
+    peak.gain_db = Some(3.0);
+    let chain = Arc::new(
+        CompiledEq::compile(&[peak], None, &["FL", "FR"], rate, PreampMode::Auto)
+            .unwrap()
+            .unwrap(),
+    );
+    assert!(chain.preamp_db() < 0.0);
+    let control = DaemonControlHandle::new(
+        44100,
+        DaemonOutputFormat::Dsd,
+        11289600,
+        "linear, apodization off",
+        0.0,
+    );
+    assert!(
+        control.get_telemetry().eq.is_none(),
+        "no status published yet"
+    );
+    control.set_config_status(ConfigStatus {
+        revision: 1,
+        state: ConfigState::Saved,
+        pending_restart: Vec::new(),
+        eq: EqSelection {
+            enabled: true,
+            primary: Some("a".to_string()),
+            overlay: None,
+            overlay_active: false,
+        },
+    });
+    let status = control.get_telemetry().eq.unwrap();
+    assert_eq!(status.primary.as_deref(), Some("a"));
+    assert_eq!(status.preamp_db, None, "no stream yet");
+
+    let frames = 44100 * 20;
+    let info = AudioStreamInfo::new_pcm(input_rate, 2, Some(frames as u64), Some(32));
+    let mut mock_in = MockAudioInput::new(info, vec![0.1; frames], vec![0.1; frames], false);
+    let mut mock_out = TestOutputSink::default();
+    let ctrl = control.clone();
+    let handle =
+        std::thread::spawn(move || pipeline.run_streaming(&mut mock_in, &mut mock_out, ctrl));
+    for _ in 0..400 {
+        if control.eq_running_site().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(control.eq_running_site(), Some((rate, 2)));
+    assert_eq!(control.get_telemetry().eq.unwrap().preamp_db, None);
+
+    control.publish_eq(Some(Arc::clone(&chain)));
+    let mut reported = None;
+    for _ in 0..400 {
+        reported = control.get_telemetry().eq.unwrap().preamp_db;
+        if reported.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(reported, Some(chain.preamp_db()));
+
+    control.stop();
+    let res = handle.join().expect("Thread join");
+    assert_eq!(res.unwrap(), audigma_engine::StreamExitReason::Stopped);
+    assert_eq!(control.get_telemetry().eq.unwrap().preamp_db, None);
+}

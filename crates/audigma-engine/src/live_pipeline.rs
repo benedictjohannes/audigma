@@ -244,6 +244,31 @@ pub struct ConfigStatus {
     pub revision: u64,
     pub state: ConfigState,
     pub pending_restart: Vec<String>,
+    pub eq: EqSelection,
+}
+
+/// EQ selection of the running configuration (published by the config owner with `ConfigStatus`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EqSelection {
+    pub enabled: bool,
+    /// Preset in the primary slot; `None` when the slot is off.
+    pub primary: Option<String>,
+    /// Preset in the overlay slot; `None` when the slot is off.
+    pub overlay: Option<String>,
+    /// False when the overlay is off or names the primary's preset (then it is ignored).
+    pub overlay_active: bool,
+}
+
+/// `status` view of the EQ.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EqStatus {
+    pub enabled: bool,
+    pub primary: Option<String>,
+    pub overlay: Option<String>,
+    pub overlay_active: bool,
+    /// Auto-preamp of the chain the streaming loop runs now, in dB; `None` when no chain runs
+    /// (no stream, no slot set, `enabled = false`, or only flat filters).
+    pub preamp_db: Option<f64>,
 }
 
 /// Live engine runtime telemetry snapshot.
@@ -295,6 +320,9 @@ pub struct DaemonTelemetry {
     /// Configuration file of the daemon; `None` until the daemon sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_path: Option<std::path::PathBuf>,
+    /// The EQ selection; `None` until the config owner published a status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eq: Option<EqStatus>,
     /// Revision of the desired settings; bumped by every change, whatever its source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
@@ -472,6 +500,9 @@ struct EqChannel {
     generation: AtomicU64,
     /// `rate_hz << 16 | channels` of the running pipeline's EQ site, 0 when none runs.
     running: AtomicU64,
+    /// Auto-preamp (f64 bits) of the chain the loop runs now; NaN when none. Stored by the loop
+    /// every tile, read by `get_telemetry`.
+    applied_preamp: AtomicU64,
     returns_rx: Mutex<Consumer<Arc<CompiledEq>>>,
     returns_tx: Mutex<Option<Producer<Arc<CompiledEq>>>>,
 }
@@ -483,6 +514,7 @@ impl EqChannel {
             slot: Mutex::new(None),
             generation: AtomicU64::new(0),
             running: AtomicU64::new(0),
+            applied_preamp: AtomicU64::new(f64::NAN.to_bits()),
             returns_rx: Mutex::new(rx),
             returns_tx: Mutex::new(Some(tx)),
         }
@@ -521,6 +553,9 @@ impl<'a> EqRun<'a> {
 impl Drop for EqRun<'_> {
     fn drop(&mut self) {
         self.eq.set_running(None);
+        self.eq
+            .applied_preamp
+            .store(f64::NAN.to_bits(), Ordering::Relaxed);
         *lock_unpoisoned(&self.eq.returns_tx) = self.returns.take();
     }
 }
@@ -955,6 +990,16 @@ impl DaemonControlHandle {
             generation: self.generation.load(Ordering::Relaxed),
             daemon_uptime_secs: self.daemon_start.elapsed().as_secs(),
             config_path: self.telemetry.config_path.get().cloned(),
+            eq: config_status.as_ref().map(|s| EqStatus {
+                enabled: s.eq.enabled,
+                primary: s.eq.primary.clone(),
+                overlay: s.eq.overlay.clone(),
+                overlay_active: s.eq.overlay_active,
+                preamp_db: Some(f64::from_bits(
+                    self.eq.applied_preamp.load(Ordering::Relaxed),
+                ))
+                .filter(|p| !p.is_nan()),
+            }),
             revision: config_status.as_ref().map(|s| s.revision),
             config_state: config_status.as_ref().map(|s| s.state),
             pending_restart: config_status.map(|s| s.pending_restart).unwrap_or_default(),
@@ -1913,6 +1958,13 @@ impl LivePipeline {
                 processor.process_input_pcm(&slices, controls)?
             };
             eq_resolver.advance(proc_len, eq_returns);
+            control.eq.applied_preamp.store(
+                eq_resolver
+                    .current()
+                    .map_or(f64::NAN, |c| c.preamp_db())
+                    .to_bits(),
+                Ordering::Relaxed,
+            );
             loop_probe.record_stages(
                 t_read1.saturating_duration_since(t_read0),
                 t_dsp0.saturating_duration_since(t_read1),

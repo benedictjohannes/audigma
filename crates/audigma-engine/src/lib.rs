@@ -46,7 +46,8 @@ pub use lifecycle::{
 };
 pub use live_pipeline::{
     ConfigState, ConfigStatus, DaemonControlHandle, DaemonOutputFormat, DaemonState,
-    DaemonTelemetry, DaemonVolumeMode, DspSession, LivePipeline, PauseReason, StreamExitReason,
+    DaemonTelemetry, DaemonVolumeMode, DspSession, EqSelection, EqStatus, LivePipeline,
+    PauseReason, StreamExitReason,
 };
 pub use offline_pipeline::{OFFLINE_CHANNEL_POSITIONS, OfflinePipeline, OfflineReport};
 pub use peak::{Pass1PeakResult, measure_true_peak_pass1};
