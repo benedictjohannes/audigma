@@ -5,6 +5,7 @@ import type { Values } from "../lib/catalog";
 import { api } from "../lib/client";
 import {
   addFilter,
+  addFilterAt,
   addFilterRefusal,
   bandHandles,
   type ChannelView,
@@ -17,8 +18,10 @@ import {
   FILTER_TYPES,
   fallbackView,
   hasGain,
+  isTypingTarget,
   type LegendEntry,
   type NumberField,
+  nudge,
   type PresetValue,
   positionsOf,
   preampText,
@@ -40,7 +43,7 @@ import {
   under,
   uniqueName,
 } from "../lib/eq";
-import { BandHandles, useBandDrag } from "./EqHandles";
+import { BandHandles, useBandEdits } from "./EqHandles";
 import { ChannelViewToggle, EqPlot, Legend, useLatest } from "./EqPlot";
 import { ChannelToggles, StepperInput } from "./EqWidgets";
 import { control } from "./Form";
@@ -150,17 +153,16 @@ export function PresetChips(p: EditorProps) {
 function writePreset(
   queue: EditQueue,
   name: string,
-  f: (p: PresetValue) => PresetValue,
+  f: (p: PresetValue) => PresetValue | null,
   coalesce?: string,
 ) {
   return queue.run(
     (base) => {
       const table = base["eq.presets"];
       if (typeof table !== "object" || table === null || !(name in table)) return null;
-      return {
-        set: { [`eq.presets.${name}`]: presetTable(f(presetValue(base, name))) },
-        unset: [],
-      };
+      const next = f(presetValue(base, name));
+      if (next === null) return null;
+      return { set: { [`eq.presets.${name}`]: presetTable(next) }, unset: [] };
     },
     { coalesce },
   );
@@ -201,13 +203,40 @@ export function PresetEditor(p: EditorProps & { name: string }) {
   const band = selection !== null && selection.band < preset.filters.length ? selection.band : null;
   const select = (i: number, from: "plot" | "table") =>
     setSelection((cur) => (cur?.band === i && cur.from === from ? cur : { band: i, from }));
-  const drag = useBandDrag(
+  const drag = useBandEdits(
     (i, v, key) => writePreset(queue, name, (x) => setFilterValues(x, i, v), key),
     preset.filters,
     name,
   );
+
+  const card = useRef<HTMLDivElement>(null);
+  const keyHandler = useRef((_e: KeyboardEvent) => {});
+  keyHandler.current = (e) => {
+    if (band === null || p.locked || drag.active !== null || e.defaultPrevented) return;
+    if (e.ctrlKey || e.metaKey) return;
+    if (isTypingTarget(e.target instanceof HTMLElement ? e.target : null)) return;
+    const inCard = e.target instanceof Node && card.current?.contains(e.target);
+    if (e.target !== document.body && !inCard) return;
+    if (e.key === "Delete" || e.key === "Backspace") {
+      if (e.altKey) return;
+      e.preventDefault();
+      void writePreset(queue, name, (x) => removeFilter(x, band));
+      setSelection(null);
+      return;
+    }
+    const step = nudge(drag.startFilter(band), e.key, e);
+    if (step === null) return;
+    e.preventDefault();
+    void drag.write(band, { [step.field]: step.value });
+  };
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => keyHandler.current(e);
+    document.addEventListener("keydown", on);
+    return () => document.removeEventListener("keydown", on);
+  }, []);
+
   return (
-    <div className="min-w-0 space-y-3 rounded-ant border border-line-soft bg-card p-3">
+    <div ref={card} className="min-w-0 space-y-3 rounded-ant border border-line-soft bg-card p-3">
       <div className="flex flex-wrap items-center gap-2">
         <NameInput name={name} set={set} queue={queue} select={p.select} />
         <Btn
@@ -302,7 +331,19 @@ export function PresetEditor(p: EditorProps & { name: string }) {
               override={drag.override}
               dragging={drag.active}
               disabled={p.locked}
+              addRefusal={refused}
               onSelect={(i) => select(i, "plot")}
+              onClear={() => setSelection(null)}
+              onAdd={(freq, db) => {
+                let index = -1;
+                void writePreset(queue, name, (x) => {
+                  const r = addFilterAt(x, freq, db, shown);
+                  if ("refused" in r) return null;
+                  index = r.index;
+                  return r.next;
+                }).then((ok) => ok && select(index, "plot"));
+              }}
+              onStepQ={drag.stepQ}
               onDragStart={drag.onDragStart}
               onDrag={drag.onDrag}
               onDragEnd={drag.onDragEnd}

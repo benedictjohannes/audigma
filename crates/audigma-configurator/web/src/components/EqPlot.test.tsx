@@ -107,7 +107,11 @@ describe("BandHandles", () => {
           override={null}
           dragging={null}
           disabled={false}
+          addRefusal={null}
           onSelect={() => {}}
+          onClear={() => {}}
+          onAdd={() => {}}
+          onStepQ={() => {}}
           onDragStart={() => {}}
           onDrag={() => {}}
           onDragEnd={() => {}}
@@ -120,6 +124,40 @@ describe("BandHandles", () => {
     expect(html).toContain('aria-label="Band 1: peaking, 1000 Hz, +3 dB, Q 1"');
     expect(html).toContain('aria-label="Band 2: notch, 50 Hz"');
     expect(html).not.toContain("stroke-primary");
+  });
+  test("handles carry their band index", () => {
+    const html = render(null);
+    expect(html).toContain('data-band="0"');
+    expect(html).toContain('data-band="1"');
+  });
+  test("the background rect comes before the handles", () => {
+    const html = render(null);
+    expect(html.indexOf("<rect")).toBeGreaterThan(-1);
+    expect(html.indexOf("<rect")).toBeLessThan(html.indexOf("data-band"));
+  });
+  test("a refusal becomes the rect's title", () => {
+    const html = renderToStaticMarkup(
+      <svg role="img" aria-label="plot">
+        <BandHandles
+          handles={[]}
+          filters={[]}
+          scales={plotScales(500, 100, -12, 12)}
+          selected={null}
+          override={null}
+          dragging={null}
+          disabled={false}
+          addRefusal="at most 32 filters per preset"
+          onSelect={() => {}}
+          onClear={() => {}}
+          onAdd={() => {}}
+          onStepQ={() => {}}
+          onDragStart={() => {}}
+          onDrag={() => {}}
+          onDragEnd={() => {}}
+        />
+      </svg>,
+    );
+    expect(html).toContain("<title>at most 32 filters per preset</title>");
   });
   test("selected one gets the ring", () => {
     expect(render(1).match(/stroke-primary/g)?.length).toBe(1);

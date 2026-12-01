@@ -39,7 +39,6 @@ import {
   isClick,
   isTypingTarget,
   nudge,
-  overrideSettled,
   type PresetValue,
   parseNumberText,
   pickSelection,
@@ -72,6 +71,7 @@ import {
   under,
   uniqueName,
   wheelSteps,
+  withValues,
   xOfFreq,
   yOfDb,
 } from "./eq";
@@ -1446,15 +1446,25 @@ describe("handleLabel", () => {
   });
 });
 
-describe("overrideSettled", () => {
-  test("matches freq and gain", () => {
-    const f = { type: "peaking", freq_hz: 1000, gain_db: 3 };
-    expect(overrideSettled(f, { freq_hz: 1000, gain_db: 3 })).toBe(true);
-    expect(overrideSettled(f, { freq_hz: 1000, gain_db: 4 })).toBe(false);
-    expect(overrideSettled(f, { freq_hz: 900, gain_db: 3 })).toBe(false);
+describe("withValues", () => {
+  const f = { type: "peaking", freq_hz: 1000, gain_db: 3, q: 1 };
+  test("no override leaves the draft's filter", () => {
+    expect(withValues(f, null)).toBe(f);
   });
-  test("gain ignored when the override has none", () => {
-    expect(overrideSettled({ type: "notch", freq_hz: 50 }, { freq_hz: 50 })).toBe(true);
-    expect(overrideSettled({ type: "notch", freq_hz: 50 }, { freq_hz: 60 })).toBe(false);
+  test("override fields win, others stay", () => {
+    expect(withValues(f, { q: 2, freq_hz: 900 })).toEqual({
+      type: "peaking",
+      freq_hz: 900,
+      gain_db: 3,
+      q: 2,
+    });
+  });
+  test("a nudge starts from the override value", () => {
+    const r = nudge(withValues(f, { freq_hz: 1100 }), "ArrowRight", {
+      altKey: false,
+      shiftKey: false,
+    });
+    expect(r?.field).toBe("freq_hz");
+    expect(r?.value).toBe(stepValue("freq_hz", 1100, 1, "normal"));
   });
 });

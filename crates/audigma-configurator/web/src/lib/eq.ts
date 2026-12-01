@@ -830,9 +830,12 @@ export function dragValues(
   return { freq_hz, gain_db };
 }
 
-/** True when filter `f` shows the values a drag override holds (gain compared only when the override has one). */
-export function overrideSettled(f: FilterValue, o: { freq_hz: number; gain_db?: number }): boolean {
-  return f.freq_hz === o.freq_hz && (o.gain_db === undefined || f.gain_db === o.gain_db);
+/** Number fields written for one band and not yet shown by the draft. */
+export type BandValues = Partial<Record<NumberField, number>>;
+
+/** `f` with the values written but not yet shown by the draft laid over it: the start of the next step. */
+export function withValues(f: FilterValue, values: BandValues | null): FilterValue {
+  return values === null ? f : { ...f, ...values };
 }
 
 /** Sets several number fields of filter `i` at once (one write). */
