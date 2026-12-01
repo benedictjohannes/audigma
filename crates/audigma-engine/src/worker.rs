@@ -1011,7 +1011,7 @@ impl ChannelWorkerPool {
                                 (result, 0)
                             }
                             CMD_PCM | CMD_DSD | CMD_INPUT_PCM | CMD_INPUT_DSD
-                            | CMD_INPUT_PCM_INTERP => {
+                            | CMD_INPUT_PCM_INTERP | CMD_INPUT_DSD_INTERP => {
                                 // Execution time only: the wake-up is already behind us.
                                 let t0 = Instant::now();
                                 let out = run_channels(

@@ -3,8 +3,16 @@
 
 use audigma_dsp::config::{AppliedApodization, FilterPhase};
 use audigma_dsp::rates::PcmRateHz;
+use audigma_dsp::{Apodization, SampleFormat, TargetRateSpec};
+use audigma_engine::GainRamp;
+use audigma_engine::lifecycle::FrameGain;
+use audigma_engine::pipeline_topology::PipelineTopology;
+use audigma_engine::processor::TileProcessor;
 use audigma_engine::timing::{MaxSlot, TimingTracker};
-use audigma_engine::worker::ChannelWorkerPool;
+use audigma_engine::traits::DsdDecodeConfig;
+use audigma_engine::worker::{
+    ChannelWorkerPool, EqControls, InputDspConfig, InputResampling, InputTileControls,
+};
 
 const CHANNELS: usize = 3;
 const FRAMES: usize = 256;
@@ -54,4 +62,58 @@ fn pool_records_one_sample_per_worker_and_dispatch_per_tile() {
     let r = tracker.window();
     assert_eq!(r.dispatch.count, 1, "reconfigure is not a timed tile");
     assert_eq!(r.worker_cumulative.count, 11 * CHANNELS as u64);
+}
+
+/// Pass 1 of a two-pass run feeds raw DSD through the interpolated-only command; its execution
+/// time must reach the worker histograms like any other compute tile.
+#[test]
+fn interpolated_dsd_input_tiles_are_timed() {
+    let target = TargetRateSpec::Pcm {
+        rate: PcmRateHz::PCM_44100,
+        sample_format: SampleFormat::F64,
+    };
+    let topology = PipelineTopology::resolve(PcmRateHz::PCM_44100, target).unwrap();
+    let config = InputDspConfig {
+        pcm_decimation_stages: topology.decimation_stages,
+        dsd: Some(DsdDecodeConfig {
+            decimation_stages: 6,
+            gain_db: 0.0,
+        }),
+        resampling: InputResampling::None,
+    };
+    let mut processor = TileProcessor::new_with_input(
+        1,
+        FilterPhase::Linear,
+        Apodization::Off,
+        topology,
+        FRAMES,
+        None,
+        false,
+        config,
+        None,
+    )
+    .unwrap();
+    let mut tracker = TimingTracker::new(processor.timings(), MaxSlot::Health);
+
+    let bytes = processor.input_dsd_byte_capacity();
+    let block: Vec<u8> = (0..bytes).map(|i| (i * 37) as u8).collect();
+    let frames = processor.dsd_baseband_frames(bytes).unwrap();
+    let gains = vec![FrameGain::Preserve; frames];
+    for _ in 0..4 {
+        processor
+            .process_input_dsd_interpolated(
+                &[block.as_slice()],
+                InputTileControls {
+                    frame_gains: &gains,
+                    gain: GainRamp::constant(1.0),
+                    drift_ppm: 0.0,
+                    eq: EqControls::none(),
+                },
+            )
+            .unwrap();
+    }
+    let r = tracker.window();
+    assert_eq!(r.worker.count, 4);
+    assert_eq!(r.dispatch.count, 4);
+    assert!(r.worker.max_us > 0, "worker execution time not recorded");
 }
