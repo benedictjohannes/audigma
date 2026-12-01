@@ -8,6 +8,7 @@ import {
   type NumberField,
   type PresetValue,
   popoverPlacement,
+  popoverWidth,
   removeChannelToken,
   setFilterChannels,
 } from "../lib/eq";
@@ -48,7 +49,8 @@ export const BandPopover = forwardRef<HTMLDivElement, BandPopoverProps>(
   function BandPopover(p, outer) {
     const { band, filter: f } = p;
     const root = useRef<HTMLDivElement | null>(null);
-    const [size, setSize] = useState({ w: WIDTH, h: 0 });
+    const width = popoverWidth(WIDTH, p.box.w);
+    const [size, setSize] = useState({ w: width, h: 0 });
     // The height changes with the gain row and wrapped toggles, so it is measured on every render.
     useLayoutEffect(() => {
       const el = root.current;
@@ -92,7 +94,7 @@ export const BandPopover = forwardRef<HTMLDivElement, BandPopoverProps>(
         role="dialog"
         aria-label={`Band ${n}`}
         className="pointer-events-auto absolute z-10 space-y-2 rounded-ant border border-line bg-card p-2 text-sm shadow-lg"
-        style={{ left: at.left, top: at.top, width: WIDTH }}
+        style={{ left: at.left, top: at.top, width }}
       >
         <div className="flex items-center justify-between">
           <span className="font-medium">Band {n}</span>

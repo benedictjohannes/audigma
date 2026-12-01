@@ -6,7 +6,7 @@ import { diffLines, diffStats } from "./diff";
 import { keyList, refetchUnlessStale, savedTitle, unsavedTitle } from "./live";
 import { parseInline, parseMarkdown } from "./markdown";
 import { headerNotice, type StopReason } from "./notice";
-import { pageFromHash } from "./route";
+import { hashFor, pageFromHash, routeFromHash } from "./route";
 
 test("condition evaluator passes the shared vectors", () => {
   expect(vectors.length).toBeGreaterThanOrEqual(10);
@@ -95,6 +95,19 @@ test("route: hash names a page", () => {
   expect(pageFromHash("#form")).toBe("form");
   expect(pageFromHash("")).toBeNull();
   expect(pageFromHash("#/nope")).toBeNull();
+});
+
+test("route: an argument follows the page", () => {
+  expect(routeFromHash("#/eq")).toEqual({ page: "eq", arg: null });
+  expect(routeFromHash("#/eq/")).toEqual({ page: "eq", arg: null });
+  expect(routeFromHash("#/eq/flat-1")).toEqual({ page: "eq", arg: "flat-1" });
+  expect(routeFromHash("#/eq/a%20b")).toEqual({ page: "eq", arg: "a b" });
+  expect(routeFromHash("#/eq/%E0%A4%A")).toEqual({ page: "eq", arg: null });
+  expect(routeFromHash("#/review/x")).toEqual({ page: "review", arg: "x" });
+  expect(routeFromHash("#/nope/x")).toBeNull();
+  expect(pageFromHash("#/eq/flat")).toBe("eq");
+  expect(hashFor("eq", null)).toBe("#/eq");
+  expect(hashFor("eq", "a b")).toBe("#/eq/a%20b");
 });
 
 test("the header shows one message: stopped beats a conflict beats a refusal beats held beats applied", () => {

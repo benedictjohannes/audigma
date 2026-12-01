@@ -10,7 +10,8 @@ import {
   previewCurves,
   previewLegend,
 } from "../lib/eq";
-import { PresetChips, PresetEditor } from "./EqEditor";
+import { usePageArg } from "../lib/route";
+import { PresetChips, PresetEditor, PresetsHeader } from "./EqEditor";
 import { ChannelViewToggle, EqPlot, Legend, useLatest } from "./EqPlot";
 import { FieldRow, type FormProps } from "./Form";
 import { Alert, Tag } from "./ui";
@@ -24,8 +25,13 @@ export function EqPage(fp: EqPageProps) {
   const { catalog } = fp;
   const resolved = useMemo(() => catalog.resolved(fp.set), [catalog, fp.set]);
   const [expanded, setExpanded] = useState<string | null>(null);
-  const [chosen, setChosen] = useState<string | null>(null);
+  const [chosen, setChosen] = usePageArg("eq");
   const selected = pickSelection(fp.set, chosen);
+  // The URL always names the effective selection: a stale name or a bare `#/eq` is replaced.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `setChosen` is stable per page
+  useEffect(() => {
+    if (selected !== null && selected !== chosen) setChosen(selected);
+  }, [selected, chosen]);
   const live = useRef({ set: fp.set, edit: fp.edit });
   live.current = { set: fp.set, edit: fp.edit };
   const queue = useMemo(
@@ -70,7 +76,7 @@ export function EqPage(fp: EqPageProps) {
         ))}
       </ul>
       <Preview set={fp.set} />
-      <h3 className="px-1 pt-2 text-sm font-semibold">Presets</h3>
+      <PresetsHeader {...ep} />
       <PresetChips {...ep} />
       {selected === null ? (
         <p className="px-1 text-sm text-muted">No presets yet.</p>

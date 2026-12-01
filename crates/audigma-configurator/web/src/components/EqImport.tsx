@@ -43,6 +43,7 @@ export function ImportDialog(p: {
   const [busy, setBusy] = useState(false);
 
   const read = async (text: string, file: string | null) => {
+    setStep((s) => (s.kind === "source" ? { ...s, error: null } : s));
     setBusy(true);
     try {
       const result = await api.eqImport(file === null ? { text } : { text, file_name: file });
@@ -80,7 +81,7 @@ export function ImportDialog(p: {
           text={step.text}
           error={step.error}
           busy={busy}
-          setText={(text) => setStep({ kind: "source", text, error: step.error })}
+          setText={(text) => setStep({ kind: "source", text, error: null })}
           read={read}
           onCancel={p.onClose}
         />

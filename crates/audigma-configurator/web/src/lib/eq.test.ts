@@ -45,6 +45,7 @@ import {
   parseNumberText,
   pickSelection,
   popoverPlacement,
+  popoverWidth,
   positionColor,
   positionsOf,
   preampNote,
@@ -1417,6 +1418,15 @@ describe("popoverPlacement", () => {
   test("vertical clamping", () => {
     expect(popoverPlacement({ x: 100, y: 10 }, size, box, 10).top).toBe(0);
     expect(popoverPlacement({ x: 100, y: 295 }, size, box, 10).top).toBe(220);
+  });
+  test("a popover capped at the box width fits flush", () => {
+    const narrow = { w: 250, h: 300 };
+    const w = popoverWidth(260, narrow.w);
+    expect(w).toBe(250);
+    const at = popoverPlacement({ x: 120, y: 100 }, { w, h: 80 }, narrow, 10);
+    expect(at.left).toBe(0);
+    expect(at.left + w).toBeLessThanOrEqual(narrow.w);
+    expect(popoverWidth(260, 400)).toBe(260);
   });
   test("larger than the box gives 0", () => {
     expect(popoverPlacement({ x: 100, y: 100 }, { w: 600, h: 400 }, box, 10)).toEqual({

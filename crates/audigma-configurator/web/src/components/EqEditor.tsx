@@ -94,9 +94,8 @@ function Chip(p: {
   );
 }
 
-export function PresetChips(p: EditorProps) {
-  const names = presetNames(p.set);
-  const [primary, overlay] = slotChips(p.set, p.selected);
+/** The "Presets" heading with the actions that make a preset: add an empty one, import a file. */
+export function PresetsHeader(p: EditorProps) {
   const [importing, setImporting] = useState(false);
   const add = () => {
     let made = "";
@@ -110,6 +109,37 @@ export function PresetChips(p: EditorProps) {
       })
       .then((ok) => ok && p.select(made));
   };
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+      <h3 className="px-1 text-sm font-semibold">Presets</h3>
+      <div className="flex flex-wrap items-center gap-2">
+        <Btn onClick={add}>
+          <Plus size={14} aria-hidden /> Add
+        </Btn>
+        <Btn
+          disabled={p.locked}
+          title="Import an Equalizer APO / AutoEQ file"
+          onClick={() => setImporting(true)}
+        >
+          <FileUp size={14} aria-hidden /> Import…
+        </Btn>
+      </div>
+      {importing && (
+        <ImportDialog
+          set={p.set}
+          queue={p.queue}
+          select={p.select}
+          onClose={() => setImporting(false)}
+        />
+      )}
+    </div>
+  );
+}
+
+/** The slot chips, a divider and one chip per preset. */
+export function PresetChips(p: EditorProps) {
+  const names = presetNames(p.set);
+  const [primary, overlay] = slotChips(p.set, p.selected);
   return (
     <div className="flex flex-wrap items-center gap-2">
       {[primary, overlay].map((c) => {
@@ -144,24 +174,6 @@ export function PresetChips(p: EditorProps) {
           </Chip>
         );
       })}
-      <Chip onClick={add}>
-        <Plus size={14} aria-hidden /> Add
-      </Chip>
-      <Chip
-        disabled={p.locked}
-        title="Import an Equalizer APO / AutoEQ file"
-        onClick={() => setImporting(true)}
-      >
-        <FileUp size={14} aria-hidden /> Import…
-      </Chip>
-      {importing && (
-        <ImportDialog
-          set={p.set}
-          queue={p.queue}
-          select={p.select}
-          onClose={() => setImporting(false)}
-        />
-      )}
     </div>
   );
 }
@@ -649,14 +661,23 @@ function FilterTable(
   if (p.preset.filters.length === 0) return <p className="text-sm text-muted">No filters.</p>;
   return (
     <div className="relative overflow-x-auto">
-      <table className="w-full min-w-[733px] text-left text-sm">
+      <table className="w-full min-w-[733px] table-fixed text-left text-sm">
+        <colgroup>
+          <col className="w-[29px]" />
+          <col className="w-[104px]" />
+          <col className="w-[134px]" />
+          <col className="w-[134px]" />
+          <col className="w-[134px]" />
+          <col />
+          <col className="w-[38px]" />
+        </colgroup>
         <thead className="text-muted">
           <tr>
             <th className="px-1">#</th>
             <th className="px-1">Type</th>
-            <th className="px-1">Freq Hz</th>
-            <th className="px-1">Gain dB</th>
-            <th className="px-1">Q</th>
+            <th className="px-0.5">Freq Hz</th>
+            <th className="px-0.5">Gain dB</th>
+            <th className="px-0.5">Q</th>
             <th className="px-1">Channels</th>
             <th className="px-1">
               <span className="sr-only">Remove</span>
@@ -754,11 +775,11 @@ function FilterRow(
             ))}
           </select>
         </td>
-        <td className="px-1 py-1">{num("freq_hz", "Frequency")}</td>
-        <td className="px-1 py-1">
+        <td className="px-0.5 py-1">{num("freq_hz", "Frequency")}</td>
+        <td className="px-0.5 py-1">
           {gain ? num("gain_db", "Gain") : <span title="No gain for this type">—</span>}
         </td>
-        <td className="px-1 py-1">{num("q", "Q", "0.707")}</td>
+        <td className="px-0.5 py-1">{num("q", "Q", "0.707")}</td>
         <td className="px-1 py-1">
           <ChannelToggles
             view={view}

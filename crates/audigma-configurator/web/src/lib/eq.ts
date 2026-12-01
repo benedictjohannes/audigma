@@ -946,6 +946,11 @@ export function isTypingTarget(
   );
 }
 
+/** The popover's width: its natural one, but never wider than the plot area. */
+export function popoverWidth(natural: number, boxWidth: number): number {
+  return Math.max(0, Math.min(natural, boxWidth));
+}
+
 /** Popover top-left in box px. */
 export function popoverPlacement(
   anchor: { x: number; y: number },
