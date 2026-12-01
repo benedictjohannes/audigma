@@ -210,14 +210,9 @@ production set (1 kHz at 0 dBFS with `M = 0`, the 1 kHz level sweep 0 to -120 dB
 plus the **input limit at the EQ's peak gain**: a 30 Hz tone at 0 dBFS with `M = 0` (long record, ~2.7 Hz bins), which reaches
 the modulator within 0.05 dB of `L`. Every stimulus runs with and without the EQ.
 
-**Tiers.** DSD64 (tier A: audibility; the 5th-order 44.1k DR (A) exception of §8.6 applies), DSD128 and DSD256 (tier B:
+**Tiers.** DSD64 (tier A: audibility), DSD128 and DSD256 (tier B:
 audibility and 24-bit transparency), both families, both orders. DSD512 is left out: a PCM source runs the EQ at the same
 base rate for every DSD rate, and DSD512 has the most margin to both anchors (signal.md) at the highest cost per record.
-The DSD64 5th-order exception (signal.md: DR (A) 118.1 dB at 44.1k) does not show here, with or without the EQ: at
--60 dBFS this modulator's in-band noise depends on its trajectory, and these records (the whole chain settled for 30
-DC-blocker time constants) sit 6-8 dB below the `chain` mode's (256-tile warm-up) at -59/-60/-61 dBFS, about where
-both paths are at -70 dBFS; at -20 and -50 dBFS the two paths agree within 2.5 dB in every sub-band. The exception
-stays documented from signal.md.
 
 **Levels.** dBFS re the PCM input's full scale, as in signal.md (DR (A) = full scale minus the A-weighted THD+N of the
 -60 dBFS tone; an EQ that cuts the 1 kHz tone lowers the tone, not the reference). A tone is held to the **requested PCM

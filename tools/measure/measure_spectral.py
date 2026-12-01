@@ -147,11 +147,17 @@ def main():
         report.write_family("signal", [sig_sec])
         failures["signal"] = sig_sec.failures
         r = sig["rows"]
-        dr = {o: -r[(o, "dsd64", "1k_-60", "tpdf", signal.PRODUCTION_MARGIN_DB)]["thdn_a_db"] for o in (5, 7)}
+
+        def dsd64_dr(order):
+            # As signal.md prints it: a lower bound when the noise is within FLOOR_MARGIN_DB of the analysis floor.
+            thdn = r[(order, "dsd64", "1k_-60", "tpdf", signal.PRODUCTION_MARGIN_DB)]["thdn_a_db"]
+            bound = -(sig["floors"][(order, "dsd64")] + signal.FLOOR_MARGIN_DB)
+            return f">= {bound:.0f}" if -thdn > bound else f"{-thdn:.0f}"
+
         headlines["signal"] = (
-            f"Production chain: DSD64 DR (A) {dr[5]:.0f} dB (5th) / {dr[7]:.0f} dB (7th); quality tiers (§8.6) "
-            f"{'met' if not any('quality requirement' in f for f in failures['signal']) else 'NOT met'}, documented exception "
-            f"DSD64 5th order (DR (A)); {len(failures['signal'])} failing check(s)"
+            f"Production chain: DSD64 DR (A) {dsd64_dr(5)} dB (5th) / {dsd64_dr(7)} dB (7th); quality tiers (§8.6) "
+            f"{'met' if not any('quality requirement' in f for f in failures['signal']) else 'NOT met'}; "
+            f"{len(failures['signal'])} failing check(s)"
         )
 
     if "presets" in families or full:

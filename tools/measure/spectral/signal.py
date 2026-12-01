@@ -9,7 +9,7 @@ Stimuli: a 1 kHz level sweep (0 dBFS at M = 0 and M = 0.25 down to -120 dBFS), d
 the same low-level set without dither, two-tone IMD (SMPTE 60 Hz + 7 kHz 4:1, CCIF 19 + 20 kHz 1:1) at 0 dBFS peak, and the
 DC offsets once more with the DC blocker off (what the chain did before O7).
 Quality requirements (`Design.md` §8.6) are checked per tier: A (DSD64) audibility, B (DSD128+) audibility and 24-bit
-transparency; DSD64 5th order (44.1k) is a documented exception for DR (A). Method/invariant checks also fail the run.
+transparency. Method/invariant checks also fail the run.
 """
 
 import os
@@ -34,7 +34,6 @@ from .common import (
     N_SAMPLES,
     NTF_PRESET,
     ORDERS,
-    TIER_EXCEPTIONS,
     TMP_DIR,
     Section,
     quality_tier,
@@ -45,7 +44,7 @@ PRODUCTION_MARGIN_DB = 0.25
 SWEEP_DBFS = [0.0, -1.0, -3.0, -6.0, -10.0, -20.0, -40.0, -60.0, -80.0, -100.0, -120.0]
 NO_DITHER_DBFS = [-6.0, -60.0, -100.0, -120.0]
 DC_DBFS = [-40.0, -80.0]
-# The DC blocker must leave at most this fraction of a DC offset (method check for O7; the blocker is settled for 30 time
+# The DC blocker must leave at most this fraction of a DC offset (method check for O7; the chain settles for 30 blocker time
 # constants, -261 dB, so anything left is the record's own low-frequency noise).
 DC_REMOVED_DB = 60.0
 # Measured tone level must match the requested one, within a tolerance plus the reading error the tone bin allows: 3 sigma
@@ -284,9 +283,11 @@ def render(sig):
 ## Signal-dependent measurements
 
 Production chain with the default settings, harness mode `chain`: baseband PCM stimulus -> profile gain `L - M`
-(`M` = {M:g} dB, `[gain] dsd_safety_margin_db` default) -> `DcBlocker` (first-order high-pass, 1 Hz; settled for 30 time
-constants before the record) -> `HalfBandCascade` (linear phase, apodization `off`) -> `Modulator`
-(TPDF dither 0.005, seed 12345). Every record is checked bit for bit against the per-sample modulator path (`PeakTracker`).
+(`M` = {M:g} dB, `[gain] dsd_safety_margin_db` default) -> `DcBlocker` (first-order high-pass, 1 Hz) -> `HalfBandCascade`
+(linear phase, apodization `off`) -> `Modulator` (TPDF dither 0.005, seed 12345). Blocker, cascade and modulator start cold
+together, as in production, and settle for 30 blocker time constants (at the baseband rate) before the record; a blocker
+settled alone first would leave the modulator's integrators an offset (production's blocker onset transient cancels it).
+Every record is checked bit for bit against the per-sample modulator path (`PeakTracker`).
 
 **Levels.** dBFS is relative to the PCM input's full scale: a 0 dBFS PCM sine reaches the modulator at `L - M`
 (-4.25 to -5.0 dB re the DSD bitstream's full scale; add the "Gain" column to convert). Noise is in-band (20 Hz-20 kHz),
@@ -335,18 +336,11 @@ level sweep, silence, DC, SMPTE, CCIF); levels within {FLOOR_MARGIN_DB:g} dB of 
             tier, fl = quality_tier(rate), floors[(order, rate)]
             q = quality_metrics(production(order, rate), get(order, rate, "1k_-60"), fl)
             misses = anchor_misses(q, TIER_ANCHORS[tier])
-            exception = TIER_EXCEPTIONS.get((order, rate))
             if not misses:
                 verdict = "**PASS**"
-            elif exception and all(x.startswith("DR (A)") for x in misses):
-                verdict = f"**EXCEPTION** ({misses[0]}; documented)"
             else:
                 verdict = "**FAIL** (" + "; ".join(misses) + ")"
                 failures.append(f"Signal: quality requirement at order {order} {rate}: " + "; ".join(misses))
-            if exception and not (misses and verdict.startswith("**EXCEPTION")):
-                failures.append(
-                    f"Signal: exception {(order, rate)} no longer needed or does not apply; update TIER_EXCEPTIONS"
-                )
             text += (
                 f"| {order} | `{rate.upper()}` | {tier} | {_fmt_ratio(0.0, -q['dr'], fl)} | {q['spur']:.1f} | {_fmt_level(q['noise'], fl)} | "
                 f"{_fmt_level(q['dist'], fl)} | {max(q['hf']):.4f} | {verdict} |\n"

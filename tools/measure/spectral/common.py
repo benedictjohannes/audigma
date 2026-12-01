@@ -22,11 +22,7 @@ CHAIN_FLATNESS_DB = {"A": 0.02, "B": 0.01}
 # Interpolation images lie above 24.1 kHz (never in band): gated as if they were audible (anchor 1). The filters are
 # designed for 140 dB (FILTER_REJECTION_TARGET_DB); that is a design goal, not the requirement.
 IMAGE_REJECTION_MIN_DB = 120.0
-# Documented exception: DSD64 (44.1k family) with the 5th-order modulator misses DR (A) >= 120 dB by ~1.6 dB.
-TIER_EXCEPTIONS = {(5, "dsd64"): "DR (A) below the audibility anchor; documented exception (Design.md §8.6)"}
-
-# `[resampler] modulator_ntf` preset every report is measured with (Design.md §4.3); the tier exceptions above are those
-# of this preset (Design.md §8.6).
+# `[resampler] modulator_ntf` preset every report is measured with (Design.md §4.3).
 NTF_PRESET = "reference"
 
 

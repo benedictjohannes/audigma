@@ -487,6 +487,9 @@ fn run_direct_sine(config: &HarnessConfig, modulator: &mut Modulator, f_bit_hz: 
 /// (k cycles in the record, so also k cycles in its `samples / 2^K` baseband frames). The gain is the
 /// production profile headroom `L - M` when `--margin-db M` is given (a 0 dBFS PCM peak reaches the modulator
 /// at `L - M`), otherwise 0 dB (levels are then modulator input levels, as for `cascade-sine`).
+///
+/// Blocker, cascade and modulator settle together from cold (30 blocker time constants), then the record
+/// follows without a break; see the settle comment below for why they are not warmed separately.
 fn run_chain(
     config: &HarnessConfig,
     modulator: &mut Modulator,
@@ -495,7 +498,6 @@ fn run_chain(
     cascade_stages: usize,
 ) {
     const TILE_BASEBAND: usize = 64;
-    const WARMUP_TILES: usize = 256;
     let multiplier = 1usize << cascade_stages;
     let n = config.samples;
     let tile_expanded = TILE_BASEBAND * multiplier;
@@ -548,25 +550,20 @@ fn run_chain(
     let mut exp_tile = vec![0.0f64; tile_expanded];
     let mut tile_bytes = vec![0u8; tile_expanded / 8];
 
-    // Production DC blocker at the cascade's input rate. It is settled alone first, for
-    // 30 time constants (residual of a DC step e^-30 = -261 dB), because its 159 ms time
-    // constant is far longer than the cascade/modulator warm-up below.
+    // Production DC blocker at the cascade's input rate. Blocker, cascade and modulator all start cold
+    // together, as production does (`TileProcessor`, `PreCascade`; also `dsd-chain`): the blocker's onset
+    // transient then cancels the DC offset the abrupt start leaves in the modulator's integrators. A blocker
+    // settled alone beforehand has no such transient, and the offset stays for the whole record (DSD64
+    // 44.1k 5th order at -60 dBFS: -118.1 instead of -125.7 dB THD+N (A)). The settle is 30 time constants
+    // of the blocker (residual of a DC step e^-30 = -261 dB) at the baseband rate, rounded up to whole tiles,
+    // far longer than the cascade/modulator need. Without the blocker the same length is kept as a warm-up,
+    // so the rows stay like-for-like.
     let baseband_hz = f_bit_hz as f64 / multiplier as f64;
     let mut dc_blocker = config
         .dc_blocker
         .then(|| DcBlocker::production(baseband_hz));
-    let warmup_start = -((WARMUP_TILES * TILE_BASEBAND) as i64);
-    if let Some(blocker) = dc_blocker.as_mut() {
-        let tau = 1.0 / (2.0 * PI * DC_BLOCKER_CORNER_HZ);
-        let tiles = ((30.0 * tau * baseband_hz) as usize).div_ceil(TILE_BASEBAND) as i64;
-        for t in 0..tiles {
-            let start = warmup_start - (tiles - t) * TILE_BASEBAND as i64;
-            for (i, s) in bb_tile.iter_mut().enumerate() {
-                *s = sample(start + i as i64);
-            }
-            blocker.process(&bb_tile, &mut dc_tile);
-        }
-    }
+    let tau = 1.0 / (2.0 * PI * DC_BLOCKER_CORNER_HZ);
+    let settle_tiles = ((30.0 * tau * baseband_hz) as usize).div_ceil(TILE_BASEBAND);
     let mut cascade_input = |bb: &[f64; TILE_BASEBAND], out: &mut [f64; TILE_BASEBAND]| {
         if let Some(blocker) = dc_blocker.as_mut() {
             blocker.process(bb, out);
@@ -575,9 +572,9 @@ fn run_chain(
         }
     };
 
-    // Warm-up of cascade and modulator with the same (periodic) stimulus.
-    for t in 0..WARMUP_TILES {
-        let start = warmup_start + (t * TILE_BASEBAND) as i64;
+    // Settle with the same (periodic) stimulus, ending at record frame 0.
+    for t in 0..settle_tiles {
+        let start = -(((settle_tiles - t) * TILE_BASEBAND) as i64);
         for (i, s) in bb_tile.iter_mut().enumerate() {
             *s = sample(start + i as i64);
         }

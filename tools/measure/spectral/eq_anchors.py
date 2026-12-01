@@ -26,7 +26,6 @@ from .common import (
     N_SAMPLES,
     NTF_PRESET,
     ORDERS,
-    TIER_EXCEPTIONS,
     TMP_DIR,
     Section,
     quality_tier,
@@ -54,7 +53,7 @@ from .signal import (
 # is -6 dB), a +4 dB presence peak on FR only, and a +4 dB treble shelf whose plateau runs up to Nyquist.
 EQ_PRESET = "low-shelf:100:0.707:6,peaking:1000:1.4:4@FR,high-shelf:8000:0.707:4"
 POSITIONS = ["FL", "FR"]
-# DSD64 (tier A, with the documented 5th-order 44.1k exception), DSD128 and DSD256 (tier B), both families. DSD512 is
+# DSD64 (tier A), DSD128 and DSD256 (tier B), both families. DSD512 is
 # left out: the EQ runs at the same 44.1/48 kHz base rate for every DSD rate of a PCM source, and DSD512 has the most
 # margin to both anchors (signal.md) at the highest cost per record.
 RATES = [r for r in DIRECT_RATES if r[0].split("_")[0] != "dsd512"]
@@ -177,8 +176,6 @@ def _verdict(order, rate, q, failures, eq):
     misses = anchor_misses(q, TIER_ANCHORS[tier])
     if not misses:
         return "**PASS**"
-    if TIER_EXCEPTIONS.get((order, rate)) and all(x.startswith("DR (A)") for x in misses):
-        return f"**EXCEPTION** ({misses[0]}; documented)"
     failures.append(
         f"EQ anchors: quality requirement at order {order} {rate} ({'EQ' if eq else 'no EQ'}): " + "; ".join(misses)
     )
@@ -248,14 +245,9 @@ production set (1 kHz at 0 dBFS with `M = 0`, the 1 kHz level sweep 0 to -120 dB
 plus the **input limit at the EQ's peak gain**: a {LF_HZ:g} Hz tone at 0 dBFS with `M = 0` (long record, ~2.7 Hz bins), which reaches
 the modulator within {-max(gains_lf):.2f} dB of `L`. Every stimulus runs with and without the EQ.
 
-**Tiers.** DSD64 (tier A: audibility; the 5th-order 44.1k DR (A) exception of §8.6 applies), DSD128 and DSD256 (tier B:
+**Tiers.** DSD64 (tier A: audibility), DSD128 and DSD256 (tier B:
 audibility and 24-bit transparency), both families, both orders. DSD512 is left out: a PCM source runs the EQ at the same
 base rate for every DSD rate, and DSD512 has the most margin to both anchors (signal.md) at the highest cost per record.
-The DSD64 5th-order exception (signal.md: DR (A) 118.1 dB at 44.1k) does not show here, with or without the EQ: at
--60 dBFS this modulator's in-band noise depends on its trajectory, and these records (the whole chain settled for 30
-DC-blocker time constants) sit 6-8 dB below the `chain` mode's (256-tile warm-up) at -59/-60/-61 dBFS, about where
-both paths are at -70 dBFS; at -20 and -50 dBFS the two paths agree within 2.5 dB in every sub-band. The exception
-stays documented from signal.md.
 
 **Levels.** dBFS re the PCM input's full scale, as in signal.md (DR (A) = full scale minus the A-weighted THD+N of the
 -60 dBFS tone; an EQ that cuts the 1 kHz tone lowers the tone, not the reference). A tone is held to the **requested PCM
