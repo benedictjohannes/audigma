@@ -836,6 +836,8 @@ fn slots_app() -> App {
     app
 }
 
+const IMPORT_LABEL: &str = "Import APO / AutoEQ file…";
+
 fn slot_labels(app: &App) -> Vec<&str> {
     popup_list(app).0.iter().map(|i| i.label.as_str()).collect()
 }
@@ -854,7 +856,7 @@ fn an_eq_slot_picker_lists_off_and_the_presets_with_the_cursor_on_the_value() {
     let mut app = slots_app();
     focus(&mut app, "eq.primary");
     enter(&mut app);
-    assert_eq!(slot_labels(&app), ["off", "a", "b"]);
+    assert_eq!(slot_labels(&app), ["off", "a", "b", IMPORT_LABEL]);
     let (items, sel) = popup_list(&app);
     assert_eq!(sel, 2);
     assert_eq!(items[2].summary, "Bass");
@@ -879,8 +881,427 @@ fn an_unset_eq_slot_starts_on_off() {
     let mut app = slots_app();
     focus(&mut app, "eq.overlay");
     enter(&mut app);
-    assert_eq!(slot_labels(&app), ["off", "a", "b"]);
+    assert_eq!(slot_labels(&app), ["off", "a", "b", IMPORT_LABEL]);
     assert_eq!(popup_list(&app).1, 0);
+}
+
+// ---- APO / AutoEQ import ---------------------------------------------------------------
+
+const APO_TEXT: &str = "Preamp: -6.4 dB\n\
+                        Filter 1: ON LS Fc 105 Hz Gain 2.5 dB\n\
+                        Filter 2: ON PK Fc 1000 Hz Gain -3.0 dB Q 2.0\n\
+                        Filter 3: OFF PK Fc 5000 Hz Gain 1.0 dB Q 1.0\n";
+
+/// `SLOTS` with an old description and filter on `a`.
+const SLOTS_OLD_A: &str = "schema_version = 1\n[target]\nformat = \"pcm\"\npcm_rate_hz = 192000\n\
+                           [eq]\nprimary = \"b\"\n[eq.presets.b]\ndescription = \"Bass\"\n\
+                           [eq.presets.a]\ndescription = \"Old\"\n\
+                           filters = [{ type = \"peaking\", freq_hz = 100.0, gain_db = 1.0, q = 1.0 }]\n";
+
+fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// From the form: opens `slot`'s picker, chooses the import item and types `path`, without
+/// pressing Enter on it.
+fn open_import(app: &mut App, slot: &str, path: &str) {
+    focus(app, slot);
+    enter(app);
+    down(app, 10); // clamps on the last item, the import one
+    assert_eq!(slot_labels(app).last(), Some(&IMPORT_LABEL));
+    enter(app);
+    press(app, path);
+}
+
+/// The input popup's (title, hint, buf, error).
+fn input_popup(app: &App) -> (&str, &str, &str, Option<&str>) {
+    match &app.popup {
+        Some(Popup::Input {
+            title,
+            hint,
+            buf,
+            error,
+            ..
+        }) => (title, hint, buf, error.as_deref()),
+        other => panic!("expected an input popup, got {other:?}"),
+    }
+}
+
+/// Replaces the input popup's text.
+fn retype(app: &mut App, text: &str) {
+    for _ in 0..80 {
+        key(app, KeyCode::Backspace);
+    }
+    press(app, text);
+}
+
+/// Imports `APO_TEXT` from a file called `name` into `slot`, up to the name popup.
+fn import_to_name_popup(app: &mut App, dir: &Path, name: &str, slot: &str) {
+    let path = write_file(dir, name, APO_TEXT.as_bytes());
+    open_import(app, slot, path.to_str().unwrap());
+    enter(app);
+    assert_eq!(input_popup(app).0, "Preset name", "{:?}", app.popup);
+}
+
+fn has_null(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::Array(a) => a.iter().any(has_null),
+        serde_json::Value::Object(o) => o.values().any(has_null),
+        _ => false,
+    }
+}
+
+/// The preset `name` as the draft sets it (the whole `eq.presets` table is one value).
+fn preset_of<'a>(app: &'a App, name: &str) -> Option<&'a serde_json::Value> {
+    app.set_value("eq.presets")?.get(name)
+}
+
+fn slot_value<'a>(app: &'a App, path: &str) -> Option<&'a str> {
+    app.set_value(path).and_then(|v| v.as_str())
+}
+
+#[test]
+fn an_imported_file_goes_through_the_path_and_name_popups_into_the_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = slots_app();
+    let path = write_file(
+        dir.path(),
+        "Some HD650 ParametricEQ.txt",
+        APO_TEXT.as_bytes(),
+    );
+    open_import(&mut app, "eq.overlay", path.to_str().unwrap());
+    let (title, hint, buf, error) = input_popup(&app);
+    assert_eq!(title, "Import APO / AutoEQ file");
+    assert!(hint.contains("~ is your home folder"));
+    assert_eq!(buf, path.to_str().unwrap());
+    assert_eq!(error, None);
+    enter(&mut app);
+
+    let (title, hint, buf, error) = input_popup(&app);
+    assert_eq!(title, "Preset name");
+    assert_eq!(buf, "some-hd650");
+    assert_eq!(error, None);
+    let mut lines = hint.lines();
+    let first = lines.next().unwrap();
+    assert!(
+        first.starts_with("2 filters · preamp \u{2212}6.4 dB dropped · "),
+        "{first}"
+    );
+    assert!(first.ends_with(" · 1 note"), "{first}");
+    assert_eq!(lines.next(), Some("Line 4: filter is OFF, skipped"));
+    assert!(!app.dirty());
+
+    enter(&mut app);
+    assert!(app.popup.is_none());
+    assert!(app.dirty());
+    let preset = preset_of(&app, "some-hd650").unwrap();
+    assert_eq!(preset["description"], "Some HD650");
+    let filters = preset["filters"].as_array().unwrap();
+    assert_eq!(filters.len(), 2);
+    assert_eq!(filters[1]["freq_hz"], 1000.0);
+    assert!(filters[0].get("channels").is_none());
+    assert!(!has_null(preset), "{preset}");
+    assert_eq!(slot_value(&app, "eq.overlay"), Some("some-hd650"));
+    assert_eq!(slot_value(&app, "eq.primary"), Some("b"));
+}
+
+#[test]
+fn the_suggested_name_can_be_edited() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = slots_app();
+    import_to_name_popup(
+        &mut app,
+        dir.path(),
+        "Some HD650 ParametricEQ.txt",
+        "eq.overlay",
+    );
+    retype(&mut app, "my_hd-650");
+    enter(&mut app);
+    assert!(app.popup.is_none());
+    assert!(preset_of(&app, "my_hd-650").is_some());
+    assert!(preset_of(&app, "some-hd650").is_none());
+    assert_eq!(slot_value(&app, "eq.overlay"), Some("my_hd-650"));
+}
+
+#[test]
+fn a_one_filter_import_reads_in_the_singular() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = slots_app();
+    let path = write_file(
+        dir.path(),
+        "one.txt",
+        b"Filter: ON PK Fc 1000 Hz Gain -3 dB Q 2\n",
+    );
+    open_import(&mut app, "eq.primary", path.to_str().unwrap());
+    enter(&mut app);
+    assert_eq!(input_popup(&app).1, "1 filter");
+}
+
+#[test]
+fn a_missing_file_keeps_the_path_popup_with_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = slots_app();
+    let path = dir.path().join("nope.txt");
+    open_import(&mut app, "eq.overlay", path.to_str().unwrap());
+    enter(&mut app);
+    let (title, _, buf, error) = input_popup(&app);
+    assert_eq!(title, "Import APO / AutoEQ file");
+    assert_eq!(buf, path.to_str().unwrap());
+    assert!(
+        error.unwrap().starts_with("Cannot read the file: "),
+        "{error:?}"
+    );
+    assert!(!app.dirty());
+}
+
+#[test]
+fn an_empty_path_is_refused() {
+    let mut app = slots_app();
+    open_import(&mut app, "eq.overlay", "  ");
+    enter(&mut app);
+    assert_eq!(input_popup(&app).3, Some("Enter a file path."));
+}
+
+#[test]
+fn a_file_that_is_not_utf8_text_and_a_folder_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = slots_app();
+    // 0xff is never valid UTF-8, and the bytes are not a UTF-8 BOM either.
+    let bad = write_file(dir.path(), "bad.txt", &[0xff, 0xfe, 0x00, b'P', 0x00]);
+    open_import(&mut app, "eq.overlay", bad.to_str().unwrap());
+    enter(&mut app);
+    assert_eq!(input_popup(&app).3, Some("The file is not UTF-8 text."));
+
+    retype(&mut app, dir.path().to_str().unwrap());
+    enter(&mut app);
+    assert_eq!(input_popup(&app).3, Some("This is a folder, not a file."));
+    assert!(!app.dirty());
+}
+
+#[test]
+fn a_file_over_one_mebibyte_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = slots_app();
+    let big = write_file(dir.path(), "big.txt", &vec![b'#'; 1024 * 1024 + 1]);
+    open_import(&mut app, "eq.overlay", big.to_str().unwrap());
+    enter(&mut app);
+    assert_eq!(input_popup(&app).3, Some("The file is larger than 1 MiB."));
+}
+
+#[test]
+fn a_file_with_bad_lines_shows_the_first_and_counts_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = slots_app();
+    let path = write_file(dir.path(), "bad.txt", b"nonsense\nBogus: 1\nPreamp: x\n");
+    open_import(&mut app, "eq.overlay", path.to_str().unwrap());
+    enter(&mut app);
+    let error = input_popup(&app).3.unwrap().to_string();
+    assert!(error.starts_with("Line 1: "), "{error}");
+    assert!(error.ends_with("\n+2 more"), "{error}");
+    assert!(!error.contains("Line 2"), "{error}");
+    let text = screen(&app, 80, 24);
+    assert!(text.contains("Line 1: "), "{text}");
+    assert!(text.contains("+2 more"), "{text}");
+    assert!(!app.dirty());
+}
+
+#[test]
+fn an_import_with_no_filters_is_a_flat_preset() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = slots_app();
+    let path = write_file(dir.path(), "flat.txt", b"# nothing\n");
+    open_import(&mut app, "eq.overlay", path.to_str().unwrap());
+    enter(&mut app);
+    assert_eq!(input_popup(&app).1, "0 filters");
+    enter(&mut app);
+    assert_eq!(slot_value(&app, "eq.overlay"), Some("flat"));
+}
+
+#[test]
+fn an_invalid_preset_name_stays_in_the_name_popup() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = slots_app();
+    import_to_name_popup(&mut app, dir.path(), "x.txt", "eq.overlay");
+    for bad in ["off", "a b", &"n".repeat(33), ""] {
+        retype(&mut app, bad);
+        enter(&mut app);
+        let (title, _, buf, error) = input_popup(&app);
+        assert_eq!(title, "Preset name", "{bad:?}");
+        assert_eq!(buf, bad);
+        assert!(error.is_some(), "{bad:?} was accepted");
+        assert!(!app.dirty(), "{bad:?}");
+    }
+    retype(&mut app, &"n".repeat(32));
+    enter(&mut app);
+    assert!(app.popup.is_none());
+}
+
+#[test]
+fn a_taken_name_asks_before_replacing_and_replacing_keeps_the_other_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = existing(SLOTS_OLD_A);
+    into_form(&mut app);
+    key(&mut app, KeyCode::Esc);
+    focus(&mut app, "eq.primary");
+    enter(&mut app);
+    key(&mut app, KeyCode::Up);
+    enter(&mut app); // eq.primary = a
+    assert_eq!(slot_value(&app, "eq.primary"), Some("a"));
+
+    import_to_name_popup(&mut app, dir.path(), "x.txt", "eq.overlay");
+    let hint = input_popup(&app).1.to_string();
+    retype(&mut app, "a");
+    enter(&mut app);
+    let confirm_sel = |app: &App| match &app.popup {
+        Some(Popup::ConfirmReplace { name, sel, .. }) => {
+            assert_eq!(name, "a");
+            *sel
+        }
+        other => panic!("expected the replace confirmation, got {other:?}"),
+    };
+    assert_eq!(confirm_sel(&app), 1, "starts on Choose another name");
+
+    // Choose another name: back to the name popup with the name and the same hint.
+    enter(&mut app);
+    let (title, h, buf, error) = input_popup(&app);
+    assert_eq!(
+        (title, h, buf, error),
+        ("Preset name", hint.as_str(), "a", None)
+    );
+    enter(&mut app);
+    confirm_sel(&app);
+    // Esc does the same.
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(input_popup(&app).2, "a");
+    assert!(preset_of(&app, "a").unwrap()["description"] == "Old");
+
+    // Replace.
+    enter(&mut app);
+    key(&mut app, KeyCode::Up);
+    assert_eq!(confirm_sel(&app), 0);
+    enter(&mut app);
+    assert!(app.popup.is_none());
+    let preset = preset_of(&app, "a").unwrap();
+    assert_eq!(preset["description"], "x");
+    let filters = preset["filters"].as_array().unwrap();
+    assert_eq!(filters.len(), 2);
+    assert_eq!(filters[1]["freq_hz"], 1000.0);
+    assert!(!has_null(preset), "{preset}");
+    assert_eq!(slot_value(&app, "eq.primary"), Some("a"));
+    assert_eq!(slot_value(&app, "eq.overlay"), Some("a"));
+}
+
+#[test]
+fn escape_on_either_import_popup_leaves_the_draft_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = slots_app();
+    open_import(&mut app, "eq.overlay", "whatever");
+    key(&mut app, KeyCode::Esc);
+    assert!(app.popup.is_none());
+    assert!(!app.dirty());
+
+    import_to_name_popup(&mut app, dir.path(), "x.txt", "eq.overlay");
+    key(&mut app, KeyCode::Esc);
+    assert!(app.popup.is_none());
+    assert!(!app.dirty());
+    assert!(preset_of(&app, "x").is_none());
+}
+
+#[test]
+fn a_batch_with_a_failing_edit_applies_nothing() {
+    use audigma_configurator::tui::app::ListAction;
+    let mut app = slots_app();
+    let ok = ("target.pcm_rate_hz".to_string(), serde_json::json!(44100));
+    // A preset must be a table.
+    let bad = ("eq.presets.x".to_string(), serde_json::json!("not a table"));
+    app.popup = Some(Popup::List {
+        title: "t".into(),
+        items: vec![ListItem {
+            label: "batch".into(),
+            summary: String::new(),
+            option: None,
+            action: ListAction::Set(vec![ok, bad]),
+        }],
+        sel: 0,
+    });
+    enter(&mut app);
+    assert!(app.notice.as_deref().unwrap().starts_with("eq.presets.x: "));
+    assert_eq!(
+        app.set_value("target.pcm_rate_hz"),
+        Some(&serde_json::json!(192000))
+    );
+    assert!(!app.dirty());
+}
+
+#[test]
+fn expand_path_replaces_a_leading_tilde_only() {
+    use audigma_configurator::tui::app::expand_path;
+    use std::path::PathBuf;
+    let home = Some(Path::new("/home/me"));
+    assert_eq!(expand_path("~", home), PathBuf::from("/home/me"));
+    assert_eq!(
+        expand_path("~/x/y.txt", home),
+        PathBuf::from("/home/me/x/y.txt")
+    );
+    assert_eq!(expand_path("~user/x", home), PathBuf::from("~user/x"));
+    assert_eq!(expand_path("/abs/~/x", home), PathBuf::from("/abs/~/x"));
+    assert_eq!(expand_path("rel/x", home), PathBuf::from("rel/x"));
+    assert_eq!(expand_path("~/x", None), PathBuf::from("~/x"));
+    assert_eq!(expand_path("~", None), PathBuf::from("~"));
+}
+
+#[test]
+fn the_save_path_expands_a_tilde() {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let mut app = new_app();
+    into_form(&mut app);
+    key(&mut app, KeyCode::Esc);
+    app.draft
+        .set("target.format", &serde_json::json!("pcm"))
+        .unwrap();
+    app.draft
+        .set("target.pcm_rate_hz", &serde_json::json!(192000))
+        .unwrap();
+    press(&mut app, "r");
+    press(&mut app, "s");
+    assert_eq!(app.screen, Screen::Save);
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Up); // focus starts on Save
+    }
+    enter(&mut app); // the path row
+    retype(&mut app, "~/out.toml");
+    enter(&mut app);
+    let want = Path::new(&home).join("out.toml");
+    assert_eq!(app.save.path, want.display().to_string());
+    assert_eq!(app.save.exists, want.exists());
+}
+
+#[test]
+fn golden_import_name_popup_with_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = slots_app();
+    import_to_name_popup(
+        &mut app,
+        dir.path(),
+        "Some HD650 ParametricEQ.txt",
+        "eq.overlay",
+    );
+    golden("import_name", &screen(&app, 80, 24));
+}
+
+#[test]
+fn golden_import_replace_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = slots_app();
+    import_to_name_popup(&mut app, dir.path(), "x.txt", "eq.overlay");
+    retype(&mut app, "b");
+    enter(&mut app);
+    golden("import_replace", &screen(&app, 80, 24));
 }
 
 // ---- guided screens --------------------------------------------------------------------

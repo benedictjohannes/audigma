@@ -19,8 +19,10 @@ use crate::guided::{DiscoveryNext, Guided, Outcome, StepKind, StepView};
 use crate::writer::text::{option_text, show_value};
 use crate::writer::{CommentLevel, SaveReport, WriteOptions, save};
 
+mod import;
 mod live;
 
+pub use import::{PendingImport, expand_path};
 pub use live::{Last, LiveState, effect, key_list, report_effect};
 
 /// Work the runner has to do for the app.
@@ -131,6 +133,8 @@ pub enum ListAction {
     Unset(String),
     /// Ask for a whole number for this key (the `also_integer` entry).
     Integer(String),
+    /// Ask for an APO / AutoEQ file to import into this EQ slot.
+    ImportFile(String),
     Close,
 }
 
@@ -143,10 +147,17 @@ pub struct ListItem {
     pub action: ListAction,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What an `Input` popup's text is for.
+#[derive(Debug, Clone, PartialEq)]
 pub enum InputTarget {
     Field,
     SavePath,
+    /// The file to import into EQ slot `slot` (a key path such as `eq.primary`).
+    ImportPath {
+        slot: String,
+    },
+    /// The name of the imported preset, which is waiting here until it is applied.
+    ImportName(Box<PendingImport>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -172,6 +183,13 @@ pub enum Popup {
     ConfirmQuit,
     /// Leave guided setup for the form.
     ConfirmSkip,
+    /// The imported preset's name is taken: replace it or choose another name.
+    ConfirmReplace {
+        pending: Box<PendingImport>,
+        name: String,
+        /// 0 replaces, 1 goes back to the name.
+        sel: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -511,16 +529,27 @@ impl App {
 
     // ---- editing ------------------------------------------------------------------------
 
-    fn apply(&mut self, edits: &[(String, Value)]) {
+    /// Sets every edit or none: the first failure restores the draft as it was, so a batch
+    /// never leaves half its keys applied. A restored draft is unchanged, so live mode is not
+    /// told about an edit (it would have nothing to push).
+    fn apply(&mut self, edits: &[(String, Value)]) -> Result<(), String> {
+        let before = self.draft.clone();
+        let mut failed = None;
         for (path, v) in edits {
             if let Err(e) = self.draft.set(path, v) {
-                self.notice = Some(format!("{path}: {e}"));
+                failed = Some(format!("{path}: {e}"));
                 break;
             }
         }
+        if failed.is_some() {
+            self.draft = before;
+        }
         self.refresh();
-        self.live_edited();
+        if failed.is_none() {
+            self.live_edited();
+        }
         self.clamp();
+        failed.map_or(Ok(()), Err)
     }
 
     fn unset(&mut self, path: &str) {
@@ -654,6 +683,12 @@ impl App {
                 .iter()
                 .map(|(name, p)| item(name, p.description.as_deref().unwrap_or_default())),
         );
+        items.push(ListItem {
+            label: "Import APO / AutoEQ file…".into(),
+            summary: "Create a preset from a file and select it in this slot".into(),
+            option: None,
+            action: ListAction::ImportFile(f.path.clone()),
+        });
         let sel = self
             .set
             .get(&f.path)
@@ -1319,11 +1354,13 @@ impl App {
                         buf.push(c);
                         error = None;
                     }
-                    KeyCode::Enter => match target {
+                    KeyCode::Enter => match &target {
                         InputTarget::SavePath => {
                             if !buf.trim().is_empty() {
-                                self.save.path = buf.trim().to_string();
-                                self.save.exists = Path::new(&self.save.path).exists();
+                                let home = std::env::var_os("HOME");
+                                let path = expand_path(buf.trim(), home.as_deref().map(Path::new));
+                                self.save.path = path.display().to_string();
+                                self.save.exists = path.exists();
                             }
                             return Vec::new();
                         }
@@ -1331,6 +1368,24 @@ impl App {
                             Ok(()) => return Vec::new(),
                             Err(e) => error = Some(e),
                         },
+                        InputTarget::ImportPath { slot } => {
+                            match self.commit_import_path(slot, &buf) {
+                                Ok(next) => {
+                                    self.popup = Some(next);
+                                    return Vec::new();
+                                }
+                                Err(e) => error = Some(e),
+                            }
+                        }
+                        InputTarget::ImportName(pending) => {
+                            match self.commit_import_name(pending, &buf) {
+                                Ok(next) => {
+                                    self.popup = next;
+                                    return Vec::new();
+                                }
+                                Err(e) => error = Some(e),
+                            }
+                        }
                     },
                     _ => {}
                 }
@@ -1345,12 +1400,32 @@ impl App {
                 });
                 Vec::new()
             }
+            Popup::ConfirmReplace { pending, name, sel } => {
+                self.replace_key(key, pending, name, sel);
+                Vec::new()
+            }
         }
     }
 
     fn run_action(&mut self, action: ListAction) {
         match action {
-            ListAction::Set(edits) => self.apply(&edits),
+            ListAction::Set(edits) => {
+                if let Err(e) = self.apply(&edits) {
+                    self.notice = Some(e);
+                }
+            }
+            ListAction::ImportFile(slot) => {
+                self.popup = Some(Popup::Input {
+                    title: "Import APO / AutoEQ file".into(),
+                    hint: "Path to an Equalizer APO or AutoEQ file, such as ParametricEQ.txt. ~ is your home folder."
+                        .into(),
+                    buf: String::new(),
+                    error: None,
+                    target: InputTarget::ImportPath { slot },
+                    path: String::new(),
+                    integer_only: false,
+                });
+            }
             ListAction::Unset(p) => self.unset(&p),
             ListAction::Close => {}
             ListAction::Integer(path) => {

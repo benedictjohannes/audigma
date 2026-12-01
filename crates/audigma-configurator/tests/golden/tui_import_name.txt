@@ -1,0 +1,24 @@
+ audigma configure  existing file · use case: not set · mode: all
+┌ Settings ──────────────────────────┐┌ Help ──────────────────────────────────┐
+│?backend             -              ││Name of the preset in the overlay slot, │
+│ volume_control      hardware-softw…││applied on top of the primary.          │
+│ device_wait_ms      -1             ││                                        │
+│ device_wait_expiry  exit           ││The name of one of the presets defined  │
+│ keep_audio_sink_ms  5000           ││in this section, or off. A missing key  │
+│▾ Target                            ││also means off.                         │
+│*format┌ Preset name ─────────────────────────────────────────────────┐       │
+│*rate_f│2 filters · preamp −6.4 dB dropped · 1 note                   │eset   │
+│*pcm_ra│Line 4: filter is OFF, skipped                                │       │
+│ sample│                                                              │       │
+│ dither│> some-hd650▏                                                 │       │
+│ dither│                                                              │ff)    │
+│▾ Gain │                                                              │       │
+│ preamp└──────────────────────────────────────────────────────────────┘e;     │
+│ peak_analysis       single-pass    ││audigma config save writes the change.  │
+│▾ Equalizer                         ││                                        │
+│ enabled             true           ││Default: off.                           │
+│*primary             b              ││                                        │
+│ overlay             (auto)         ││                                        │
+└────────────────────────────────────┘└────────────────────────────────────────┘
+
+ Enter edit  Del reset  a assist  u use case  m mode  * hidden  r review  q quit

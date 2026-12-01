@@ -81,6 +81,11 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     )
 }
 
+/// `text` wrapped at `width`, each of its lines on its own (markdown would join them).
+fn render_lines(text: &str, width: u16, style: Style) -> Vec<Line<'static>> {
+    text.lines().flat_map(|l| render(l, width, style)).collect()
+}
+
 fn header(app: &App) -> Line<'static> {
     if let Some(l) = app.live.as_deref() {
         return live::header(app, l);
@@ -801,14 +806,10 @@ fn draw_popup(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
             error,
             ..
         } => {
-            let r = centered(area, 64, 8);
-            f.render_widget(Clear, r);
-            let b = Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" {title} "));
-            let inner = b.inner(r);
-            f.render_widget(b, r);
-            let mut lines = render(hint, inner.width, DIM);
+            // Wrap at the inner width (64 minus the borders). The height follows the content,
+            // with room for a one-line hint and error at least.
+            let w = area.width.min(64).saturating_sub(2);
+            let mut lines = render_lines(hint, w, DIM);
             lines.push(Line::default());
             lines.push(Line::from(vec![
                 Span::raw("> "),
@@ -817,8 +818,50 @@ fn draw_popup(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
             ]));
             if let Some(e) = error {
                 lines.push(Line::default());
-                lines.extend(render(e, inner.width, ERR));
+                lines.extend(render_lines(e, w, ERR));
             }
+            let r = centered(area, 64, (lines.len() as u16 + 2).max(8));
+            f.render_widget(Clear, r);
+            let b = Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" {title} "));
+            let inner = b.inner(r);
+            f.render_widget(b, r);
+            f.render_widget(Paragraph::new(lines), inner);
+        }
+        Popup::ConfirmReplace { name, sel, .. } => {
+            let rows = [
+                (
+                    format!("Replace {name}"),
+                    "Takes the new filters and description and stays in its slots.",
+                ),
+                ("Choose another name".to_string(), ""),
+            ];
+            let mut lines = vec![
+                Line::from(format!("A preset named {name} already exists.")),
+                Line::default(),
+            ];
+            for (i, (label, summary)) in rows.iter().enumerate() {
+                let st = if i == *sel { selected() } else { BOLD };
+                lines.push(Line::from(vec![
+                    Span::raw(if i == *sel { "> " } else { "  " }),
+                    Span::styled(label.clone(), st),
+                ]));
+                if !summary.is_empty() {
+                    lines.extend(render(summary, 56, DIM).into_iter().map(|l| {
+                        let mut spans = vec![Span::raw("    ")];
+                        spans.extend(l.spans);
+                        Line::from(spans)
+                    }));
+                }
+            }
+            let r = centered(area, 64, lines.len() as u16 + 2);
+            f.render_widget(Clear, r);
+            let b = Block::default()
+                .borders(Borders::ALL)
+                .title(" Replace preset ");
+            let inner = b.inner(r);
+            f.render_widget(b, r);
             f.render_widget(Paragraph::new(lines), inner);
         }
     }
