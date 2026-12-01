@@ -134,7 +134,7 @@ export function EqSlotPicker(p: { f: Field; id: string; set: Values; edit: FormP
   const names = presetNames(p.set);
   const label = (n: string) => {
     const d = (table?.[n] as { description?: ConfigValue } | undefined)?.description;
-    return typeof d === "string" && d !== "" ? `${n} - ${d}` : n;
+    return typeof d === "string" && d !== "" ? `${n} | ${d}` : n;
   };
   const missing = cur !== null && !names.includes(cur);
   return (

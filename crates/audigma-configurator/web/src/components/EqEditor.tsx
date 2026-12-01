@@ -1,4 +1,4 @@
-import { FileUp, Plus, X } from "lucide-react";
+import { Check, FileUp, Pencil, Plus, X } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { Issue } from "../generated/types";
 import type { Values } from "../lib/catalog";
@@ -290,7 +290,7 @@ export function PresetEditor(p: EditorProps & { name: string }) {
   return (
     <div ref={card} className="min-w-0 space-y-3 rounded-ant border border-line-soft bg-card p-3">
       <div className="flex flex-wrap items-center gap-2">
-        <NameInput name={name} set={set} queue={queue} select={p.select} />
+        <NameInput name={name} set={set} queue={queue} select={p.select} locked={p.locked} />
         <Btn
           onClick={() => {
             let made = "";
@@ -338,10 +338,16 @@ export function PresetEditor(p: EditorProps & { name: string }) {
           ))}
         </fieldset>
       </div>
-      <TextCommit
-        label="Description"
+      <InlineEdit
+        label="Edit description"
+        inputLabel="Description"
         value={preset.description ?? ""}
-        onCommit={(t) => void writePreset(queue, name, (x) => setDescription(x, t))}
+        placeholder="No description"
+        locked={p.locked}
+        textClass="text-muted"
+        inputClass="w-full"
+        wide
+        onSave={(t) => writePreset(queue, name, (x) => setDescription(x, t))}
       />
       {top.map((m) => (
         <Alert key={m} kind="error">
@@ -490,67 +496,133 @@ function NameInput(p: {
   set: Values;
   queue: EditQueue;
   select: (n: string) => void;
+  locked: boolean;
+}) {
+  const others = presetNames(p.set).filter((n) => n !== p.name);
+  return (
+    <InlineEdit
+      label="Rename preset"
+      inputLabel="Preset name"
+      value={p.name}
+      locked={p.locked}
+      problem={(t) => presetNameProblem(t, others)}
+      textClass="font-mono"
+      inputClass="w-48 font-mono"
+      onSave={(to) =>
+        p.queue
+          .run((base) => {
+            try {
+              return renameEdit(base, p.name, to);
+            } catch {
+              return null;
+            }
+          })
+          .then((ok) => {
+            if (ok) p.select(to);
+            return ok;
+          })
+      }
+    />
+  );
+}
+
+/**
+ * Text shown read-only with a pencil; the pencil swaps it for an input with Cancel and Save.
+ * Enter saves, Escape cancels. A refused value stays in the input with its problem.
+ */
+function InlineEdit(p: {
+  label: string;
+  inputLabel: string;
+  value: string;
+  placeholder?: string;
+  locked: boolean;
+  problem?: (text: string) => string | null;
+  onSave: (text: string) => Promise<boolean>;
+  textClass?: string;
+  inputClass: string;
+  /** Take the full row width (read-only text and input alike). */
+  wide?: boolean;
 }) {
   const [text, setText] = useState<string | null>(null);
-  const shown = text ?? p.name;
-  const others = presetNames(p.set).filter((n) => n !== p.name);
-  const problem = text === null || text === p.name ? null : presetNameProblem(text, others);
-  const commit = () => {
-    if (text === null || text === p.name || problem) return;
-    const to = text;
-    void p.queue
-      .run((base) => {
-        try {
-          return renameEdit(base, p.name, to);
-        } catch {
-          return null;
-        }
-      })
-      .then((ok) => {
-        if (ok) {
-          p.select(to);
-          setText(null);
-        }
-      });
+  const input = useRef<HTMLInputElement>(null);
+  const editing = text !== null;
+  useEffect(() => {
+    if (editing) input.current?.select();
+  }, [editing]);
+  const problem = text === null || text === p.value ? null : (p.problem?.(text) ?? null);
+  const cancel = () => setText(null);
+  const save = () => {
+    if (text === null || p.locked) return;
+    if (text === p.value) return cancel();
+    if (problem) return;
+    void p.onSave(text).then((ok) => {
+      if (ok) setText(null);
+    });
   };
+  if (text === null) {
+    return (
+      <div className={`flex min-w-0 items-center gap-1 ${p.wide ? "w-full" : ""}`}>
+        {p.value === "" ? (
+          <span className="min-w-0 truncate text-muted">{p.placeholder}</span>
+        ) : (
+          <span className={`min-w-0 truncate ${p.textClass ?? ""}`}>{p.value}</span>
+        )}
+        <IconBtn label={p.label} disabled={p.locked} onClick={() => setText(p.value)}>
+          <Pencil size={14} aria-hidden />
+        </IconBtn>
+      </div>
+    );
+  }
   return (
-    <div className="flex flex-col">
-      <input
-        aria-label="Preset name"
-        className={`${control} w-48 font-mono ${problem ? DANGER : ""}`}
-        value={shown}
-        onChange={(e) => setText(e.target.value)}
-        onBlur={commit}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") commit();
-          if (e.key === "Escape") setText(null);
-        }}
-      />
-      {problem && <span className="mt-1 text-xs text-danger">{problem}</span>}
+    <div className={p.wide ? "w-full" : ""}>
+      <div className="flex items-center gap-1">
+        <input
+          ref={input}
+          aria-label={p.inputLabel}
+          disabled={p.locked}
+          className={`${control} ${p.inputClass} ${problem ? DANGER : ""}`}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              save();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              cancel();
+            }
+          }}
+        />
+        <IconBtn label="Cancel" onClick={cancel}>
+          <X size={14} aria-hidden />
+        </IconBtn>
+        <IconBtn label="Save" disabled={p.locked} onClick={save}>
+          <Check size={14} aria-hidden />
+        </IconBtn>
+      </div>
+      {problem && <span className="mt-1 block text-xs text-danger">{problem}</span>}
     </div>
   );
 }
 
-/** A text input that commits on Enter/blur and keeps what is typed until then. */
-function TextCommit(p: { label: string; value: string; onCommit: (t: string) => void }) {
-  const [text, setText] = useState<string | null>(null);
-  const commit = () => {
-    if (text !== null && text !== p.value) p.onCommit(text);
-    setText(null);
-  };
+function IconBtn(p: {
+  label: string;
+  disabled?: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
   return (
-    <input
+    <button
+      type="button"
+      title={p.label}
       aria-label={p.label}
-      placeholder={p.label}
-      className={`${control} w-full`}
-      value={text ?? p.value}
-      onChange={(e) => setText(e.target.value)}
-      onBlur={commit}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") commit();
-        if (e.key === "Escape") setText(null);
-      }}
-    />
+      disabled={p.disabled}
+      onClick={p.onClick}
+      className="inline-flex size-7 shrink-0 items-center justify-center rounded-ant border border-transparent text-muted hover:border-line hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
+    >
+      {p.children}
+    </button>
   );
 }
 
