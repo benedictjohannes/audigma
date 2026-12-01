@@ -73,13 +73,13 @@ describe("ChannelViewToggle", () => {
     );
     expect(html).toBe("");
   });
-  test("All plus L/R for stereo", () => {
+  test("All plus one button per position", () => {
     const html = renderToStaticMarkup(
       <ChannelViewToggle positions={["FL", "FR"]} view="FR" onChange={() => {}} />,
     );
     expect(html).toContain(">All<");
-    expect(html).toContain(">L<");
-    expect(html).toContain(">R<");
+    expect(html).toContain(">FL<");
+    expect(html).toContain(">FR<");
   });
 });
 

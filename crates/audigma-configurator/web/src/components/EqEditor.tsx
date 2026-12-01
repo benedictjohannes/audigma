@@ -9,7 +9,6 @@ import {
   addFilterRefusal,
   bandHandles,
   type ChannelView,
-  channelLabel,
   channelsView,
   type DraftEdit,
   deleteBlocker,
@@ -184,7 +183,7 @@ export function PresetEditor(p: EditorProps & { name: string }) {
       ? [
           {
             key: c.key,
-            label: channelLabel(response.positions, c.position),
+            label: c.position,
             color: c.color,
             style: c.style,
           },

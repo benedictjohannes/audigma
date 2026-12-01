@@ -3,7 +3,6 @@ import {
   type ChannelView,
   type Curve,
   type CurveStyle,
-  channelLabel,
   curvePath,
   dbOfY,
   dbRange,
@@ -17,7 +16,7 @@ import {
   xOfFreq,
   yOfDb,
 } from "../lib/eq";
-import { control } from "./Form";
+import { ChannelButton, NEUTRAL } from "./EqWidgets";
 
 /** Scales of the plot area (excluding the axis margins). */
 export interface PlotScales {
@@ -211,26 +210,20 @@ export function ChannelViewToggle(p: ChannelViewToggleProps) {
   if (p.positions.length < 2) return null;
   return (
     <fieldset aria-label="Channel view" className="m-0 flex flex-wrap gap-1 border-0 p-0">
-      <button
-        type="button"
-        aria-pressed={p.view === "all"}
+      <ChannelButton
+        label="All"
+        color={NEUTRAL}
+        pressed={p.view === "all"}
         onClick={() => p.onChange("all")}
-        className={`${control} h-7 px-2 ${p.view === "all" ? "border-primary bg-primary-bg text-primary" : ""}`}
-      >
-        All
-      </button>
+      />
       {p.positions.map((pos) => (
-        <button
+        <ChannelButton
           key={pos}
-          type="button"
-          aria-pressed={p.view === pos}
-          title={pos}
+          label={pos}
+          color={positionColor(p.positions, pos)}
+          pressed={p.view === pos}
           onClick={() => p.onChange(pos)}
-          className={`${control} h-7 px-2 ${p.view === pos ? "bg-primary-bg" : ""}`}
-          style={{ borderColor: positionColor(p.positions, pos) }}
-        >
-          {channelLabel(p.positions, pos)}
-        </button>
+        />
       ))}
     </fieldset>
   );

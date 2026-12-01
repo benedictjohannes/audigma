@@ -310,14 +310,6 @@ export function dbTicks(lo: number, hi: number): number[] {
   return ticks;
 }
 
-/** `L` / `R` for exactly ["FL", "FR"], else the token. */
-export function channelLabel(positions: readonly string[], position: string): string {
-  const stereo = positions.length === 2 && positions[0] === "FL" && positions[1] === "FR";
-  if (stereo && position === "FL") return "L";
-  if (stereo && position === "FR") return "R";
-  return position;
-}
-
 /** "auto-preamp −3.5 dB at 384 kHz" (U+2212 minus; "0.0 dB" for 0 and -0). */
 export function preampText(db: number, rateHz: number): string {
   const mag = Math.abs(db).toFixed(1);
@@ -329,7 +321,6 @@ export function preampText(db: number, rateHz: number): string {
 export function previewLegend(c: EqCurrentResponse, view: ChannelView): LegendEntry[] {
   const combined = c.combined;
   if (combined === null) return [];
-  const positions = positionsOf(combined);
   const names: Record<Part, string> = {
     preset: "",
     primary: `primary ${c.primary?.preset ?? ""}`,
@@ -338,8 +329,7 @@ export function previewLegend(c: EqCurrentResponse, view: ChannelView): LegendEn
   };
   return previewCurves(c, view).map((x) => ({
     key: x.key,
-    label:
-      view === "all" && x.position !== null ? channelLabel(positions, x.position) : names[x.part],
+    label: view === "all" && x.position !== null ? x.position : names[x.part],
     color: x.color,
     style: x.style,
   }));
@@ -458,8 +448,6 @@ export function setFilterChannels(
 export interface ChannelToggle {
   position: string;
   checked: boolean;
-  /** Why it cannot be unchecked (the last checked one), or null. */
-  disabled: string | null;
   /** The preset after a click. */
   next: PresetValue;
 }
@@ -475,6 +463,14 @@ function tokens(p: PresetValue, i: number): string[] | null {
   return Array.isArray(c) ? c.filter((x): x is string => typeof x === "string") : null;
 }
 
+/**
+ * The channel buttons of filter `i`. A button is checked when the filter applies to that position
+ * (all of them while the key is absent). Clicking from "all" selects that position alone; clicking
+ * an unchecked position adds it; clicking a checked one removes it. The key is dropped (all) when
+ * the result covers every position and holds no unknown token, or when no known position is left.
+ * Unknown tokens survive clicks that leave a known position selected and are otherwise removed only
+ * through `removeChannelToken`; emptying the known positions drops the key, unknown tokens included.
+ */
 export function channelsView(
   p: PresetValue,
   i: number,
@@ -483,19 +479,17 @@ export function channelsView(
   const list = tokens(p, i);
   const unknown = (list ?? []).filter((t) => !positions.includes(t));
   const known = (list ?? []).filter((t) => positions.includes(t));
-  const checkedCount = list === null ? positions.length : known.length;
   const toggles = positions.map((position): ChannelToggle => {
     const checked = list === null || known.includes(position);
-    const keep = list === null ? [] : unknown;
-    const set = checked
-      ? positions.filter((x) => (list === null || known.includes(x)) && x !== position)
-      : positions.filter((x) => known.includes(x) || x === position);
-    const all = set.length === positions.length && keep.length === 0;
+    let set: string[];
+    if (list === null) set = [position];
+    else if (checked) set = positions.filter((x) => known.includes(x) && x !== position);
+    else set = positions.filter((x) => known.includes(x) || x === position);
+    const all = set.length === 0 || (set.length === positions.length && unknown.length === 0);
     return {
       position,
       checked,
-      disabled: checked && checkedCount === 1 ? "at least one channel is required" : null,
-      next: setFilterChannels(p, i, all ? null : [...set, ...keep]),
+      next: setFilterChannels(p, i, all ? null : [...set, ...unknown]),
     };
   });
   return { all: list === null, toggles, unknown };

@@ -181,7 +181,47 @@ export function StepperInput(p: {
   );
 }
 
-/** "All" plus one toggle per channel position (at least one stays on) and unknown tokens to remove. */
+export const NEUTRAL = "var(--color-fg)";
+
+/**
+ * A pill toggle with a colour dot: pressed it takes the dot's colour as border and a light tint of it
+ * as background; unpressed it is a plain control with muted text and the dot alone keeps the colour.
+ */
+export function ChannelButton(p: {
+  label: string;
+  /** Any CSS colour; the neutral foreground for "All". */
+  color: string;
+  pressed: boolean;
+  onClick: () => void;
+  title?: string;
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={p.pressed}
+      title={p.title}
+      onClick={p.onClick}
+      className={`inline-flex h-7 items-center gap-1.5 rounded-ant border bg-card px-2 ${p.pressed ? "text-fg" : "border-line text-muted"}`}
+      style={
+        p.pressed
+          ? {
+              borderColor: p.color,
+              background: `color-mix(in srgb, ${p.color} 15%, transparent)`,
+            }
+          : undefined
+      }
+    >
+      <span
+        aria-hidden
+        className="inline-block size-2 rounded-full"
+        style={{ background: p.color }}
+      />
+      {p.label}
+    </button>
+  );
+}
+
+/** "All" plus one toggle per channel position and unknown tokens to remove. */
 export function ChannelToggles(p: {
   view: ChannelsView;
   positions: readonly string[];
@@ -194,27 +234,15 @@ export function ChannelToggles(p: {
   const { view } = p;
   return (
     <div className="flex flex-wrap items-center gap-1">
-      <button
-        type="button"
-        aria-pressed={view.all}
-        onClick={p.onAll}
-        className={`${control} h-7 px-2 ${view.all ? "border-primary bg-primary-bg text-primary" : ""}`}
-      >
-        All
-      </button>
+      <ChannelButton label="All" color={NEUTRAL} pressed={view.all} onClick={p.onAll} />
       {view.toggles.map((t) => (
-        <button
+        <ChannelButton
           key={t.position}
-          type="button"
-          aria-pressed={t.checked}
-          disabled={t.disabled !== null}
-          title={t.disabled ?? undefined}
+          label={t.position}
+          color={positionColor(p.positions, t.position)}
+          pressed={t.checked}
           onClick={() => p.onToggle(t)}
-          className={`${control} h-7 px-2 ${t.checked ? "bg-primary-bg" : ""}`}
-          style={{ borderColor: positionColor(p.positions, t.position) }}
-        >
-          {t.position}
-        </button>
+        />
       ))}
       {view.unknown.map((tok) => (
         <button

@@ -9,7 +9,6 @@ import {
   bandHandles,
   type Curve,
   channelColor,
-  channelLabel,
   channelsView,
   clampValue,
   createEditQueue,
@@ -539,23 +538,33 @@ describe("channels", () => {
   test("absent is all, every toggle checked", () => {
     const v = channelsView(f(), 0, POS);
     expect(v.all).toBe(true);
-    expect(v.toggles.every((t) => t.checked && t.disabled === null)).toBe(true);
+    expect(v.toggles.every((t) => t.checked)).toBe(true);
     expect(v.unknown).toEqual([]);
   });
-  test("unchecking from all lists the others", () => {
-    expect(click(f(), "FR").filters[0]?.channels).toEqual(["FL", "FC"]);
+  test("clicking a position in all selects it alone", () => {
+    expect(click(f(), "FL").filters[0]?.channels).toEqual(["FL"]);
+    expect(click(f(), "FC").filters[0]?.channels).toEqual(["FC"]);
   });
-  test("checking the last missing one returns to absent", () => {
-    const p = click(f(["FL", "FC"]), "FR");
-    expect("channels" in (p.filters[0] ?? {})).toBe(false);
+  test("clicking the only checked position returns to all", () => {
+    expect("channels" in (click(f(["FL"]), "FL").filters[0] ?? {})).toBe(false);
   });
-  test("checking adds in position order", () => {
+  test("adding the last missing position returns to all", () => {
+    const two = (p: ReturnType<typeof f>, pos: string) =>
+      channelsView(p, 0, ["FL", "FR"]).toggles.find((t) => t.position === pos)?.next as ReturnType<
+        typeof f
+      >;
+    expect("channels" in (two(f(["FL"]), "FR").filters[0] ?? {})).toBe(false);
+    expect("channels" in (click(f(["FL", "FC"]), "FR").filters[0] ?? {})).toBe(false);
+  });
+  test("three positions: all, FL, +FR, -FL", () => {
+    const a = click(f(), "FL");
+    expect(a.filters[0]?.channels).toEqual(["FL"]);
+    const b = click(a, "FR");
+    expect(b.filters[0]?.channels).toEqual(["FL", "FR"]);
+    expect(click(b, "FL").filters[0]?.channels).toEqual(["FR"]);
+  });
+  test("adding keeps position order", () => {
     expect(click(f(["FC"]), "FL").filters[0]?.channels).toEqual(["FL", "FC"]);
-  });
-  test("the last checked cannot be unchecked", () => {
-    const t = channelsView(f(["FL"]), 0, POS).toggles;
-    expect(typeof t[0]?.disabled).toBe("string");
-    expect(t[1]?.disabled).toBeNull();
   });
   test("unknown tokens stay until removed", () => {
     const p = f(["FL", "XX"]);
@@ -563,6 +572,7 @@ describe("channels", () => {
     expect(v.unknown).toEqual(["XX"]);
     expect(v.all).toBe(false);
     expect(click(p, "FR").filters[0]?.channels).toEqual(["FL", "FR", "XX"]);
+    expect(click(p, "FL").filters[0]?.channels).toBeUndefined();
     expect(removeChannelToken(p, 0, "XX").filters[0]?.channels).toEqual(["FL"]);
     const only = removeChannelToken(f(["XX"]), 0, "XX");
     expect("channels" in (only.filters[0] ?? {})).toBe(false);
@@ -968,17 +978,6 @@ describe("dbTicks", () => {
   });
 });
 
-describe("channelLabel", () => {
-  test("stereo uses L/R", () => {
-    expect(channelLabel(["FL", "FR"], "FL")).toBe("L");
-    expect(channelLabel(["FL", "FR"], "FR")).toBe("R");
-  });
-  test("other layouts use the token", () => {
-    expect(channelLabel(["FL", "FR", "FC"], "FL")).toBe("FL");
-    expect(channelLabel(["FR", "FL"], "FL")).toBe("FL");
-  });
-});
-
 describe("preampText", () => {
   test("negative", () => {
     expect(preampText(-3.46, 384000)).toBe("auto-preamp \u22123.5 dB at 384 kHz");
@@ -1039,7 +1038,7 @@ describe("previewLegend", () => {
       cur({ primary: { preset: "a", response: spec }, combined: spec }),
       "all",
     );
-    expect(brief(l)).toEqual(["combined:FL|L|solid", "combined:FR|R|solid"]);
+    expect(brief(l)).toEqual(["combined:FL|FL|solid", "combined:FR|FR|solid"]);
     expect(l.map((e) => e.color)).toEqual([channelColor(0), channelColor(1)]);
   });
   test("single-channel view: three parts in the channel color", () => {
