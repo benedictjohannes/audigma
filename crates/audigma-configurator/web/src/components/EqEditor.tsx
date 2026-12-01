@@ -17,6 +17,7 @@ import {
   errorsUnder,
   FILTER_TYPES,
   fallbackView,
+  handlePoint,
   hasGain,
   isTypingTarget,
   type LegendEntry,
@@ -35,6 +36,7 @@ import {
   renameEdit,
   setAsButtons,
   setDescription,
+  setFilterChannels,
   setFilterNumber,
   setFilterType,
   setFilterValues,
@@ -43,8 +45,9 @@ import {
   under,
   uniqueName,
 } from "../lib/eq";
-import { BandHandles, useBandEdits } from "./EqHandles";
+import { BandHandles, drawn, useBandEdits } from "./EqHandles";
 import { ChannelViewToggle, EqPlot, Legend, useLatest } from "./EqPlot";
+import { BandPopover } from "./EqPopover";
 import { ChannelToggles, StepperInput } from "./EqWidgets";
 import { control } from "./Form";
 import { Btn } from "./Navbar";
@@ -201,8 +204,24 @@ export function PresetEditor(p: EditorProps & { name: string }) {
   const refused = addFilterRefusal(preset);
   const [selection, setSelection] = useState<{ band: number; from: "plot" | "table" } | null>(null);
   const band = selection !== null && selection.band < preset.filters.length ? selection.band : null;
-  const select = (i: number, from: "plot" | "table") =>
+  // Open for the selected band; a table selection or no band closes it.
+  const [popover, setPopover] = useState(false);
+  const open = popover && band !== null && !p.locked;
+  const select = (i: number, from: "plot" | "table") => {
+    if (from === "table") setPopover(false);
     setSelection((cur) => (cur?.band === i && cur.from === from ? cur : { band: i, from }));
+  };
+  const popoverBox = useRef<HTMLDivElement | null>(null);
+  const closePopover = (refocus: boolean) => {
+    setPopover(false);
+    const el = popoverBox.current;
+    if (!refocus || band === null || !el?.contains(document.activeElement)) return;
+    card.current?.querySelector<SVGElement>(`[data-band="${band}"]`)?.focus();
+  };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only the end of the selection or the lock closes
+  useEffect(() => {
+    if (popover && (band === null || p.locked)) setPopover(false);
+  }, [band === null, p.locked]);
   const drag = useBandEdits(
     (i, v, key) => writePreset(queue, name, (x) => setFilterValues(x, i, v), key),
     preset.filters,
@@ -212,6 +231,10 @@ export function PresetEditor(p: EditorProps & { name: string }) {
   const card = useRef<HTMLDivElement>(null);
   const keyHandler = useRef((_e: KeyboardEvent) => {});
   keyHandler.current = (e) => {
+    if (e.key === "Escape" && open && !e.defaultPrevented) {
+      closePopover(true);
+      return;
+    }
     if (band === null || p.locked || drag.active !== null || e.defaultPrevented) return;
     if (e.ctrlKey || e.metaKey) return;
     if (isTypingTarget(e.target instanceof HTMLElement ? e.target : null)) return;
@@ -222,6 +245,7 @@ export function PresetEditor(p: EditorProps & { name: string }) {
       e.preventDefault();
       void writePreset(queue, name, (x) => removeFilter(x, band));
       setSelection(null);
+      setPopover(false);
       return;
     }
     const step = nudge(drag.startFilter(band), e.key, e);
@@ -233,6 +257,18 @@ export function PresetEditor(p: EditorProps & { name: string }) {
     const on = (e: KeyboardEvent) => keyHandler.current(e);
     document.addEventListener("keydown", on);
     return () => document.removeEventListener("keydown", on);
+  }, []);
+
+  const outside = useRef((_e: PointerEvent) => {});
+  outside.current = (e) => {
+    if (!open || !(e.target instanceof Element)) return;
+    if (popoverBox.current?.contains(e.target) || e.target.closest("[data-band]")) return;
+    setPopover(false);
+  };
+  useEffect(() => {
+    const on = (e: PointerEvent) => outside.current(e);
+    document.addEventListener("pointerdown", on);
+    return () => document.removeEventListener("pointerdown", on);
   }, []);
 
   return (
@@ -333,6 +369,7 @@ export function PresetEditor(p: EditorProps & { name: string }) {
               disabled={p.locked}
               addRefusal={refused}
               onSelect={(i) => select(i, "plot")}
+              onOpen={() => setPopover(true)}
               onClear={() => setSelection(null)}
               onAdd={(freq, db) => {
                 let index = -1;
@@ -341,14 +378,56 @@ export function PresetEditor(p: EditorProps & { name: string }) {
                   if ("refused" in r) return null;
                   index = r.index;
                   return r.next;
-                }).then((ok) => ok && select(index, "plot"));
+                }).then((ok) => {
+                  if (!ok) return;
+                  select(index, "plot");
+                  setPopover(true);
+                });
               }}
               onStepQ={drag.stepQ}
-              onDragStart={drag.onDragStart}
+              onDragStart={(i, freeze) => {
+                if (i !== band) setPopover(false);
+                drag.onDragStart(i, freeze);
+              }}
               onDrag={drag.onDrag}
               onDragEnd={drag.onDragEnd}
             />
           )}
+          htmlOverlay={(s) => {
+            if (!open || band === null) return null;
+            const h = bandHandles(
+              preset,
+              shown,
+              response.positions,
+              skippedIndexes(response.skipped, name),
+            ).find((x) => x.index === band);
+            if (h === undefined) return null;
+            const row = `${prefix}.filters[${band}]`;
+            return (
+              <BandPopover
+                ref={popoverBox}
+                band={band}
+                filter={drag.startFilter(band)}
+                preset={preset}
+                positions={response.positions}
+                anchor={handlePoint(drawn(h, drag.override), s)}
+                box={{ w: s.width, h: s.height }}
+                invalid={(field) => p.issues.some((x) => x.path === `${row}.${field}`)}
+                onType={(t) => void writePreset(queue, name, (x) => setFilterType(x, band, t))}
+                onStep={(field, v) => drag.write(band, { [field]: v })}
+                onCommit={(field, v) =>
+                  writePreset(queue, name, (x) => setFilterNumber(x, band, field, v))
+                }
+                onChange={(f) => void writePreset(queue, name, f)}
+                onRemove={() => {
+                  setSelection(null);
+                  setPopover(false);
+                  void writePreset(queue, name, (x) => removeFilter(x, band));
+                }}
+                onClose={() => closePopover(true)}
+              />
+            );
+          }}
         />
         <Legend entries={legend} />
       </div>
@@ -596,7 +675,7 @@ function FilterRow(
           <ChannelToggles
             view={view}
             positions={p.positions}
-            onAll={() => change((x) => ({ ...x, filters: setAll(x, i) }))}
+            onAll={() => change((x) => setFilterChannels(x, i, null))}
             onToggle={(t) => change(() => t.next)}
             onRemoveUnknown={(tok) => change((x) => removeChannelToken(x, i, tok))}
           >
@@ -632,13 +711,4 @@ function FilterRow(
       )}
     </>
   );
-}
-
-/** Channels back to "all": the key is dropped. */
-function setAll(x: PresetValue, i: number) {
-  return x.filters.map((f, j) => {
-    if (j !== i) return f;
-    const { channels: _drop, ...rest } = f;
-    return rest;
-  });
 }

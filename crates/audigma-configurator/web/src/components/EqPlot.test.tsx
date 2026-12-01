@@ -109,6 +109,7 @@ describe("BandHandles", () => {
           disabled={false}
           addRefusal={null}
           onSelect={() => {}}
+          onOpen={() => {}}
           onClear={() => {}}
           onAdd={() => {}}
           onStepQ={() => {}}
@@ -148,6 +149,7 @@ describe("BandHandles", () => {
           disabled={false}
           addRefusal="at most 32 filters per preset"
           onSelect={() => {}}
+          onOpen={() => {}}
           onClear={() => {}}
           onAdd={() => {}}
           onStepQ={() => {}}

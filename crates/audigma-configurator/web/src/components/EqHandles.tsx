@@ -7,7 +7,6 @@ import {
   handleLabel,
   handlePoint,
   isClick,
-  isTypingTarget,
   type StepSize,
   stepSize,
   stepValue,
@@ -64,12 +63,13 @@ export function useBandEdits(
     replace({ index: i, values: merged });
     const id = ++seq.current;
     done.current = false;
-    return send(i, merged, `eq.presets.${name}.filters[${i}].band`).then(() => {
-      if (id !== seq.current) return;
+    return send(i, merged, `eq.presets.${name}.filters[${i}].band`).then((ok) => {
+      if (id !== seq.current) return ok;
       done.current = true;
       // `edit` sets the new draft before it resolves, so the draft now shows the band (or the
       // refusal left it as it was); keeping the override longer could hide a later table edit.
       if (activeRef.current === null) replace(null);
+      return ok;
     });
   };
 
@@ -132,6 +132,8 @@ export interface BandHandlesProps {
   /** Why a double-click on the empty plot adds nothing; null = it adds a band. */
   addRefusal: string | null;
   onSelect: (i: number) => void;
+  /** A click (press and release in place) or right-click on handle `i`. */
+  onOpen: (i: number) => void;
   /** A click on the empty plot. */
   onClear: () => void;
   /** A double-click on the empty plot, at this frequency and gain. */
@@ -158,6 +160,16 @@ function plotPoint(el: SVGElement, e: { clientX: number; clientY: number }) {
   if (svg === null) return null;
   const r = svg.getBoundingClientRect();
   return { x: e.clientX - r.left - MARGIN.left, y: e.clientY - r.top - MARGIN.top };
+}
+
+/** `h` as drawn: with the freq and gain written for it but not yet rendered. */
+export function drawn(h: BandHandle, override: HandleOverride | null): BandHandle {
+  if (override === null || override.index !== h.index) return h;
+  return {
+    ...h,
+    freq: override.values.freq_hz ?? h.freq,
+    db: override.values.gain_db ?? h.db,
+  };
 }
 
 /** Round marker with the band number; hollow when the server left the filter out of the curve. */
@@ -213,11 +225,7 @@ function Marker(p: { h: BandHandle; x: number; y: number; ring: boolean }) {
 export function BandHandles(p: BandHandlesProps) {
   const { scales: s } = p;
   const press = useRef<Press | null>(null);
-  const shown = p.handles.map((h) => {
-    const o = p.override;
-    if (o === null || o.index !== h.index) return h;
-    return { ...h, freq: o.values.freq_hz ?? h.freq, db: o.values.gain_db ?? h.db };
-  });
+  const shown = p.handles.map((h) => drawn(h, p.override));
 
   const root = useRef<SVGGElement>(null);
   const accum = useRef(0);
@@ -252,8 +260,9 @@ export function BandHandles(p: BandHandlesProps) {
   const down = (e: PointerEvent<SVGGElement>, h: BandHandle) => {
     if (p.disabled || e.button !== 0 || press.current !== null) return;
     e.preventDefault();
-    const focus = document.activeElement;
-    if (isTypingTarget(focus) && focus instanceof HTMLElement) focus.blur();
+    // The press's own focus move is prevented (no text selection); focusing the handle instead
+    // commits a field being typed in (its blur) and puts the keyboard on the band.
+    e.currentTarget.focus({ preventScroll: true });
     p.onSelect(h.index);
     const pt = plotPoint(e.currentTarget, e);
     if (pt === null) return;
@@ -280,7 +289,7 @@ export function BandHandles(p: BandHandlesProps) {
     if (pt === null) return;
     p.onDrag(h.index, dragValues(pt, d, h.gain, s));
   };
-  const end = (e: PointerEvent<SVGGElement>) => {
+  const end = (e: PointerEvent<SVGGElement>, index: number) => {
     const d = press.current;
     if (d === null || d.pointerId !== e.pointerId) return;
     press.current = null;
@@ -288,6 +297,7 @@ export function BandHandles(p: BandHandlesProps) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     p.onDragEnd();
+    if (e.type === "pointerup" && !d.moved) p.onOpen(index);
   };
 
   const top = shown.find((h) => h.index === p.selected);
@@ -302,6 +312,7 @@ export function BandHandles(p: BandHandlesProps) {
         height={s.height}
         fill="transparent"
         style={{ cursor: p.addRefusal !== null && !p.disabled ? "not-allowed" : undefined }}
+        onMouseDown={(e) => e.preventDefault()}
         onClick={() => !p.disabled && p.onClear()}
         onDoubleClick={addAt}
       >
@@ -328,12 +339,13 @@ export function BandHandles(p: BandHandlesProps) {
               if (p.disabled) return;
               e.preventDefault();
               p.onSelect(h.index);
+              p.onOpen(h.index);
             }}
             onPointerDown={(e) => down(e, h)}
             onPointerMove={(e) => move(e, h)}
-            onPointerUp={end}
-            onPointerCancel={end}
-            onLostPointerCapture={end}
+            onPointerUp={(e) => end(e, h.index)}
+            onPointerCancel={(e) => end(e, h.index)}
+            onLostPointerCapture={(e) => end(e, h.index)}
           >
             <circle cx={c.x} cy={c.y} r={HIT_R} fill="transparent" />
             <Marker h={h} x={c.x} y={c.y} ring={false} />

@@ -164,6 +164,8 @@ export function StepperInput(p: {
           onKeyDown={(e) => {
             if (e.key === "Enter") commit();
             else if (e.key === "Escape") {
+              // Cancelling typed text is this Escape's whole job; a popover around it stays open.
+              if (text !== null) e.stopPropagation();
               setText(null);
               setError(null);
             } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
