@@ -607,7 +607,9 @@ fn file_stem(file_name: &str) -> &str {
 }
 
 /// The file stem without a trailing `ParametricEQ` or `Filters` word (AutoEQ and squig.link
-/// naming); empty when the stem is only that word.
+/// naming); empty when the stem is only that word. The word counts when it follows a space,
+/// `_` or `-`, or in CamelCase names when it starts with an uppercase letter right after an
+/// ASCII lowercase letter or digit (`HD650ParametricEQ`, but not `myfilters`).
 fn stem_without_suffix_word(file_name: &str) -> &str {
     let stem = file_stem(file_name);
     for word in ["ParametricEQ", "Filters"] {
@@ -618,7 +620,10 @@ fn stem_without_suffix_word(file_name: &str) -> &str {
             continue;
         };
         let head = &stem[..cut];
-        if tail.eq_ignore_ascii_case(word) && (head.is_empty() || head.ends_with([' ', '_', '-'])) {
+        let separated = head.is_empty() || head.ends_with([' ', '_', '-']);
+        let camel_case = tail.starts_with(|c: char| c.is_ascii_uppercase())
+            && head.ends_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit());
+        if tail.eq_ignore_ascii_case(word) && (separated || camel_case) {
             return head.trim().trim_end_matches(['_', '-']).trim();
         }
     }
@@ -626,7 +631,7 @@ fn stem_without_suffix_word(file_name: &str) -> &str {
 }
 
 /// Description suggested by a file name: the file stem without a trailing `ParametricEQ` or
-/// `Filters` word; the whole stem when nothing else is left.
+/// `Filters` word (also in CamelCase names); the whole stem when nothing else is left.
 pub fn suggested_description(file_name: &str) -> String {
     let stripped = stem_without_suffix_word(file_name);
     if stripped.is_empty() {
@@ -1209,6 +1214,18 @@ mod tests {
             ("noext", "noext", "noext"),
             ("ParametricEQ.txt", "ParametricEQ", "preset"),
             ("Off.txt", "Off", "preset"),
+            (
+                "MoondropVariationsFilters.txt",
+                "MoondropVariations",
+                "moondropvariations",
+            ),
+            ("HD650ParametricEQ.txt", "HD650", "hd650"),
+            ("myfilters.txt", "myfilters", "myfilters"),
+            (
+                "MoondropVariationsfilters.txt",
+                "MoondropVariationsfilters",
+                "moondropvariationsfilters",
+            ),
         ];
         for (file, description, name) in cases {
             assert_eq!(suggested_description(file), description, "{file}");

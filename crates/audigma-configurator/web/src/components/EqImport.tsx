@@ -263,7 +263,9 @@ function Review(p: {
       </p>
       {preamp !== null && (
         <p>
-          Preamp in the file: {preamp}. Dropped: audigma sets its own preamp so the EQ never clips.
+          Preamp in the file: {preamp}.
+          <br />
+          Dropped: audigma sets its own preamp so the EQ never clips.
         </p>
       )}
       {p.result.notes.length > 0 && (
