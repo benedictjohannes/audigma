@@ -70,7 +70,7 @@ channels = ["FL"]       # optional, default every channel
   - A rename also renames the slots that name the preset, in one change. A preset in a slot cannot be deleted.
   - Numbers step with buttons, the arrow keys or the mouse wheel: frequency and $Q$ in fractions of an octave, gain in 0.1 dB; Alt makes the step finer, Shift coarser.
   - Two plots show the analog prototype magnitude (§3) without the preamp: the selected preset on its own, and the slots as selected now (primary dashed, overlay dotted, the combined chain solid), per channel or for all. Each shows its auto-preamp (§5), computed at 384 kHz, so it does not change with the source; the daemon's value can differ slightly at lower running rates. A filter the configuration would refuse is left out of the curves and marked.
-  - With `--live`, edits are applied like the other keys, about 200 ms after the last change.
+  - With `--live`, edits are applied like the other keys, about 200 ms after a change; while edits keep coming (quick steps, a drag), about every 200 ms.
 - **Reporting:**
   - `config explain` prints the running rate, the presets that run, the peak gain, the auto-preamp, and a warning per clamped filter (§4) naming its key. JSON output has an `eq` object, `null` when there is no chain.
   - `status` and the `eq_apply` event are in [Telemetry.md](../Telemetry.md).
