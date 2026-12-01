@@ -8,6 +8,9 @@
     "eq_current": {
       "$ref": "#/$defs/EqCurrentResponse"
     },
+    "eq_import": {
+      "$ref": "#/$defs/EqImportResponse"
+    },
     "eq_preset_response": {
       "$ref": "#/$defs/EqPresetResponse"
     },
@@ -67,6 +70,7 @@
     "live_applied",
     "eq_preset_response",
     "eq_current",
+    "eq_import",
     "error"
   ],
   "$defs": {
@@ -268,6 +272,68 @@
       "required": [
         "error",
         "path"
+      ]
+    },
+    "ApoLineError": {
+      "type": "object",
+      "properties": {
+        "line": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "line",
+        "message"
+      ]
+    },
+    "ApoLineNote": {
+      "type": "object",
+      "properties": {
+        "line": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "line",
+        "message"
+      ]
+    },
+    "ApoPreamp": {
+      "type": "object",
+      "properties": {
+        "channels": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "gain_db": {
+          "type": "number",
+          "format": "double"
+        },
+        "line": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "line",
+        "gain_db",
+        "channels"
       ]
     },
     "ApplyReportView": {
@@ -1038,6 +1104,130 @@
         "primary",
         "overlay",
         "combined"
+      ]
+    },
+    "EqFilterConfig": {
+      "type": "object",
+      "properties": {
+        "channels": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "freq_hz": {
+          "type": "number",
+          "format": "double"
+        },
+        "gain_db": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "q": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "type": {
+          "$ref": "#/$defs/EqFilterType"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "freq_hz",
+        "gain_db",
+        "q",
+        "channels"
+      ]
+    },
+    "EqFilterType": {
+      "type": "string",
+      "enum": [
+        "peaking",
+        "low-shelf",
+        "high-shelf",
+        "low-pass",
+        "high-pass",
+        "notch",
+        "all-pass"
+      ]
+    },
+    "EqImportResponse": {
+      "type": "object",
+      "properties": {
+        "errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ApoLineError"
+          }
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ApoLineNote"
+          }
+        },
+        "preamps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ApoPreamp"
+          }
+        },
+        "preset": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EqPreset"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "preset",
+        "name",
+        "preamps",
+        "notes",
+        "errors"
+      ]
+    },
+    "EqPreset": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filters": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/EqFilterConfig"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "description",
+        "filters"
       ]
     },
     "EqPresetResponse": {

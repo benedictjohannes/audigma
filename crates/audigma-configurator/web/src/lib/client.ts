@@ -4,6 +4,8 @@ import type {
   DraftEdit,
   DraftView,
   EqCurrentResponse,
+  EqImportRequest,
+  EqImportResponse,
   EqPresetResponse,
   GuidedResponse,
   GuidedState,
@@ -61,6 +63,7 @@ export const api = {
   edit: (e: DraftEdit) => call<DraftView>("PUT", "/api/draft", e),
   setUseCase: (use_case: UseCase | null) => call<DraftView>("PUT", "/api/draft", { use_case }),
   eqCurrent: () => call<EqCurrentResponse>("GET", "/api/eq/current"),
+  eqImport: (r: EqImportRequest) => call<EqImportResponse>("POST", "/api/eq/import", r),
   eqPresetResponse: (name: string) =>
     call<EqPresetResponse>("GET", `/api/eq/presets/${encodeURIComponent(name)}/response`),
   meta: () => call<MetaBundle>("GET", "/api/meta"),

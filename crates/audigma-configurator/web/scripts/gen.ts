@@ -48,6 +48,12 @@ const banner =
 // Each root is compiled on its own, so a type several roots use (`UseCase`, `ConfigValue`) is
 // emitted once per root. Keep the first declaration of each name; a second one with other text
 // would be a real conflict between the schemas.
+//
+// The settings schema is read in deserialize mode and the responses in serialize mode, so a type
+// both use (`EqPreset`) differs only in which properties are optional: a defaulted or `Option`
+// property is optional when read, always present when written. The first declaration (the
+// looser one) is kept, and only that difference is tolerated.
+const withoutOptional = (chunk: string) => chunk.replace(/^(\w+)\?:/gm, "$1:").trim();
 const seen = new Map<string, string>();
 function dedupe(source: string): string {
   const lines = source.split("\n");
@@ -64,7 +70,7 @@ function dedupe(source: string): string {
     if (prev === undefined) {
       seen.set(name, chunk);
       out += `\n${chunk}`;
-    } else if (prev.trim() !== chunk.trim()) {
+    } else if (withoutOptional(prev) !== withoutOptional(chunk)) {
       throw new Error(`type ${name} is generated differently by two schemas`);
     }
   });

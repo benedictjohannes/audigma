@@ -239,6 +239,7 @@ export type CommentLevel = ("none" | "brief" | "full")
 
 export interface ApiRequests {
 draft_edit: DraftEdit
+eq_import: EqImportRequest
 guided_answer: GuidedAnswer
 live_auto: AutoRequest
 live_resolve: ResolveRequest
@@ -251,6 +252,10 @@ set?: {
 }
 unset?: string[]
 use_case?: (UseCase | null)
+}
+export interface EqImportRequest {
+file_name?: (string | null)
+text: string
 }
 export interface GuidedAnswer {
 key: string
@@ -340,6 +345,7 @@ export type JobKind = ("validate" | "discover")
 export interface ApiResponses {
 draft: DraftView
 eq_current: EqCurrentResponse
+eq_import: EqImportResponse
 eq_preset_response: EqPresetResponse
 error: ApiError
 guided: GuidedResponse
@@ -485,6 +491,26 @@ position: string
 export interface EqSlotPart {
 preset: string
 response: EqResponse
+}
+export interface EqImportResponse {
+errors: ApoLineError[]
+name: (string | null)
+notes: ApoLineNote[]
+preamps: ApoPreamp[]
+preset: (EqPreset | null)
+}
+export interface ApoLineError {
+line: number
+message: string
+}
+export interface ApoLineNote {
+line: number
+message: string
+}
+export interface ApoPreamp {
+channels: (string[] | null)
+gain_db: number
+line: number
 }
 export interface EqPresetResponse {
 freqs_hz: number[]

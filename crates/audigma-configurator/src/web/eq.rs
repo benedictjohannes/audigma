@@ -12,7 +12,9 @@ use audigma_dsp::{
 };
 use audigma_settings::{EqConfig, EqPreset};
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+use crate::apo::{self, ApoLineError, ApoLineNote, ApoPreamp};
 
 /// Points of the shared plot grid, log-spaced from `EQ_GRID_MIN_HZ` to `EQ_GRID_MAX_HZ` inclusive.
 pub const EQ_GRID_POINTS: usize = 512;
@@ -223,6 +225,58 @@ pub fn current_response(config: &EqConfig, positions: &[String]) -> EqCurrentRes
         primary: primary_part,
         overlay: overlay_part,
         combined,
+    }
+}
+
+/// What `POST /api/eq/import` takes.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EqImportRequest {
+    /// The APO config text (`docs/processing/ParametricEq.md §9`).
+    pub text: String,
+    /// The file's name when the text came from a file: the source of the suggested name and
+    /// description. Absent for pasted text.
+    #[serde(default)]
+    pub file_name: Option<String>,
+}
+
+/// What `POST /api/eq/import` returns. A parse failure is data: the status is still 200.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct EqImportResponse {
+    /// The parsed preset, `None` when `errors` is not empty. Its `description` is the one
+    /// suggested by the file name, `None` for pasted text.
+    pub preset: Option<EqPreset>,
+    /// Suggested preset name from the file name, `None` for pasted text.
+    pub name: Option<String>,
+    /// Every `Preamp:` line of the file (dropped by the import; audigma's auto-preamp
+    /// replaces it). Empty when `errors` is not empty.
+    pub preamps: Vec<ApoPreamp>,
+    /// Things that were accepted but changed or skipped. Empty when `errors` is not empty.
+    pub notes: Vec<ApoLineNote>,
+    /// Every line that cannot be imported, in file order. Empty on success.
+    pub errors: Vec<ApoLineError>,
+}
+
+/// Parses `req.text` against the draft's channel `positions`.
+pub fn import(req: &EqImportRequest, positions: &[String]) -> EqImportResponse {
+    match apo::parse(&req.text, positions) {
+        Ok(mut imported) => {
+            imported.preset.description = req.file_name.as_deref().map(apo::suggested_description);
+            EqImportResponse {
+                preset: Some(imported.preset),
+                name: req.file_name.as_deref().map(apo::suggested_name),
+                preamps: imported.preamps,
+                notes: imported.notes,
+                errors: Vec::new(),
+            }
+        }
+        Err(errors) => EqImportResponse {
+            preset: None,
+            name: None,
+            preamps: Vec::new(),
+            notes: Vec::new(),
+            errors,
+        },
     }
 }
 

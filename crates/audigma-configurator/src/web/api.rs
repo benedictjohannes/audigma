@@ -27,7 +27,7 @@ use audigma_settings::Settings;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::eq::{self, EqCurrentResponse, EqPresetResponse};
+use super::eq::{self, EqCurrentResponse, EqImportRequest, EqImportResponse, EqPresetResponse};
 use super::http::{Request, Response};
 use super::jobs::{self, Job, JobKind};
 use super::live::{
@@ -168,6 +168,7 @@ pub struct ApiRequests {
     pub load: LoadRequest,
     pub live_resolve: ResolveRequest,
     pub live_auto: AutoRequest,
+    pub eq_import: EqImportRequest,
 }
 
 /// Every response body the API gives, plus the benchmark event stream: the source of
@@ -189,6 +190,7 @@ pub struct ApiResponses {
     pub live_applied: LiveApplied,
     pub eq_preset_response: EqPresetResponse,
     pub eq_current: EqCurrentResponse,
+    pub eq_import: EqImportResponse,
     pub error: ApiError,
 }
 
@@ -279,6 +281,7 @@ fn route(sh: &Arc<Shared>, req: &Request) -> Response {
         }),
         ("GET", ["api", "eq", "current"]) => eq_current(sh),
         ("GET", ["api", "eq", "presets", name, "response"]) => eq_preset_response(sh, name),
+        ("POST", ["api", "eq", "import"]) => eq_import(sh, req),
         ("GET", ["api", "guided", "state"]) => ok(&sh.session().guided_state()),
         ("POST", ["api", "guided", "start"]) => guided_start(sh),
         ("POST", ["api", "guided", "answer"]) => guided_answer(sh, req),
@@ -332,6 +335,7 @@ fn is_known(path: &str) -> bool {
     ) || p.starts_with("/api/probe/")
         || p.starts_with("/api/benchmark/")
         || p == "/api/eq/current"
+        || p == "/api/eq/import"
         || p.starts_with("/api/eq/presets/")
 }
 
@@ -340,12 +344,25 @@ fn is_known(path: &str) -> bool {
 fn eq_inputs(sh: &Shared) -> (audigma_settings::EqConfig, Vec<String>) {
     let s = sh.session();
     let settings = s.draft.settings();
-    let positions = settings
+    (settings.eq_config().clone(), resolved_positions(settings))
+}
+
+fn resolved_positions(settings: &Settings) -> Vec<String> {
+    settings
         .input
         .clone()
         .unwrap_or_default()
-        .resolved_channel_positions();
-    (settings.eq_config().clone(), positions)
+        .resolved_channel_positions()
+}
+
+/// Parses APO text against the draft's channel positions; the draft is not changed.
+fn eq_import(sh: &Shared, req: &Request) -> Response {
+    let body: EqImportRequest = match parse_required(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let positions = resolved_positions(sh.session().draft.settings());
+    ok(&eq::import(&body, &positions))
 }
 
 fn eq_current(sh: &Shared) -> Response {

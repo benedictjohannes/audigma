@@ -5,6 +5,9 @@
     "draft_edit": {
       "$ref": "#/$defs/DraftEdit"
     },
+    "eq_import": {
+      "$ref": "#/$defs/EqImportRequest"
+    },
     "guided_answer": {
       "$ref": "#/$defs/GuidedAnswer"
     },
@@ -27,7 +30,8 @@
     "save",
     "load",
     "live_resolve",
-    "live_auto"
+    "live_auto",
+    "eq_import"
   ],
   "$defs": {
     "AutoRequest": {
@@ -122,6 +126,25 @@
         }
       },
       "additionalProperties": false
+    },
+    "EqImportRequest": {
+      "type": "object",
+      "properties": {
+        "file_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "text"
+      ]
     },
     "GuidedAnswer": {
       "type": "object",

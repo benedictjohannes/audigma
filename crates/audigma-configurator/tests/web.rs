@@ -1241,3 +1241,113 @@ fn eq_empty_preset_table_is_accepted_and_flat() {
         );
     }
 }
+
+const AUTOEQ_TEXT: &str = "Preamp: -6.2 dB\n\
+    Filter 1: ON LSC Fc 105 Hz Gain 4.5 dB Q 0.70\n\
+    Filter 2: ON PK Fc 1000 Hz Gain -2.0 dB Q 1.41\n";
+
+#[test]
+fn eq_import_of_a_file_suggests_name_and_description() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let before = t.get("/api/draft").json();
+    let r = t.post(
+        "/api/eq/import",
+        json!({ "text": AUTOEQ_TEXT, "file_name": "Sennheiser HD 650 ParametricEQ.txt" }),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = r.json();
+    assert_eq!(r["name"], "sennheiser-hd-650");
+    assert_eq!(r["preset"]["description"], "Sennheiser HD 650");
+    assert_eq!(r["preset"]["filters"].as_array().unwrap().len(), 2);
+    assert_eq!(r["preamps"].as_array().unwrap().len(), 1);
+    assert_eq!(r["errors"], json!([]));
+    assert_eq!(t.get("/api/draft").json(), before);
+}
+
+#[test]
+fn eq_import_of_pasted_text_suggests_no_name() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let r = t.post("/api/eq/import", json!({ "text": AUTOEQ_TEXT }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = r.json();
+    assert!(r["name"].is_null());
+    assert!(r["preset"]["description"].is_null());
+    assert_eq!(r["preset"]["filters"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn eq_import_reports_every_bad_line() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let text = "Preamp: -3 dB\nInclude: other.txt\nChannel: SL\n";
+    let r = t.post("/api/eq/import", json!({ "text": text }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = r.json();
+    assert!(r["preset"].is_null() && r["name"].is_null());
+    assert_eq!(r["preamps"], json!([]));
+    assert_eq!(r["notes"], json!([]));
+    let lines: Vec<u64> = r["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [2, 3], "{r}");
+}
+
+#[test]
+fn eq_import_refuses_other_methods_and_bad_json() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    assert_eq!(t.get("/api/eq/import").status, 405);
+    assert_eq!(t.call("POST", "/api/eq/import", "{").status, 400);
+}
+
+#[test]
+fn eq_import_uses_the_draft_channel_positions() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let text = "Channel: SL\nFilter: ON PK Fc 1000 Hz Gain -2.0 dB Q 1.41\n";
+    let r = t.post("/api/eq/import", json!({ "text": text }));
+    assert!(
+        !r.json()["errors"].as_array().unwrap().is_empty(),
+        "{}",
+        r.body
+    );
+    let r = t.put_draft(json!({
+        "set": { "input.channel_positions": ["FL", "FR", "SL", "SR"] }
+    }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = t.post("/api/eq/import", json!({ "text": text }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = r.json();
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(r["preset"]["filters"][0]["channels"], json!(["SL"]));
+}
+
+#[test]
+fn eq_setting_an_existing_preset_replaces_it_and_keeps_the_slots() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let r = t.put_draft(json!({ "set": { "eq.presets.a": {
+        "description": "old",
+        "filters": [{ "type": "peaking", "freq_hz": 1000.0, "gain_db": 6.0, "q": 1.0 }],
+    } } }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        t.get("/api/draft").json()["values"]["eq"]["presets"]["a"]["description"],
+        "old"
+    );
+    let new =
+        json!({ "filters": [{ "type": "peaking", "freq_hz": 500.0, "gain_db": -3.0, "q": 2.0 }] });
+    let r = t.put_draft(json!({ "set": { "eq.presets.a": new } }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let d = t.get("/api/draft").json();
+    assert_eq!(d["values"]["eq"]["primary"], "a");
+    let a = &d["values"]["eq"]["presets"]["a"];
+    assert_eq!(a["filters"][0]["freq_hz"], 500.0);
+    assert!(a["description"].is_null(), "{a}");
+    assert_eq!(d["issues"], json!([]));
+}

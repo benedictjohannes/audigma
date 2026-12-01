@@ -5,6 +5,8 @@
 
 use audigma_dsp::{EQ_MAX_FILTERS_PER_PRESET, EQ_Q_MAX, EqFilterType};
 use audigma_settings::{EQ_SLOT_OFF, EqFilterConfig, EqPreset};
+use schemars::JsonSchema;
+use serde::Serialize;
 
 /// A parsed APO file.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,7 +20,7 @@ pub struct ApoImport {
 }
 
 /// One `Preamp:` line.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct ApoPreamp {
     /// 1-based line number.
     pub line: usize,
@@ -28,7 +30,7 @@ pub struct ApoPreamp {
 }
 
 /// Something accepted but changed or skipped.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct ApoLineNote {
     /// 1-based line number.
     pub line: usize,
@@ -36,7 +38,7 @@ pub struct ApoLineNote {
 }
 
 /// A line that cannot be imported.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct ApoLineError {
     /// 1-based line number.
     pub line: usize,
