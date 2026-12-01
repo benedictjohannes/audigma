@@ -68,6 +68,7 @@ channels = ["FL"]       # optional, default every channel
   - `convert` and `play` read the slots, and `--eq PRESET|off` / `--eq-overlay PRESET|off` override them. Both commands check the names before any file or device is opened.
   - `audigma configure web` picks the slots the same way, in its form and on its EQ page (see *Editing*).
 - **Editing.** The EQ page of `audigma configure web` edits presets: it creates, duplicates, renames and deletes them, and edits each filter's type, frequency, gain, $Q$ and channels.
+  - The page's address names the selected preset (`#/eq/<name>`), so a reload keeps it; without a name, or with one that no longer exists, the page selects the primary's preset, then the overlay's, then the first.
   - The preset's name and description show as text; their pencil buttons edit them, Enter or the check button saves, Escape or the cross cancels. A rename also renames the slots that name the preset, in one change. A preset in a slot cannot be deleted.
   - *Import…* creates a preset from an Equalizer APO / AutoEQ file, uploaded, dropped or pasted (§9). The dialog lists the lines it cannot import, or shows the filter count, the dropped preamp and the notes, with an editable name and description. A name that exists is offered as a replace: the preset takes the new filters and description and stays in its slots.
   - Numbers step with buttons, the arrow keys or the mouse wheel: frequency and $Q$ in fractions of an octave, gain in 0.1 dB; Alt makes the step finer, Shift coarser.
