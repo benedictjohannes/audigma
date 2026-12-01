@@ -35,8 +35,11 @@ import {
   handleLabel,
   handlePoint,
   hasGain,
+  importedPreset,
+  importTarget,
   isClick,
   isTypingTarget,
+  lineText,
   nudge,
   type PresetValue,
   parseNumberText,
@@ -44,6 +47,7 @@ import {
   popoverPlacement,
   positionColor,
   positionsOf,
+  preampNote,
   preampText,
   presetCurves,
   presetNameProblem,
@@ -1465,5 +1469,61 @@ describe("withValues", () => {
     });
     expect(r?.field).toBe("freq_hz");
     expect(r?.value).toBe(stepValue("freq_hz", 1100, 1, "normal"));
+  });
+});
+
+describe("import helpers", () => {
+  test("importedPreset drops null keys and keeps set ones", () => {
+    const v = importedPreset(
+      {
+        filters: [
+          { type: "peaking", freq_hz: 100, gain_db: -2, q: 1.5, channels: ["FL"] },
+          { type: "low-pass", freq_hz: 5000, gain_db: null, q: null, channels: null },
+          { type: "high-pass", freq_hz: 20 },
+        ],
+      },
+      "",
+    );
+    expect(v.filters).toEqual([
+      { type: "peaking", freq_hz: 100, gain_db: -2, q: 1.5, channels: ["FL"] },
+      { type: "low-pass", freq_hz: 5000 },
+      { type: "high-pass", freq_hz: 20 },
+    ]);
+  });
+  test("importedPreset keeps a zero gain", () => {
+    const v = importedPreset({ filters: [{ type: "peaking", freq_hz: 1, gain_db: 0 }] }, "");
+    expect(v.filters[0]).toEqual({ type: "peaking", freq_hz: 1, gain_db: 0 });
+  });
+  test("importedPreset description: newlines become spaces, trimmed, empty is null", () => {
+    expect(importedPreset({ filters: [] }, "  a\nb\r\nc ").description).toBe("a b c");
+    expect(importedPreset({ filters: [] }, "").description).toBeNull();
+    expect(importedPreset({ filters: [] }, " \n ").description).toBeNull();
+  });
+  test("importTarget", () => {
+    expect(importTarget("hd600", ["a"])).toEqual({ problem: null, replace: false });
+    expect(importTarget("a", ["a", "b"])).toEqual({ problem: null, replace: true });
+    expect(importTarget("off", ["off"])).toEqual({ problem: "“off” is reserved.", replace: false });
+    expect(importTarget("a b", ["a b"]).replace).toBe(false);
+    expect(importTarget("a b", []).problem).not.toBeNull();
+    expect(importTarget("x".repeat(33), []).problem).toBe("At most 32 characters.");
+    expect(importTarget("", [])).toEqual({ problem: "Enter a name.", replace: false });
+  });
+  test("preampNote", () => {
+    expect(preampNote([])).toBeNull();
+    expect(preampNote([{ line: 1, gain_db: -6.1, channels: null }])).toBe("\u22126.1 dB");
+    expect(
+      preampNote([
+        { line: 1, gain_db: -3.3, channels: ["FL"] },
+        { line: 2, gain_db: -2.75, channels: ["FR"] },
+      ]),
+    ).toBe("\u22123.3 dB on FL, \u22122.75 dB on FR");
+    expect(preampNote([{ line: 1, gain_db: 2, channels: null }])).toBe("2 dB");
+    expect(preampNote([{ line: 1, gain_db: 0, channels: null }])).toBe("0 dB");
+    expect(preampNote([{ line: 1, gain_db: -0, channels: null }])).toBe("0 dB");
+  });
+  test("lineText", () => {
+    expect(lineText({ line: 3, message: '"Include" is not supported' })).toBe(
+      'Line 3: "Include" is not supported',
+    );
   });
 });

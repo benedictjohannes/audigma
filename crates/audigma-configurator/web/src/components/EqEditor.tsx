@@ -1,4 +1,4 @@
-import { Plus, X } from "lucide-react";
+import { FileUp, Plus, X } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { Issue } from "../generated/types";
 import type { Values } from "../lib/catalog";
@@ -45,6 +45,7 @@ import {
   uniqueName,
 } from "../lib/eq";
 import { BandHandles, drawn, useBandEdits } from "./EqHandles";
+import { ImportDialog } from "./EqImport";
 import { ChannelViewToggle, EqPlot, Legend, useLatest } from "./EqPlot";
 import { BandPopover } from "./EqPopover";
 import { ChannelToggles, StepperInput } from "./EqWidgets";
@@ -96,6 +97,7 @@ function Chip(p: {
 export function PresetChips(p: EditorProps) {
   const names = presetNames(p.set);
   const [primary, overlay] = slotChips(p.set, p.selected);
+  const [importing, setImporting] = useState(false);
   const add = () => {
     let made = "";
     void p.queue
@@ -145,6 +147,21 @@ export function PresetChips(p: EditorProps) {
       <Chip onClick={add}>
         <Plus size={14} aria-hidden /> Add
       </Chip>
+      <Chip
+        disabled={p.locked}
+        title="Import an Equalizer APO / AutoEQ file"
+        onClick={() => setImporting(true)}
+      >
+        <FileUp size={14} aria-hidden /> Import…
+      </Chip>
+      {importing && (
+        <ImportDialog
+          set={p.set}
+          queue={p.queue}
+          select={p.select}
+          onClose={() => setImporting(false)}
+        />
+      )}
     </div>
   );
 }

@@ -1,4 +1,10 @@
-import type { ConfigValue, EqCurrentResponse, EqResponse } from "../generated/types";
+import type {
+  ApoPreamp,
+  ConfigValue,
+  EqCurrentResponse,
+  EqPreset,
+  EqResponse,
+} from "../generated/types";
 import type { Values } from "./catalog";
 
 /** Okabe-Ito, by position order in input.channel_positions; cycles past six. */
@@ -394,6 +400,46 @@ export function presetTable(p: PresetValue): ConfigValue {
   if (p.description !== null && p.description !== "") out.description = p.description;
   out.filters = p.filters;
   return out;
+}
+
+/** An imported preset as stored: only the keys that are set; description on one line, "" is null. */
+export function importedPreset(preset: EqPreset, description: string): PresetValue {
+  const filters = (preset.filters ?? []).map((f): FilterValue => {
+    const out: FilterValue = { type: f.type, freq_hz: f.freq_hz };
+    if (f.gain_db !== null && f.gain_db !== undefined) out.gain_db = f.gain_db;
+    if (f.q !== null && f.q !== undefined) out.q = f.q;
+    if (f.channels !== null && f.channels !== undefined) out.channels = f.channels;
+    return out;
+  });
+  const text = description.replace(/\r\n|\r|\n/g, " ").trim();
+  return { description: text === "" ? null : text, filters };
+}
+
+/** The name check for an import (syntax, length, `off`) and whether it replaces an existing preset. */
+export function importTarget(
+  name: string,
+  taken: readonly string[],
+): { problem: string | null; replace: boolean } {
+  const problem = presetNameProblem(name, []);
+  return { problem, replace: problem === null && taken.includes(name) };
+}
+
+/** The preamp lines of an import as one phrase ("\u22126.1 dB"), or null when there are none. */
+export function preampNote(preamps: readonly ApoPreamp[]): string | null {
+  if (preamps.length === 0) return null;
+  return preamps
+    .map((a) => {
+      const mag = Number(Math.abs(a.gain_db).toFixed(2));
+      const value = mag === 0 || a.gain_db > 0 ? `${mag}` : `\u2212${mag}`;
+      const on = a.channels !== null && a.channels.length > 0 ? ` on ${a.channels.join("+")}` : "";
+      return `${value} dB${on}`;
+    })
+    .join(", ");
+}
+
+/** "Line 3: message". */
+export function lineText(e: { line: number; message: string }): string {
+  return `Line ${e.line}: ${e.message}`;
 }
 
 /** Whether the type takes `gain_db`. */
