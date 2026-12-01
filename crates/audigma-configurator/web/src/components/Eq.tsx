@@ -45,6 +45,7 @@ export function EqPage(fp: EqPageProps) {
     queue,
     selected,
     select: setChosen,
+    locked: fp.locked !== null,
   };
   const fields = PATHS.flatMap((p) => catalog.field(p) ?? []);
   return (

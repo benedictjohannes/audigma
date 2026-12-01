@@ -1,11 +1,12 @@
 import { Plus, X } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { Issue } from "../generated/types";
 import type { Values } from "../lib/catalog";
 import { api } from "../lib/client";
 import {
   addFilter,
   addFilterRefusal,
+  bandHandles,
   type ChannelView,
   channelLabel,
   channelsView,
@@ -33,10 +34,13 @@ import {
   setDescription,
   setFilterNumber,
   setFilterType,
+  setFilterValues,
+  skippedIndexes,
   slotChips,
   under,
   uniqueName,
 } from "../lib/eq";
+import { BandHandles, useBandDrag } from "./EqHandles";
 import { ChannelViewToggle, EqPlot, Legend, useLatest } from "./EqPlot";
 import { ChannelToggles, StepperInput } from "./EqWidgets";
 import { control } from "./Form";
@@ -50,6 +54,8 @@ export interface EditorProps {
   queue: EditQueue;
   selected: string | null;
   select: (name: string) => void;
+  /** The page is locked: plot handles do not react. */
+  locked: boolean;
 }
 
 const FILTER_ROW = /\.filters\[\d+\]/;
@@ -191,6 +197,15 @@ export function PresetEditor(p: EditorProps & { name: string }) {
   const [primary, overlay] = setAsButtons(set, name);
   const blocker = deleteBlocker(set, name);
   const refused = addFilterRefusal(preset);
+  const [selection, setSelection] = useState<{ band: number; from: "plot" | "table" } | null>(null);
+  const band = selection !== null && selection.band < preset.filters.length ? selection.band : null;
+  const select = (i: number, from: "plot" | "table") =>
+    setSelection((cur) => (cur?.band === i && cur.from === from ? cur : { band: i, from }));
+  const drag = useBandDrag(
+    (i, v, key) => writePreset(queue, name, (x) => setFilterValues(x, i, v), key),
+    preset.filters,
+    name,
+  );
   return (
     <div className="min-w-0 space-y-3 rounded-ant border border-line-soft bg-card p-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -271,7 +286,28 @@ export function PresetEditor(p: EditorProps & { name: string }) {
           freqs={response.full?.freqs_hz ?? []}
           curves={curves}
           height={260}
+          range={drag.frozen ?? undefined}
           ariaLabel={`Frequency response of preset ${name}`}
+          svgOverlay={(s) => (
+            <BandHandles
+              handles={bandHandles(
+                preset,
+                shown,
+                response.positions,
+                skippedIndexes(response.skipped, name),
+              )}
+              filters={preset.filters}
+              scales={s}
+              selected={band}
+              override={drag.override}
+              dragging={drag.active}
+              disabled={p.locked}
+              onSelect={(i) => select(i, "plot")}
+              onDragStart={drag.onDragStart}
+              onDrag={drag.onDrag}
+              onDragEnd={drag.onDragEnd}
+            />
+          )}
         />
         <Legend entries={legend} />
       </div>
@@ -280,6 +316,10 @@ export function PresetEditor(p: EditorProps & { name: string }) {
         preset={preset}
         positions={response.positions}
         skipped={response.skipped}
+        band={band}
+        from={selection?.from ?? "table"}
+        onSelect={select}
+        onRemoved={() => setSelection(null)}
       />
       <Btn
         disabled={refused !== null}
@@ -380,13 +420,23 @@ function TextCommit(p: { label: string; value: string; onCommit: (t: string) => 
 
 // ---- filters --------------------------------------------------------------------------------
 
+/** The selected band, linked between the plot and the table. */
+interface SelectionProps {
+  band: number | null;
+  /** Where the selection came from; a selection from the plot scrolls its row into view. */
+  from: "plot" | "table";
+  onSelect: (i: number, from: "plot" | "table") => void;
+  onRemoved: () => void;
+}
+
 function FilterTable(
-  p: EditorProps & {
-    name: string;
-    preset: PresetValue;
-    positions: string[];
-    skipped: string[];
-  },
+  p: EditorProps &
+    SelectionProps & {
+      name: string;
+      preset: PresetValue;
+      positions: string[];
+      skipped: string[];
+    },
 ) {
   if (p.preset.filters.length === 0) return <p className="text-sm text-muted">No filters.</p>;
   return (
@@ -417,16 +467,23 @@ function FilterTable(
 }
 
 function FilterRow(
-  p: EditorProps & {
-    name: string;
-    preset: PresetValue;
-    positions: string[];
-    skipped: string[];
-    i: number;
-    filter: PresetValue["filters"][number];
-  },
+  p: EditorProps &
+    SelectionProps & {
+      name: string;
+      preset: PresetValue;
+      positions: string[];
+      skipped: string[];
+      i: number;
+      filter: PresetValue["filters"][number];
+    },
 ) {
   const { name, i, queue, preset } = p;
+  const selected = p.band === i;
+  const rowRef = useRef<HTMLTableRowElement>(null);
+  const scroll = selected && p.from === "plot";
+  useEffect(() => {
+    if (scroll) rowRef.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [scroll]);
   const row = `eq.presets.${name}.filters[${i}]`;
   const change = (f: (x: PresetValue) => PresetValue) => void writePreset(queue, name, f);
   const messages = [
@@ -456,8 +513,21 @@ function FilterRow(
   const view = channelsView(preset, i, p.positions);
   return (
     <>
-      <tr className="align-top">
-        <td className="px-1 py-1 text-muted">{i + 1}</td>
+      <tr
+        ref={rowRef}
+        className={`align-top ${selected ? "bg-primary-bg" : ""}`}
+        onFocusCapture={() => p.onSelect(i, "table")}
+      >
+        <td className="px-1 py-1 text-muted">
+          <button
+            type="button"
+            aria-label={`Select filter ${i + 1}`}
+            onClick={() => p.onSelect(i, "table")}
+            className="h-6 min-w-6 rounded-ant px-1 text-muted hover:text-fg"
+          >
+            {i + 1}
+          </button>
+        </td>
         <td className="px-1 py-1">
           <select
             aria-label={`Type of filter ${i + 1}`}
@@ -501,7 +571,10 @@ function FilterRow(
             type="button"
             aria-label={`Remove filter ${i + 1}`}
             title="Remove filter"
-            onClick={() => change((x) => removeFilter(x, i))}
+            onClick={() => {
+              p.onRemoved();
+              change((x) => removeFilter(x, i));
+            }}
             className={`${control} h-7 px-1.5`}
           >
             <X size={14} aria-hidden />

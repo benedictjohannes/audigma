@@ -39,6 +39,7 @@ import {
   isClick,
   isTypingTarget,
   nudge,
+  overrideSettled,
   type PresetValue,
   parseNumberText,
   pickSelection,
@@ -1442,5 +1443,18 @@ describe("handleLabel", () => {
     expect(handleLabel({ type: "peaking", freq_hz: 1000, gain_db: 0 }, 0)).toBe(
       "Band 1: peaking, 1000 Hz, +0 dB",
     );
+  });
+});
+
+describe("overrideSettled", () => {
+  test("matches freq and gain", () => {
+    const f = { type: "peaking", freq_hz: 1000, gain_db: 3 };
+    expect(overrideSettled(f, { freq_hz: 1000, gain_db: 3 })).toBe(true);
+    expect(overrideSettled(f, { freq_hz: 1000, gain_db: 4 })).toBe(false);
+    expect(overrideSettled(f, { freq_hz: 900, gain_db: 3 })).toBe(false);
+  });
+  test("gain ignored when the override has none", () => {
+    expect(overrideSettled({ type: "notch", freq_hz: 50 }, { freq_hz: 50 })).toBe(true);
+    expect(overrideSettled({ type: "notch", freq_hz: 50 }, { freq_hz: 60 })).toBe(false);
   });
 });

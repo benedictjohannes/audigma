@@ -830,6 +830,11 @@ export function dragValues(
   return { freq_hz, gain_db };
 }
 
+/** True when filter `f` shows the values a drag override holds (gain compared only when the override has one). */
+export function overrideSettled(f: FilterValue, o: { freq_hz: number; gain_db?: number }): boolean {
+  return f.freq_hz === o.freq_hz && (o.gain_db === undefined || f.gain_db === o.gain_db);
+}
+
 /** Sets several number fields of filter `i` at once (one write). */
 export function setFilterValues(
   p: PresetValue,

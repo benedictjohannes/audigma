@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import { BandHandles } from "./EqHandles";
 import { ChannelViewToggle, EqPlot, MARGIN, plotScales } from "./EqPlot";
 
 const curve = (magnitudeDb: number[]) => ({
@@ -79,5 +80,53 @@ describe("ChannelViewToggle", () => {
     expect(html).toContain(">All<");
     expect(html).toContain(">L<");
     expect(html).toContain(">R<");
+  });
+});
+
+describe("BandHandles", () => {
+  const handle = (index: number, over: object = {}) => ({
+    index,
+    freq: 1000,
+    db: 3,
+    color: "#abcdef" as string | null,
+    hollow: false,
+    gain: true,
+    ...over,
+  });
+  const render = (selected: number | null) =>
+    renderToStaticMarkup(
+      <svg role="img" aria-label="plot">
+        <BandHandles
+          handles={[handle(0), handle(1, { color: null, hollow: true })]}
+          filters={[
+            { type: "peaking", freq_hz: 1000, gain_db: 3, q: 1 },
+            { type: "notch", freq_hz: 50 },
+          ]}
+          scales={plotScales(500, 100, -12, 12)}
+          selected={selected}
+          override={null}
+          dragging={null}
+          disabled={false}
+          onSelect={() => {}}
+          onDragStart={() => {}}
+          onDrag={() => {}}
+          onDragEnd={() => {}}
+        />
+      </svg>,
+    );
+  test("one labeled button per handle", () => {
+    const html = render(null);
+    expect(html.match(/role="button"/g)?.length).toBe(2);
+    expect(html).toContain('aria-label="Band 1: peaking, 1000 Hz, +3 dB, Q 1"');
+    expect(html).toContain('aria-label="Band 2: notch, 50 Hz"');
+    expect(html).not.toContain("stroke-primary");
+  });
+  test("selected one gets the ring", () => {
+    expect(render(1).match(/stroke-primary/g)?.length).toBe(1);
+  });
+  test("hollow handle has the card fill, filled one the color", () => {
+    const html = render(null);
+    expect(html.match(/fill-card/g)?.length).toBeGreaterThanOrEqual(1);
+    expect(html).toContain('fill="#abcdef"');
   });
 });
