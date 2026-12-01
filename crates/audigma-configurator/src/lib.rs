@@ -5,6 +5,7 @@
 //! re-exports the metadata types so frontends
 //! depend on one crate.
 
+pub mod apo;
 pub mod assist;
 pub mod draft;
 pub mod guided;
