@@ -80,7 +80,7 @@ channels = ["FL"]       # optional, default every channel
 
 ## 3. Filter types and the Q convention
 
-Every type is the RBJ *Audio EQ Cookbook* analog prototype, with $s$ normalised to $\omega_0 = 2\pi f_c$ and $A = 10^{\text{gain\_db}/40}$. $Q$ is the cookbook's $Q$ for **every** type, the shelves included. APO/AutoEQ `LSC`/`HSC` filters carry this $Q$, so they map 1:1. The default $Q = 1/\sqrt{2}$ is the cookbook's shelf slope $S = 1$, and Butterworth for the passes. With $D(s) = s^2 + s/Q + 1$:
+Every type is the RBJ *Audio EQ Cookbook* analog prototype, with $s$ normalised to $\omega_0 = 2\pi f_c$ and $A = 10^{\text{gain\_db}/40}$. $Q$ is the cookbook's $Q$ for **every** type, the shelves included. APO/AutoEQ `LSC`/`HSC` filters with a $Q$ carry this $Q$, so they map 1:1; APO's corner-frequency `LS`/`HS` are converted (§9). The default $Q = 1/\sqrt{2}$ is the cookbook's shelf slope $S = 1$, and Butterworth for the passes. With $D(s) = s^2 + s/Q + 1$:
 
 | Type | $H(s)$ |
 |---|---|
@@ -149,3 +149,38 @@ A section costs about **5.0 ns per sample** on the reference machine (x86-64, `d
 - A full chain of 64 sections therefore costs about 0.32 µs per sample at the running rate, and twice that during a fade.
 - Measured with a full fade at running rates up to 192 kHz, the worst p99.9 block time was 36 % of the tile budget (DSD64 source to DSD512, running at 176.4 kHz). Extrapolated from the per-section cost, a full fade at a 384 kHz running rate adds about 25 % of the tile budget, for about 48 % in total at DSD512.
 - An embedder can budget its own platform from the per-section figure.
+
+## 9. Import from Equalizer APO / AutoEQ
+
+An Equalizer APO configuration text, such as an AutoEQ `ParametricEQ.txt` or a squig.link `Filters.txt` export, can be turned into a preset. The import writes an ordinary inline preset; nothing refers to the file afterwards. The rules follow Equalizer APO's [configuration reference](https://sourceforge.net/p/equalizerapo/wiki/Configuration%20reference/) and, where it is silent (defaults, corner shelves), its filter parser (`filters/BiQuadFilterFactory.cpp`, `BiQuadFilter.cpp`).
+
+- **All or nothing.** Every line that cannot be imported is reported with its line number, and nothing is imported.
+- **Accepted lines:**
+  - blank lines and `#` comments;
+  - `Preamp: <x> dB`: reported with the channels it applied to, and dropped, because the auto-preamp (§5) replaces it;
+  - `Filter[ n]: ON|OFF <type> … Fc <f> Hz [Gain <g> dB] [Q <q> | BW Oct <n>]`, the number `n` optional and not interpreted. An `OFF` filter, and REW's `ON None` placeholder, are skipped with a note;
+  - `Channel: <names>`.
+
+  Every other command (`Include`, `Device`, `GraphicEQ`, `Convolution`, `Copy`, `Delay`, `Stage`, `Eval`, `If`, …) and any other line is rejected. Keywords are case-insensitive. On `Filter` lines a decimal comma is read as a point, and, as in APO, an `Fc` of five or more characters whose fourth-last is a point is read with that point as a thousands separator (`1.000` is 1000 Hz; Room EQ Wizard writes it in some locales).
+- **Types:**
+
+  | APO | Preset type | Without $Q$ |
+  |---|---|---|
+  | `PK`, `PEQ`, `Modal` | `peaking` | rejected |
+  | `LSC`, `HSC` | `low-shelf`, `high-shelf` | slope $S = 0.9$ |
+  | `LS`, `HS` | `low-shelf`, `high-shelf`, converted from a corner frequency | slope $S = 0.9$ |
+  | `LP`, `LPQ`, `HP`, `HPQ` | `low-pass`, `high-pass` | $1/\sqrt2$ |
+  | `NO` | `notch` | 20 (APO's default is 30, above the maximum; a note says so) |
+  | `AP` | `all-pass` | rejected |
+
+  `BP` (APO's band-pass), `IIR` and unknown types are rejected. A `Gain` on a type without gain is dropped with a note, as APO ignores it.
+- **Bandwidth.** `BW Oct n` (peaking, passes, notch, all-pass) becomes $Q = 1 / \big(2\sinh(\tfrac{\ln 2}{2}\,n)\big)$, the analog relation between bandwidth and $Q$.
+- **Shelf slope.** A shelf may give its slope instead of $Q$, in dB per octave right after the type (`LSC 10.8 dB`, `LS 6dB`): $S = \text{slope}/12$. With $A = 10^{g/40}$ the cookbook converts the two as
+  $$Q = \frac{1}{\sqrt{(A + 1/A)(1/S - 1) + 2}}, \qquad S = \frac{1}{(1/Q^2 - 2)/(A + 1/A) + 1}.$$
+  A slope too steep for the gain (no real $Q$) is rejected. A slope together with $Q$ is rejected too, as ambiguous.
+- **Corner-frequency shelves.** APO's `LS`/`HS` without `C` take $f_c$ as a corner frequency (the Behringer DCX2496 convention), while audigma's shelves, like `LSC`/`HSC`, are centred at $f_c$. The import moves the frequency as APO does: with $S$ from the slope, from the given $Q$, or 0.9,
+  $$f_\text{centre} = f_c \cdot 10^{|g|/(80 S)} \;\text{(LS)}, \qquad f_\text{centre} = f_c / 10^{|g|/(80 S)} \;\text{(HS)}.$$
+  For example, `ON LS Fc 300 Hz Gain 5.0 dB` becomes a `low-shelf` at 352.019 Hz with $Q = 0.669426$. Converted values are rounded to 6 significant digits; values copied from the file are kept as written.
+- **Channels.** `Channel:` applies to the following filters until the next `Channel:`. The names map to position tokens: `L`→`FL`, `R`→`FR`, `C`→`FC`, and `LFE`, `RL`, `RR`, `RC`, `SL`, `SR` unchanged; `all` selects every channel again. A selection that covers every position of `input.channel_positions` gives no `channels` key. Rejected: a name whose token is not in `input.channel_positions`, channel numbers (`Channel: 2`), unknown names.
+- **Limits.** Every filter is checked against the limits of §2; a value outside them is rejected with its line. More than 32 `ON` filters are rejected with the count.
+- **Naming.** From a file name, the preset name is suggested as the stem in lowercase, with a trailing `ParametricEQ` or `Filters` removed, runs of other characters as `-`, cut to 32 characters (`Sennheiser HD 650 ParametricEQ.txt` → `sennheiser-hd-650`; `preset` when nothing is left), and the description as the same stem as written (`Sennheiser HD 650`).
