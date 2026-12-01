@@ -48,8 +48,7 @@ pub struct LiveView {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct AutoView {
     pub enabled: bool,
-    /// An apply waits for the edits to settle; the page fetches the draft again shortly to see
-    /// its outcome.
+    /// An apply is scheduled; the page fetches the draft again shortly to see its outcome.
     pub pending: bool,
     pub last: Option<AutoLast>,
 }
@@ -350,7 +349,7 @@ impl Session {
     }
 
     /// After an accepted edit: a stored conflict is stale, and with auto-apply on the apply
-    /// waits for the edits to settle (see [`LiveEditor::auto_edited`]).
+    /// is scheduled `delay` after the first edit it carries (see [`LiveEditor::auto_edited`]).
     pub fn live_edited(&mut self, now: Instant) {
         let Some(editor) = self.live.as_mut().filter(|_| self.auto) else {
             return;
@@ -381,7 +380,7 @@ impl Session {
         }
     }
 
-    /// Sets how long auto-apply waits after the last edit (no-op offline).
+    /// Sets how long auto-apply waits after an edit before it applies (no-op offline).
     pub fn set_auto_delay(&mut self, delay: Duration) {
         if let Some(editor) = self.live.as_mut() {
             editor.set_auto_delay(delay);

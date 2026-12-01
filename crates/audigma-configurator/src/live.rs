@@ -238,9 +238,12 @@ fn is_held(tier: ApplyTier) -> bool {
     tier > AUTO_CEILING && tier != ApplyTier::Restart
 }
 
-/// How long auto-apply waits after the last accepted edit before it applies. A burst of edits
-/// (a slider, a dragged EQ band) becomes one apply: each apply bumps the revision and, for
-/// `live` keys, starts a crossfade, so an apply per step would pile them up.
+/// How long auto-apply waits after the first accepted edit it will carry before it applies. An
+/// apply per edit would pile up crossfades and revisions (each apply bumps the revision and, for
+/// `live` keys, starts a crossfade); waiting for a pause would make a continuous edit (a dragged
+/// EQ band) inaudible until it stops. So applies are at most one per delay and never later than
+/// the delay after an edit: a burst shorter than the delay is one apply of the latest values, a
+/// continuous stream applies about every delay.
 pub const AUTO_APPLY_DELAY: Duration = Duration::from_millis(200);
 
 /// What an automatic apply did.
@@ -260,9 +263,11 @@ pub struct LiveEditor {
     /// The daemon's document as the editor last knew it to be (loaded, or applied by it).
     base: Settings,
     info: ConfigDocument,
-    /// How long [`LiveEditor::auto_edited`] waits; zero applies at once.
+    /// How long after an edit [`LiveEditor::auto_edited`] schedules the apply; zero applies at
+    /// once.
     delay: Duration,
-    /// When the waiting automatic apply is due.
+    /// When the waiting automatic apply is due: the first edit since the last apply plus
+    /// `delay`; later edits do not move it.
     pending: Option<Instant>,
 }
 
@@ -361,15 +366,16 @@ impl LiveEditor {
     }
 
     /// An accepted edit with auto-apply on. With a zero delay this is [`LiveEditor::auto_apply`]
-    /// now (`Some(outcome)`); otherwise the deadline moves to `now + delay` and nothing is sent
-    /// (`None`), so a burst of edits (a slider, a dragged EQ band) is one apply: each apply
-    /// bumps the revision and, for `live` keys, starts a crossfade.
+    /// now (`Some(outcome)`); otherwise nothing is sent (`None`) and, if no apply is waiting,
+    /// the deadline is set to `now + delay`. An existing deadline never moves, so the apply
+    /// carries the draft as it is at the deadline and a continuous stream of edits (a dragged EQ
+    /// band) is heard about every `delay` instead of only once it stops; see [`AUTO_APPLY_DELAY`].
     pub fn auto_edited(&mut self, draft: &Draft, now: Instant) -> Option<AutoOutcome> {
         if self.delay.is_zero() {
             self.pending = None;
             return Some(self.auto_apply(draft));
         }
-        self.pending = Some(now + self.delay);
+        self.pending.get_or_insert(now + self.delay);
         None
     }
 

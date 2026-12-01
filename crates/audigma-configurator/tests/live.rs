@@ -317,7 +317,7 @@ impl Page {
         Self::with(&opts)
     }
 
-    /// A page whose auto-apply waits 500 ms after the last edit.
+    /// A page whose auto-apply applies 500 ms after the first edit it carries.
     fn debounced() -> Self {
         let opts = ServeOptions {
             auto_apply_delay: Duration::from_millis(500),
@@ -655,25 +655,63 @@ fn an_auto_edit_waits_for_its_deadline_and_applies_once() {
 }
 
 #[test]
-fn a_burst_of_auto_edits_is_one_apply_of_the_last_value() {
+fn a_burst_of_auto_edits_is_one_apply_at_the_first_deadline_of_the_last_value() {
     let (daemon, mut editor, mut draft) = debounced_editor();
     let t0 = Instant::now();
     for (i, v) in [-1.0, -2.0, -3.0, -4.0, -5.0].into_iter().enumerate() {
         set(&mut draft, "gain.preamp_db", json!(v));
         assert!(editor.auto_edited(&draft, ms(t0, 40 * i as u64)).is_none());
+        assert_eq!(editor.auto_deadline(), Some(ms(t0, 200)), "edit {i}");
     }
-    assert!(
-        editor.auto_due(&draft, ms(t0, 300)).is_none(),
-        "due at +360"
-    );
+    assert!(editor.auto_due(&draft, ms(t0, 199)).is_none(), "due at 200");
     assert_eq!(daemon.running().1, 1);
-    let outcome = editor.auto_due(&draft, ms(t0, 360));
+    let outcome = editor.auto_due(&draft, ms(t0, 200));
     assert!(
         matches!(outcome, Some(AutoOutcome::Applied(_))),
         "{outcome:?}"
     );
     assert_eq!(daemon.running().1, 2);
     assert_eq!(preamp(&daemon.running().0), -5.0);
+    assert!(!editor.auto_pending());
+}
+
+#[test]
+fn a_continuous_stream_of_auto_edits_applies_about_every_delay() {
+    let (daemon, mut editor, mut draft) = debounced_editor();
+    let t0 = Instant::now();
+    let mut applied = Vec::new();
+    for i in 0..=12u64 {
+        let t = 50 * i;
+        let value = -1.0 - i as f64;
+        set(&mut draft, "gain.preamp_db", json!(value));
+        // The loop checks the deadline before the edit of the same instant is accepted.
+        if let Some(outcome) = editor.auto_due(&draft, ms(t0, t)) {
+            assert!(matches!(outcome, AutoOutcome::Applied(_)), "{outcome:?}");
+            applied.push((t, preamp(&daemon.running().0)));
+        }
+        assert!(editor.auto_edited(&draft, ms(t0, t)).is_none());
+    }
+    // First edit at 0 is due at 200 and carries the value drawn at 200 (-5); the edit at 200
+    // starts the next deadline (400), then 600.
+    assert_eq!(applied, [(200, -5.0), (400, -9.0), (600, -13.0)]);
+    assert_eq!(daemon.running().1, 4);
+}
+
+#[test]
+fn the_edit_after_an_apply_starts_a_fresh_deadline() {
+    let (daemon, mut editor, mut draft) = debounced_editor();
+    let t0 = Instant::now();
+    set(&mut draft, "gain.preamp_db", json!(-1.0));
+    assert!(editor.auto_edited(&draft, t0).is_none());
+    assert!(editor.auto_due(&draft, ms(t0, 200)).is_some());
+    assert!(!editor.auto_pending());
+    set(&mut draft, "gain.preamp_db", json!(-2.0));
+    assert!(editor.auto_edited(&draft, ms(t0, 700)).is_none());
+    assert_eq!(editor.auto_deadline(), Some(ms(t0, 900)));
+    assert!(editor.auto_due(&draft, ms(t0, 899)).is_none());
+    assert!(editor.auto_due(&draft, ms(t0, 900)).is_some());
+    assert_eq!(preamp(&daemon.running().0), -2.0);
+    assert_eq!(daemon.running().1, 3);
 }
 
 #[test]
@@ -738,7 +776,7 @@ fn put_preamp(page: &Page, db: f64) -> Reply {
 }
 
 #[test]
-fn the_page_applies_a_burst_of_edits_once_after_they_settle() {
+fn the_page_applies_a_burst_of_edits_once_with_the_latest_value() {
     let page = Page::debounced();
     for db in [-1.0, -2.0, -3.0, -4.0, -5.0] {
         let r = put_preamp(&page, db);

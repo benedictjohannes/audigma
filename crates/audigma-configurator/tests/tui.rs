@@ -978,7 +978,7 @@ fn live_app() -> (Arc<FakeDaemon>, App) {
     (daemon, app)
 }
 
-/// A live app whose auto-apply waits 200 ms after the last edit.
+/// A live app whose auto-apply applies 200 ms after the first edit it carries.
 fn debounced_app() -> (Arc<FakeDaemon>, App) {
     let (daemon, mut app) = live_app();
     app.set_auto_apply_delay(Duration::from_millis(200));

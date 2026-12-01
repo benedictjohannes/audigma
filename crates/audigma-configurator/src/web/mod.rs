@@ -75,7 +75,8 @@ pub struct ServeOptions {
     pub idle_timeout: Option<Duration>,
     /// How often a live session asks its daemon whether it is still there.
     pub liveness: Duration,
-    /// How long a live session waits after the last edit before it applies.
+    /// How long a live session waits after the first edit since its last apply before it applies
+    /// again (see [`crate::live::AUTO_APPLY_DELAY`]).
     pub auto_apply_delay: Duration,
 }
 

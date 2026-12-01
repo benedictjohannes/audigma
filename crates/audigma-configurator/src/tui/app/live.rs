@@ -144,7 +144,7 @@ impl App {
         self.live.as_ref()?.saved.as_ref()
     }
 
-    /// Sets how long auto-apply waits after the last edit (no-op offline).
+    /// Sets how long auto-apply waits after an edit before it applies (no-op offline).
     pub fn set_auto_apply_delay(&mut self, delay: Duration) {
         if let Some(live) = self.live.as_mut() {
             live.editor.set_auto_delay(delay);
