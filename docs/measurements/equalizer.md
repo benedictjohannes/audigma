@@ -1,6 +1,6 @@
 # audigma — Parametric EQ Measurements
 
-> **Specification:** `Design.md §4` and `§8`.  
+> **Specification:** `Design.md §8`, [`docs/processing/ParametricEq.md`](../processing/ParametricEq.md) (`§4` fidelity, `§5` auto-preamp).  
 > **Harness:** `crates/audigma-measurements` (`measure_harness`), analysed by `tools/measure/measure_spectral.py`.  
 > **Index:** [README.md](README.md)
 

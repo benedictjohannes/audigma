@@ -30,12 +30,18 @@ FAMILIES = {
     ),
 }
 
+# Specification citations per family; the default is Design.md alone. Links are relative to docs/measurements/.
+DESIGN_CITATION = "`Design.md §4` and `§8`"
+SPECIFICATIONS = {
+    "equalizer": "`Design.md §8`, [`docs/processing/ParametricEq.md`](../processing/ParametricEq.md) (`§4` fidelity, `§5` auto-preamp)",
+}
+
 
 def family_header(key, extra=""):
     title = FAMILIES[key][0]
     return f"""# audigma — {title} Measurements
 
-> **Specification:** `Design.md §4` and `§8`.  
+> **Specification:** {SPECIFICATIONS.get(key, DESIGN_CITATION)}.  
 > **Harness:** `crates/audigma-measurements` (`measure_harness`), analysed by `tools/measure/measure_spectral.py`.  
 {extra}> **Index:** [README.md](README.md)
 
