@@ -118,17 +118,32 @@ impl Draft {
     }
 
     /// Everything wrong with the draft right now: the first violated rule (an error), or, when
-    /// the draft is valid, the warnings. Save is allowed when no entry is an error.
+    /// the draft is valid, the warnings. When that first error is in `eq.`, every EQ error is
+    /// listed instead (the EQ rules are independent, so a form can show them all; elsewhere one
+    /// rule gates the next and only the first is meaningful). Save is allowed when no entry is
+    /// an error.
     pub fn issues(&self) -> Vec<Issue> {
         match self.settings.validate() {
-            Err(e) => vec![Issue {
-                path: e.path().map(str::to_string),
-                message: match e {
-                    SettingsError::Validation { message, .. } => message,
-                    other => other.to_string(),
-                },
-                error: true,
-            }],
+            Err(e) => {
+                let in_eq = e.path().is_some_and(|p| p.starts_with("eq."));
+                let errors = if in_eq {
+                    self.settings.eq_validation_errors()
+                } else {
+                    Vec::new()
+                };
+                let errors = if errors.is_empty() { vec![e] } else { errors };
+                errors
+                    .into_iter()
+                    .map(|e| Issue {
+                        path: e.path().map(str::to_string),
+                        message: match e {
+                            SettingsError::Validation { message, .. } => message,
+                            other => other.to_string(),
+                        },
+                        error: true,
+                    })
+                    .collect()
+            }
             Ok(()) => self
                 .settings
                 .warnings()
@@ -262,6 +277,25 @@ mod tests {
         assert!(d.has_errors());
         d.set("output.device", &json!("hw:CARD=K17,DEV=0")).unwrap();
         assert!(!d.has_errors());
+    }
+
+    #[test]
+    fn eq_errors_are_all_listed_and_others_stay_first_only() {
+        let text = "schema_version = 1\n[target]\nformat = \"pcm\"\npcm_rate_hz = 96000\n\
+            [eq.presets.a]\n[[eq.presets.a.filters]]\ntype = \"peaking\"\nfreq_hz = 0\ngain_db = 1\n\
+            [[eq.presets.a.filters]]\ntype = \"peaking\"\nfreq_hz = 1000\ngain_db = 1\nq = -1\n\
+            [eq.presets.b]\n[[eq.presets.b.filters]]\ntype = \"peaking\"\nfreq_hz = 1000\n\
+            gain_db = 1\nchannels = [\"XX\"]\n";
+        let d = Draft::new(Settings::from_toml_str_unvalidated(text).unwrap());
+        let issues = d.issues();
+        assert_eq!(issues.len(), 3, "{issues:?}");
+        assert!(issues.iter().all(|i| i.error));
+        let first = d.settings().validate().unwrap_err();
+        assert_eq!(issues[0].path.as_deref(), first.path());
+        assert_eq!(
+            issues[2].path.as_deref(),
+            Some("eq.presets.b.filters[0].channels")
+        );
     }
 
     #[test]

@@ -131,24 +131,39 @@ impl EqConfig {
 
     /// Checks every preset, selected or not, and both slots. Channel tokens are checked in every
     /// preset because the slots also change at runtime (`audigma set eq`): a bad token must fail
-    /// here, not when a preset is selected later.
+    /// here, not when a preset is selected later. Returns the first problem of
+    /// [`EqConfig::validate_all`].
     pub(crate) fn validate(&self, positions: &[String]) -> Result<(), SettingsError> {
+        match self.validate_all(positions).into_iter().next() {
+            Some(first) => Err(first),
+            None => Ok(()),
+        }
+    }
+
+    /// Every problem [`EqConfig::validate`] can find, in its checking order: per preset the name,
+    /// the filter count, then each filter's values and channel token; then the two slots.
+    ///
+    /// Only the EQ section collects: its rules are independent of each other, so a form can show
+    /// them all at once. In the rest of `Settings::validate` one rule gates the next (a missing
+    /// target hides the rate rules, for example), so there only the first error is meaningful.
+    pub fn validate_all(&self, positions: &[String]) -> Vec<SettingsError> {
+        let mut errors = Vec::new();
         for (name, preset) in &self.presets {
             let at = format!("eq.presets.{name}");
             if name == EQ_SLOT_OFF {
-                return Err(SettingsError::invalid(
-                    at,
+                errors.push(SettingsError::invalid(
+                    at.clone(),
                     "`off` is reserved: as a slot value it turns the slot off",
                 ));
             }
             if !is_valid_instance_name(name) {
-                return Err(SettingsError::invalid(
-                    at,
+                errors.push(SettingsError::invalid(
+                    at.clone(),
                     "a preset name is 1 to 32 characters of A-Z, a-z, 0-9, `_` and `-`",
                 ));
             }
             if preset.filters.len() > EQ_MAX_FILTERS_PER_PRESET {
-                return Err(SettingsError::invalid(
+                errors.push(SettingsError::invalid(
                     format!("{at}.filters"),
                     format!(
                         "has {} filters; at most {EQ_MAX_FILTERS_PER_PRESET} are allowed",
@@ -159,7 +174,7 @@ impl EqConfig {
             for (index, filter) in preset.filters.iter().enumerate() {
                 let filter_at = format!("{at}.filters[{index}]");
                 if let Err(problem) = filter.to_filter().validate() {
-                    return Err(SettingsError::invalid(
+                    errors.push(SettingsError::invalid(
                         format!("{filter_at}.{}", problem_key(&problem)),
                         problem.to_string(),
                     ));
@@ -170,7 +185,7 @@ impl EqConfig {
                     .flatten()
                     .find(|t| !positions.contains(t))
                 {
-                    return Err(SettingsError::invalid(
+                    errors.push(SettingsError::invalid(
                         format!("{filter_at}.channels"),
                         unknown_channel(token, positions),
                     ));
@@ -178,9 +193,11 @@ impl EqConfig {
             }
         }
         for slot in [EqSlot::Primary, EqSlot::Overlay] {
-            self.selected(slot)?;
+            if let Err(e) = self.selected(slot) {
+                errors.push(e);
+            }
         }
-        Ok(())
+        errors
     }
 
     pub(crate) fn warnings(&self, out: &mut Vec<FieldIssue>) {
@@ -238,6 +255,20 @@ pub struct EqExplain {
 }
 
 impl Settings {
+    /// Every EQ validation error ([`EqConfig::validate_all`]) against the input's channel
+    /// positions; empty when there is no `[eq]` section or it is valid.
+    pub fn eq_validation_errors(&self) -> Vec<SettingsError> {
+        let Some(eq) = &self.eq else {
+            return Vec::new();
+        };
+        let positions = self
+            .input
+            .clone()
+            .unwrap_or_default()
+            .resolved_channel_positions();
+        eq.validate_all(&positions)
+    }
+
     /// The `[eq]` section, with every key unset when the section is absent.
     pub fn eq_config(&self) -> &EqConfig {
         self.eq.as_ref().unwrap_or(&NO_EQ)
@@ -426,6 +457,47 @@ freq_hz = 2000
 gain_db = -2
 channels = ["FL"]
 "#;
+
+    const BROKEN: &str = r#"
+[eq.presets.a]
+[[eq.presets.a.filters]]
+type = "peaking"
+freq_hz = 0
+gain_db = 1
+[[eq.presets.a.filters]]
+type = "peaking"
+freq_hz = 1000
+gain_db = 1
+q = -1
+[eq.presets.b]
+[[eq.presets.b.filters]]
+type = "peaking"
+freq_hz = 1000
+gain_db = 1
+channels = ["XX"]
+"#;
+
+    #[test]
+    fn validate_all_lists_every_problem_and_validate_keeps_the_first() {
+        let settings = Settings::from_toml_str_unvalidated(&format!("{BASE}{BROKEN}")).unwrap();
+        let all = settings.eq_validation_errors();
+        let paths: Vec<_> = all.iter().filter_map(SettingsError::path).collect();
+        assert_eq!(paths.len(), 3, "{all:?}");
+        assert!(
+            paths[0].starts_with("eq.presets.a.filters[0]."),
+            "{paths:?}"
+        );
+        assert!(
+            paths[1].starts_with("eq.presets.a.filters[1]."),
+            "{paths:?}"
+        );
+        assert_eq!(paths[2], "eq.presets.b.filters[0].channels");
+        let first = settings.validate().expect_err("invalid");
+        assert_eq!(first.to_string(), all[0].to_string());
+        assert_eq!(first.path(), all[0].path());
+        let valid = parse(HD650).unwrap();
+        assert!(valid.eq_validation_errors().is_empty());
+    }
 
     #[test]
     fn an_unknown_preset_lists_the_defined_ones() {
