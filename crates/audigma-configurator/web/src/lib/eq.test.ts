@@ -3,8 +3,10 @@ import type { EqCurrentResponse, EqResponse } from "../generated/types";
 import type { Values } from "./catalog";
 import {
   addFilter,
+  addFilterAt,
   addFilterRefusal,
   applyDraftEdit,
+  bandHandles,
   type Curve,
   channelColor,
   channelLabel,
@@ -17,6 +19,7 @@ import {
   dbRange,
   dbTicks,
   deleteBlocker,
+  dragValues,
   EQ_FREQ_MAX,
   EQ_FREQ_MIN,
   EQ_PALETTE,
@@ -29,9 +32,17 @@ import {
   freqLabel,
   freqLabelShown,
   freqOfX,
+  HANDLE_CLICK_PX,
+  handleLabel,
+  handlePoint,
   hasGain,
+  isClick,
+  isTypingTarget,
+  nudge,
+  type PresetValue,
   parseNumberText,
   pickSelection,
+  popoverPlacement,
   positionColor,
   positionsOf,
   preampText,
@@ -51,6 +62,8 @@ import {
   setFilterChannels,
   setFilterNumber,
   setFilterType,
+  setFilterValues,
+  skippedIndexes,
   slotChips,
   slotPreset,
   stepSize,
@@ -1067,5 +1080,367 @@ describe("fallbackView", () => {
   });
   test("falls back to all when gone", () => {
     expect(fallbackView("FC", ["FL", "FR"])).toBe("all");
+  });
+});
+
+const SCALES = (() => {
+  const width = 1000;
+  const height = 400;
+  const lo = -30;
+  const hi = 20;
+  return {
+    width,
+    height,
+    x: (f: number) => xOfFreq(f, width),
+    y: (db: number) => yOfDb(db, lo, hi, height),
+    freq: (x: number) => freqOfX(x, width),
+    db: (y: number) => dbOfY(y, lo, hi, height),
+  };
+})();
+
+describe("isClick", () => {
+  test("under 3 px Euclidean", () => {
+    expect(HANDLE_CLICK_PX).toBe(3);
+    expect(isClick(0, 0)).toBe(true);
+    expect(isClick(2, 2)).toBe(true);
+    expect(isClick(2.9, 0)).toBe(true);
+    expect(isClick(3, 0)).toBe(false);
+    expect(isClick(0, -3)).toBe(false);
+  });
+});
+
+describe("bandHandles", () => {
+  const pos = ["FL", "FR"];
+  const none = new Set<number>();
+  test("position by type", () => {
+    const p: PresetValue = {
+      description: null,
+      filters: [
+        { type: "peaking", freq_hz: 100, gain_db: 3 },
+        { type: "low-shelf", freq_hz: 200, gain_db: -2 },
+        { type: "high-shelf", freq_hz: 300, gain_db: 1.5 },
+        { type: "low-pass", freq_hz: 400, gain_db: 5 },
+        { type: "high-pass", freq_hz: 500 },
+        { type: "notch", freq_hz: 600 },
+        { type: "all-pass", freq_hz: 700 },
+      ],
+    };
+    const h = bandHandles(p, "all", pos, none);
+    expect(h.map((x) => [x.index, x.freq, x.db, x.gain])).toEqual([
+      [0, 100, 3, true],
+      [1, 200, -2, true],
+      [2, 300, 1.5, true],
+      [3, 400, 0, false],
+      [4, 500, 0, false],
+      [5, 600, 0, false],
+      [6, 700, 0, false],
+    ]);
+  });
+  test("absent or non-finite freq has no handle, indexes preserved", () => {
+    const p: PresetValue = {
+      description: null,
+      filters: [
+        { type: "peaking", gain_db: 1 },
+        { type: "peaking", freq_hz: "x", gain_db: 1 },
+        { type: "peaking", freq_hz: Number.NaN, gain_db: 1 },
+        { type: "peaking", freq_hz: Number.POSITIVE_INFINITY },
+        { type: "peaking", freq_hz: 1000, gain_db: 1 },
+      ],
+    };
+    expect(bandHandles(p, "all", pos, none).map((x) => x.index)).toEqual([4]);
+  });
+  test("gain type with absent or non-finite gain sits at 0 dB", () => {
+    const p: PresetValue = {
+      description: null,
+      filters: [
+        { type: "peaking", freq_hz: 100 },
+        { type: "low-shelf", freq_hz: 100, gain_db: Number.NaN },
+        { type: "high-shelf", freq_hz: 100, gain_db: "3" },
+      ],
+    };
+    expect(bandHandles(p, "all", pos, none).map((x) => x.db)).toEqual([0, 0, 0]);
+  });
+  test("visibility", () => {
+    const f = (channels?: FilterValue[string]): FilterValue => {
+      const x: FilterValue = { type: "peaking", freq_hz: 100, gain_db: 1 };
+      if (channels !== undefined) x.channels = channels;
+      return x;
+    };
+    const p: PresetValue = {
+      description: null,
+      filters: [f(), f(["FL"]), f(["FR"]), f(["FL", "FR"]), f(["XX"]), f("FL")],
+    };
+    expect(bandHandles(p, "all", pos, none).map((x) => x.index)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(bandHandles(p, "FL", pos, none).map((x) => x.index)).toEqual([0, 1, 3, 5]);
+    expect(bandHandles(p, "FR", pos, none).map((x) => x.index)).toEqual([0, 2, 3, 5]);
+  });
+  test("colour", () => {
+    const f = (channels?: FilterValue[string]): FilterValue => {
+      const x: FilterValue = { type: "peaking", freq_hz: 100 };
+      if (channels !== undefined) x.channels = channels;
+      return x;
+    };
+    const p: PresetValue = {
+      description: null,
+      filters: [f(), f(["FR"]), f(["FL", "FR"]), f(["XX"]), f([]), f("FR")],
+    };
+    expect(bandHandles(p, "all", pos, none).map((x) => x.color)).toEqual([
+      null,
+      positionColor(pos, "FR"),
+      null,
+      null,
+      null,
+      null,
+    ]);
+  });
+  test("hollow from the skipped set", () => {
+    const p: PresetValue = {
+      description: null,
+      filters: [
+        { type: "peaking", freq_hz: 100 },
+        { type: "peaking", freq_hz: 200 },
+      ],
+    };
+    expect(bandHandles(p, "all", pos, new Set([1])).map((x) => x.hollow)).toEqual([false, true]);
+  });
+});
+
+describe("skippedIndexes", () => {
+  test("only the named preset's filters", () => {
+    const paths = [
+      "eq.presets.a.filters[1]",
+      "eq.presets.ab.filters[2]",
+      "eq.presets.a.filters[10]",
+      "eq.presets.b.filters[3]",
+    ];
+    expect([...skippedIndexes(paths, "a")].sort((x, y) => x - y)).toEqual([1, 10]);
+    expect([...skippedIndexes(paths, "ab")]).toEqual([2]);
+  });
+  test("malformed paths ignored", () => {
+    const paths = [
+      "eq.presets.a.filters[]",
+      "eq.presets.a.filters[x]",
+      "eq.presets.a.filters[1",
+      "eq.presets.a.filters[1].q",
+      "eq.presets.a",
+      "",
+    ];
+    expect(skippedIndexes(paths, "a").size).toBe(0);
+  });
+});
+
+describe("handlePoint", () => {
+  test("inside", () => {
+    const p = handlePoint({ freq: 1000, db: 5 }, SCALES);
+    expect(p.x).toBeCloseTo(SCALES.x(1000), 9);
+    expect(p.y).toBeCloseTo(SCALES.y(5), 9);
+  });
+  test("clamped onto each edge", () => {
+    expect(handlePoint({ freq: 1000, db: 50 }, SCALES).y).toBe(0);
+    expect(handlePoint({ freq: 1000, db: -50 }, SCALES).y).toBe(400);
+    expect(handlePoint({ freq: 5, db: 0 }, SCALES).x).toBe(0);
+    expect(handlePoint({ freq: 30000, db: 0 }, SCALES).x).toBe(1000);
+  });
+});
+
+describe("dragValues", () => {
+  const at = (f: number, db: number) => ({ x: SCALES.x(f), y: SCALES.y(db) });
+  test("offset applied", () => {
+    const o = { dx: 10, dy: -5 };
+    const p = { x: SCALES.x(1000) + 10, y: SCALES.y(3) - 5 };
+    const v = dragValues(p, o, true, SCALES);
+    expect(v.freq_hz).toBe(1000);
+    expect(v.gain_db).toBe(3);
+  });
+  test("clamps at all limits", () => {
+    const o = { dx: 0, dy: 0 };
+    expect(dragValues({ x: -50, y: 0 }, o, true, SCALES).freq_hz).toBe(10);
+    expect(dragValues({ x: 5000, y: 0 }, o, true, SCALES).freq_hz).toBe(20000);
+    expect(dragValues({ x: 0, y: -999 }, o, true, SCALES).gain_db).toBe(20);
+    expect(dragValues({ x: 0, y: 9999 }, o, true, SCALES).gain_db).toBe(-30);
+  });
+  test("rounds", () => {
+    const v = dragValues(at(1234.5678, 1.23456), { dx: 0, dy: 0 }, true, SCALES);
+    expect(v.freq_hz).toBe(1235);
+    expect(v.gain_db).toBe(1.23);
+  });
+  test("no gain_db without gain", () => {
+    const v = dragValues(at(1000, 3), { dx: 0, dy: 0 }, false, SCALES);
+    expect("gain_db" in v).toBe(false);
+    expect(v.freq_hz).toBe(1000);
+  });
+});
+
+describe("setFilterValues", () => {
+  const p: PresetValue = {
+    description: "d",
+    filters: [
+      { type: "peaking", freq_hz: 100, gain_db: 1, extra: true },
+      { type: "peaking", freq_hz: 200, gain_db: 2 },
+    ],
+  };
+  test("sets several fields, keeps the rest", () => {
+    const n = setFilterValues(p, 0, { freq_hz: 500, gain_db: -3 });
+    expect(n.filters[0]).toEqual({ type: "peaking", freq_hz: 500, gain_db: -3, extra: true });
+    expect(n.filters[1]).toEqual(p.filters[1] as FilterValue);
+    expect(n.description).toBe("d");
+  });
+  test("does not mutate", () => {
+    setFilterValues(p, 0, { freq_hz: 500, gain_db: -3 });
+    expect(p.filters[0]).toEqual({ type: "peaking", freq_hz: 100, gain_db: 1, extra: true });
+  });
+});
+
+describe("addFilterAt", () => {
+  const p: PresetValue = { description: null, filters: [{ type: "notch", freq_hz: 50 }] };
+  test("all view", () => {
+    const r = addFilterAt(p, 1234.5678, 1.23456, "all");
+    if ("refused" in r) throw new Error("refused");
+    expect(r.index).toBe(1);
+    expect(r.next.filters[1]).toEqual({
+      type: "peaking",
+      freq_hz: 1235,
+      gain_db: 1.23,
+      q: roundValue("q", Math.SQRT1_2),
+    });
+    expect("channels" in (r.next.filters[1] as FilterValue)).toBe(false);
+  });
+  test("clamps", () => {
+    const r = addFilterAt(p, 5, 99, "all");
+    if ("refused" in r) throw new Error("refused");
+    expect(r.next.filters[1]).toMatchObject({ freq_hz: 10, gain_db: 20 });
+  });
+  test("single view writes channels", () => {
+    const r = addFilterAt(p, 1000, 0, "FL");
+    if ("refused" in r) throw new Error("refused");
+    expect((r.next.filters[1] as FilterValue).channels).toEqual(["FL"]);
+  });
+  test("refused at the limit", () => {
+    const full: PresetValue = {
+      description: null,
+      filters: Array.from({ length: 32 }, () => ({ type: "peaking", freq_hz: 100 })),
+    };
+    expect(addFilterAt(full, 1000, 0, "all")).toEqual({
+      refused: addFilterRefusal(full) as string,
+    });
+  });
+  test("does not mutate", () => {
+    addFilterAt(p, 1000, 0, "FL");
+    expect(p.filters.length).toBe(1);
+  });
+});
+
+describe("nudge", () => {
+  const f: FilterValue = { type: "peaking", freq_hz: 1000, gain_db: 3 };
+  const mods = [
+    { altKey: false, shiftKey: false },
+    { altKey: true, shiftKey: false },
+    { altKey: false, shiftKey: true },
+  ];
+  test("arrows match stepValue", () => {
+    for (const m of mods) {
+      const s = stepSize(m);
+      expect(nudge(f, "ArrowLeft", m)).toEqual({
+        field: "freq_hz",
+        value: stepValue("freq_hz", 1000, -1, s),
+      });
+      expect(nudge(f, "ArrowRight", m)).toEqual({
+        field: "freq_hz",
+        value: stepValue("freq_hz", 1000, 1, s),
+      });
+      expect(nudge(f, "ArrowUp", m)).toEqual({
+        field: "gain_db",
+        value: stepValue("gain_db", 3, 1, s),
+      });
+      expect(nudge(f, "ArrowDown", m)).toEqual({
+        field: "gain_db",
+        value: stepValue("gain_db", 3, -1, s),
+      });
+    }
+  });
+  test("vertical keys null without gain", () => {
+    const n: FilterValue = { type: "notch", freq_hz: 1000 };
+    expect(nudge(n, "ArrowUp", mods[0] as (typeof mods)[number])).toBeNull();
+    expect(nudge(n, "ArrowDown", mods[0] as (typeof mods)[number])).toBeNull();
+    expect(nudge(n, "ArrowRight", mods[0] as (typeof mods)[number])?.field).toBe("freq_hz");
+  });
+  test("other keys null", () => {
+    expect(nudge(f, "a", mods[0] as (typeof mods)[number])).toBeNull();
+    expect(nudge(f, "Delete", mods[0] as (typeof mods)[number])).toBeNull();
+  });
+  test("absent values start from the step default", () => {
+    const m = mods[0] as (typeof mods)[number];
+    expect(nudge({ type: "peaking" }, "ArrowRight", m)?.value).toBe(
+      stepValue("freq_hz", null, 1, "normal"),
+    );
+    expect(nudge({ type: "peaking" }, "ArrowUp", m)?.value).toBe(
+      stepValue("gain_db", null, 1, "normal"),
+    );
+  });
+});
+
+describe("isTypingTarget", () => {
+  test("text-entry elements", () => {
+    expect(isTypingTarget({ tagName: "INPUT" })).toBe(true);
+    expect(isTypingTarget({ tagName: "TEXTAREA" })).toBe(true);
+    expect(isTypingTarget({ tagName: "SELECT" })).toBe(true);
+    expect(isTypingTarget({ tagName: "DIV", isContentEditable: true })).toBe(true);
+  });
+  test("others", () => {
+    expect(isTypingTarget({ tagName: "BUTTON" })).toBe(false);
+    expect(isTypingTarget({ tagName: "DIV" })).toBe(false);
+    expect(isTypingTarget({ tagName: "circle" })).toBe(false);
+    expect(isTypingTarget(null)).toBe(false);
+  });
+});
+
+describe("popoverPlacement", () => {
+  const box = { w: 500, h: 300 };
+  const size = { w: 100, h: 80 };
+  test("right when it fits, centred vertically", () => {
+    expect(popoverPlacement({ x: 100, y: 150 }, size, box, 10)).toEqual({ left: 110, top: 110 });
+  });
+  test("left when right overflows", () => {
+    expect(popoverPlacement({ x: 450, y: 150 }, size, box, 10)).toEqual({ left: 340, top: 110 });
+  });
+  test("clamped when neither fits", () => {
+    expect(popoverPlacement({ x: 150, y: 150 }, { w: 400, h: 80 }, box, 10)).toEqual({
+      left: 100,
+      top: 110,
+    });
+    expect(popoverPlacement({ x: 250, y: 150 }, { w: 400, h: 80 }, box, 10).left).toBe(100);
+  });
+  test("vertical clamping", () => {
+    expect(popoverPlacement({ x: 100, y: 10 }, size, box, 10).top).toBe(0);
+    expect(popoverPlacement({ x: 100, y: 295 }, size, box, 10).top).toBe(220);
+  });
+  test("larger than the box gives 0", () => {
+    expect(popoverPlacement({ x: 100, y: 100 }, { w: 600, h: 400 }, box, 10)).toEqual({
+      left: 0,
+      top: 0,
+    });
+  });
+});
+
+describe("handleLabel", () => {
+  test("all values", () => {
+    expect(handleLabel({ type: "peaking", freq_hz: 1000, gain_db: 3, q: 0.5 }, 2)).toBe(
+      "Band 3: peaking, 1000 Hz, +3 dB, Q 0.5",
+    );
+  });
+  test("negative gain uses U+2212", () => {
+    expect(handleLabel({ type: "low-shelf", freq_hz: 80, gain_db: -2.5 }, 0)).toBe(
+      "Band 1: low-shelf, 80 Hz, \u22122.5 dB",
+    );
+  });
+  test("notch has no gain part", () => {
+    expect(handleLabel({ type: "notch", freq_hz: 50, q: 10 }, 0)).toBe(
+      "Band 1: notch, 50 Hz, Q 10",
+    );
+  });
+  test("absent q omitted", () => {
+    expect(handleLabel({ type: "peaking", freq_hz: 1000, gain_db: 0 }, 0)).toBe(
+      "Band 1: peaking, 1000 Hz, +0 dB",
+    );
   });
 });

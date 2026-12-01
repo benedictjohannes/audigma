@@ -727,3 +727,205 @@ export function createEditQueue(
     },
   };
 }
+
+// ---- plot handles ---------------------------------------------------------------------------
+
+/** Screen px a press may move and still count as a click. */
+export const HANDLE_CLICK_PX = 3;
+
+/** True when a press moved less than HANDLE_CLICK_PX (Euclidean). */
+export function isClick(dx: number, dy: number): boolean {
+  return Math.hypot(dx, dy) < HANDLE_CLICK_PX;
+}
+
+const isFiniteNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+/** A draggable band handle on the plot. */
+export interface BandHandle {
+  /** Filter index in the preset. */
+  index: number;
+  /** Hz, the filter's value (not clamped). */
+  freq: number;
+  /** dB (0 for types without gain). */
+  db: number;
+  /** `null` = neutral. */
+  color: string | null;
+  /** Skipped by the server. */
+  hollow: boolean;
+  /** Vertical drag allowed. */
+  gain: boolean;
+}
+
+/** Visible handles of `p` in `view`, in filter order. */
+export function bandHandles(
+  p: PresetValue,
+  view: ChannelView,
+  positions: readonly string[],
+  skipped: ReadonlySet<number>,
+): BandHandle[] {
+  const out: BandHandle[] = [];
+  p.filters.forEach((f, index) => {
+    if (!isFiniteNumber(f.freq_hz)) return;
+    const channels = Array.isArray(f.channels) ? f.channels : null;
+    if (view !== "all" && channels !== null && !channels.some((c) => c === view)) return;
+    const token = channels !== null && channels.length === 1 ? channels[0] : undefined;
+    const gain = hasGain(f.type);
+    out.push({
+      index,
+      freq: f.freq_hz,
+      db: gain && isFiniteNumber(f.gain_db) ? f.gain_db : 0,
+      color:
+        typeof token === "string" && positions.includes(token)
+          ? positionColor(positions, token)
+          : null,
+      hollow: skipped.has(index),
+      gain,
+    });
+  });
+  return out;
+}
+
+/** Filter indexes in `skipped` paths of preset `name` (`eq.presets.<name>.filters[N]`); others ignored. */
+export function skippedIndexes(skipped: readonly string[], name: string): Set<number> {
+  const head = `eq.presets.${name}.filters[`;
+  const out = new Set<number>();
+  for (const path of skipped) {
+    if (!path.startsWith(head) || !path.endsWith("]")) continue;
+    const digits = path.slice(head.length, -1);
+    if (/^\d+$/.test(digits)) out.add(Number(digits));
+  }
+  return out;
+}
+
+/** Plot scales as the handle helpers need them (plot-area px). */
+interface HandleScales {
+  x(f: number): number;
+  y(db: number): number;
+  width: number;
+  height: number;
+}
+
+/** Handle centre in plot-area px, clamped onto [0, width] × [0, height]. */
+export function handlePoint(
+  h: { freq: number; db: number },
+  s: HandleScales,
+): { x: number; y: number } {
+  const edge = (v: number, max: number) => Math.min(max, Math.max(0, v));
+  return {
+    x: edge(s.x(clampValue("freq_hz", h.freq)), s.width),
+    y: edge(s.y(h.db), s.height),
+  };
+}
+
+/** Values for a drag: pointer and offset in plot-area px. Gain omitted when `gain` is false. */
+export function dragValues(
+  pointer: { x: number; y: number },
+  offset: { dx: number; dy: number },
+  gain: boolean,
+  s: { freq(x: number): number; db(y: number): number },
+): { freq_hz: number; gain_db?: number } {
+  const freq_hz = roundValue("freq_hz", clampValue("freq_hz", s.freq(pointer.x - offset.dx)));
+  if (!gain) return { freq_hz };
+  const gain_db = roundValue("gain_db", clampValue("gain_db", s.db(pointer.y - offset.dy)));
+  return { freq_hz, gain_db };
+}
+
+/** Sets several number fields of filter `i` at once (one write). */
+export function setFilterValues(
+  p: PresetValue,
+  i: number,
+  values: Partial<Record<NumberField, number>>,
+): PresetValue {
+  return mapFilter(p, i, (f) => Object.assign(f, values));
+}
+
+/** Adds a peaking band at (freq, db) for `view`; returns the new index. */
+export function addFilterAt(
+  p: PresetValue,
+  freq: number,
+  db: number,
+  view: ChannelView,
+): { next: PresetValue; index: number } | { refused: string } {
+  const refused = addFilterRefusal(p);
+  if (refused) return { refused };
+  const f: FilterValue = {
+    type: "peaking",
+    freq_hz: roundValue("freq_hz", clampValue("freq_hz", freq)),
+    gain_db: roundValue("gain_db", clampValue("gain_db", db)),
+    q: roundValue("q", Math.SQRT1_2),
+  };
+  if (view !== "all") f.channels = [view];
+  return { next: { ...p, filters: [...p.filters, f] }, index: p.filters.length };
+}
+
+/** Arrow-key nudge of filter `f`, or null when the key does not apply. */
+export function nudge(
+  f: FilterValue,
+  key: string,
+  mods: { altKey: boolean; shiftKey: boolean },
+): { field: NumberField; value: number } | null {
+  const size = stepSize(mods);
+  const current = (field: NumberField) => (isFiniteNumber(f[field]) ? f[field] : null);
+  switch (key) {
+    case "ArrowLeft":
+    case "ArrowRight":
+      return {
+        field: "freq_hz",
+        value: stepValue("freq_hz", current("freq_hz"), key === "ArrowRight" ? 1 : -1, size),
+      };
+    case "ArrowUp":
+    case "ArrowDown":
+      if (!hasGain(f.type)) return null;
+      return {
+        field: "gain_db",
+        value: stepValue("gain_db", current("gain_db"), key === "ArrowUp" ? 1 : -1, size),
+      };
+    default:
+      return null;
+  }
+}
+
+/** True for text-entry targets where Delete and arrows must keep their editing meaning. */
+export function isTypingTarget(
+  el: { tagName: string; isContentEditable?: boolean } | null,
+): boolean {
+  if (el === null) return false;
+  return (
+    el.tagName === "INPUT" ||
+    el.tagName === "TEXTAREA" ||
+    el.tagName === "SELECT" ||
+    el.isContentEditable === true
+  );
+}
+
+/** Popover top-left in box px. */
+export function popoverPlacement(
+  anchor: { x: number; y: number },
+  size: { w: number; h: number },
+  box: { w: number; h: number },
+  gap: number,
+): { left: number; top: number } {
+  const fit = (v: number, extent: number, limit: number) =>
+    Math.max(0, Math.min(v, limit - extent));
+  const right = anchor.x + gap;
+  const left = anchor.x - gap - size.w;
+  const preferred =
+    right + size.w <= box.w ? right : left >= 0 ? left : Math.min(right, box.w - size.w);
+  return {
+    left: fit(preferred, size.w, box.w),
+    top: fit(anchor.y - size.h / 2, size.h, box.h),
+  };
+}
+
+/** Accessible handle label, e.g. "Band 3: peaking, 1000 Hz, +3 dB, Q 0.707" (1-based; parts absent when the value is). */
+export function handleLabel(f: FilterValue, index: number): string {
+  const parts: string[] = [];
+  if (typeof f.type === "string") parts.push(f.type);
+  if (isFiniteNumber(f.freq_hz)) parts.push(`${f.freq_hz} Hz`);
+  if (hasGain(f.type) && isFiniteNumber(f.gain_db)) {
+    const g = f.gain_db;
+    parts.push(`${g >= 0 ? "+" : "\u2212"}${Math.abs(g)} dB`);
+  }
+  if (isFiniteNumber(f.q)) parts.push(`Q ${f.q}`);
+  return `Band ${index + 1}: ${parts.join(", ")}`;
+}
