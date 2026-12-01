@@ -24,7 +24,7 @@ use audigma_configurator::writer::{self, CommentLevel, WriteOptions};
 use audigma_dsp::rates::PcmRateHz;
 use audigma_dsp::{CompiledEq, EqSlot, PreampMode};
 use audigma_engine::{ConfigStatus, DaemonControlHandle, DaemonState, EqSelection, LivePipeline};
-use audigma_settings::{ApplyTier, Change, EqConfig, Settings, SettingsError};
+use audigma_settings::{ApplyTier, Change, EqFilterConfig, Settings, SettingsError};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CliError;
@@ -84,23 +84,44 @@ pub struct DaemonConfig {
     apply_lock: Mutex<()>,
     /// The apply waiting for a rebuild or session restart to be taken.
     waiter: Mutex<Option<mpsc::Sender<Result<(), String>>>>,
-    /// The EQ source the running or about-to-run pipeline has. Updated only when a chain is
-    /// published or a pipeline starts ([`Self::eq_pipeline_starting`]); an apply with no running
-    /// site leaves it alone.
+    /// The EQ source (see [`EqSource`]) the running or about-to-run pipeline has. Updated only
+    /// when a chain is published or a pipeline starts ([`Self::eq_pipeline_starting`]); an apply
+    /// with no running site leaves it alone.
     eq_published: Mutex<EqSource>,
 }
 
-/// Everything a compiled EQ chain depends on besides the running rate.
+/// Everything a compiled EQ chain and its `eq_apply` log line depend on besides the running
+/// rate: `enabled`, the slot names, the filters of the presets the slots name and the channel
+/// positions. Editing anything else in `[eq]` (a preset no slot names, a description) leaves it
+/// equal, so such an apply publishes and logs nothing.
 #[derive(Debug, Clone, PartialEq)]
 struct EqSource {
-    config: EqConfig,
+    enabled: bool,
+    primary: Option<String>,
+    overlay: Option<String>,
+    /// The filters of the preset `primary` names; `None` when unnamed or missing.
+    primary_filters: Option<Vec<EqFilterConfig>>,
+    /// The filters of the preset `overlay` names; `None` when unnamed or missing.
+    overlay_filters: Option<Vec<EqFilterConfig>>,
     channel_positions: Vec<String>,
 }
 
 impl EqSource {
     fn of(settings: &Settings) -> Self {
+        let eq = settings.eq_config();
+        let slot = |slot| {
+            let name = eq.slot(slot)?;
+            let filters = eq.presets.get(name).map(|p| p.filters.clone());
+            Some((name.to_string(), filters))
+        };
+        let (primary, primary_filters) = slot(EqSlot::Primary).unzip();
+        let (overlay, overlay_filters) = slot(EqSlot::Overlay).unzip();
         Self {
-            config: settings.eq_config().clone(),
+            enabled: eq.enabled(),
+            primary,
+            overlay,
+            primary_filters: primary_filters.flatten(),
+            overlay_filters: overlay_filters.flatten(),
             channel_positions: settings
                 .input
                 .clone()
@@ -843,5 +864,56 @@ mod tests {
             .eq_pipeline_starting(&e2, Some(&chain), rate, 2)
             .unwrap();
         assert_eq!(control.eq_generation(), g0 + 1);
+    }
+
+    #[test]
+    fn the_eq_is_published_only_when_what_the_chain_depends_on_changes() {
+        use audigma_engine::DaemonOutputFormat;
+        let dir = std::env::temp_dir().join(format!("audigma-eqpub-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let eq = |enabled: bool, primary: &str, desc: &str, gain: f64, other: f64| {
+            format!(
+                "{FILE}\n[eq]\nenabled = {enabled}\nprimary = \"{primary}\"\n\n\
+                 [eq.presets.a]\ndescription = \"{desc}\"\nfilters = [{{ type = \"peaking\", \
+                 freq_hz = 1000.0, gain_db = {gain} }}]\n\n[eq.presets.b]\nfilters = \
+                 [{{ type = \"peaking\", freq_hz = 500.0, gain_db = {other} }}]\n"
+            )
+        };
+        let parse = |text: String| Settings::from_toml_str(&text).unwrap();
+        let base = parse(eq(true, "a", "x", 3.0, 1.0));
+        let control =
+            DaemonControlHandle::new(44_100, DaemonOutputFormat::Pcm, 192_000, "linear", 0.0);
+        let config = DaemonConfig::new(
+            dir.join("config.toml"),
+            Instance::with_base_dir("default", dir.clone()).unwrap(),
+            control.clone(),
+            FILE.to_string(),
+            base.clone(),
+        );
+        control.set_eq_running_site(Some((PcmRateHz::PCM_44100, 2)));
+        let g0 = control.eq_generation();
+
+        config.publish_eq(&base).unwrap();
+        assert_eq!(control.eq_generation(), g0, "unchanged");
+        config
+            .publish_eq(&parse(eq(true, "a", "x", 3.0, 9.0)))
+            .unwrap();
+        assert_eq!(control.eq_generation(), g0, "a preset no slot names");
+        config
+            .publish_eq(&parse(eq(true, "a", "renamed", 3.0, 1.0)))
+            .unwrap();
+        assert_eq!(control.eq_generation(), g0, "the primary's description");
+        config
+            .publish_eq(&parse(eq(true, "a", "x", 4.0, 1.0)))
+            .unwrap();
+        assert_eq!(control.eq_generation(), g0 + 1, "a filter of the primary");
+        config
+            .publish_eq(&parse(eq(true, "b", "x", 4.0, 1.0)))
+            .unwrap();
+        assert_eq!(control.eq_generation(), g0 + 2, "the slot name");
+        config
+            .publish_eq(&parse(eq(false, "b", "x", 4.0, 1.0)))
+            .unwrap();
+        assert_eq!(control.eq_generation(), g0 + 3, "enabled");
     }
 }
