@@ -24,14 +24,16 @@ writes `crfb_designs.json`; `export_tables.py` turns that file into `tables.rs`.
 the committed JSON pins the coefficients that were measured: a different numpy/scipy could move the synthesis
 slightly and invalidate a stored L.
 
-A full run also leaves its measurements in CACHE_DIR (gitignored, ~1.5 GB): every sweep point with its confirmed L and
-the bitstream of every quality-gate record. `--reselect` re-analyses those records and re-selects the presets with the
-current evaluation and selection rules, without measuring; it refuses a cache measured with other measurement
-parameters.
+A full run also leaves its measurements in CACHE_DIR (gitignored, ~1.5 GB): every sweep point with its confirmed L,
+the bitstream of every quality-gate record, and the FFT analysis of each record. `--reselect` re-selects the presets
+with the current selection rules from the cached analyses in seconds; only a change to dsm_analysis.py re-analyses
+the bits (about 11 minutes). `--rebuild-cache` regenerates the cache without touching the committed designs and fails
+if the fresh measurements do not reproduce them. Both refuse a cache measured with other measurement parameters.
 """
 
 import argparse
 import functools
+import hashlib
 import json
 import math
 import os
@@ -40,6 +42,7 @@ import shutil
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+import dsm_analysis
 import numpy as np
 import scipy
 import scipy.signal as signal
@@ -278,8 +281,25 @@ def gate_records(res, limit_dbfs):
     return recs
 
 
-def evaluate_quality(res, limit_dbfs, recs):
-    """Quality anchors (Design.md §8.6) and tone level check of the gate records `recs` (from `gate_records`).
+def analyze_gate(res, limit_dbfs, recs):
+    """The FFT analysis of the gate records `recs` (from `gate_records`): the slow half of the quality evaluation.
+
+    Returns {"records": {id: `analyze_components` result}, "floor_snr_db": the analysis floor's SNR}, plain JSON
+    types, so it caches next to the bits. Everything here depends on dsm_analysis.py and the record bits only; the
+    selection thresholds are applied in `quality_from_analysis`, which is why tweaking them never needs this again.
+    """
+    f_bit = res["f_bit_hz"]
+    ana = {}
+    for sid, tones, margin, n in _gate_stimuli(f_bit):
+        v = np.where(np.unpackbits(recs[sid], count=n) == 1, 1.0, -1.0)
+        ana[sid] = analyze_components(v, f_bit, [_gate_bin(f, n, f_bit) for f, _ in tones], ref_db=limit_dbfs - margin)
+    # Analysis floor as the signal report derives it: the synthetic record at -6 dB modulator level.
+    k_1k = _gate_bin(1000.0, GATE_SAMPLES, f_bit)
+    return {"records": ana, "floor_snr_db": float(analysis_floor_snr_db(res, f_bit, GATE_SAMPLES, k_1k, -6.0))}
+
+
+def quality_from_analysis(f_bit, limit_dbfs, analysis):
+    """Quality anchors (Design.md §8.6) and tone level check from `analyze_gate` results (cheap, no FFT).
 
     Same reductions as the signal report's tier check: DR (A) from the -60 dBFS tone, the worst spur, noise and
     harmonic/IMD level over every record; levels within FLOOR_MARGIN_DB of the analysis floor count as that bound.
@@ -288,20 +308,16 @@ def evaluate_quality(res, limit_dbfs, recs):
     `transparency` (anchor met), `level` (every checked tone within tolerance) with the worst excess over the
     tolerance, and the 0 dBFS SINAD.
     """
-    f_bit = res["f_bit_hz"]
-    ana = {}
+    ana = analysis["records"]
     level_excess = -math.inf
-    for sid, tones, margin, n in _gate_stimuli(f_bit):
-        v = np.where(np.unpackbits(recs[sid], count=n) == 1, 1.0, -1.0)
-        a = analyze_components(v, f_bit, [_gate_bin(f, n, f_bit) for f, _ in tones], ref_db=limit_dbfs - margin)
+    for sid, tones, *_ in _gate_stimuli(f_bit):
+        a = ana[sid]
         for (f, db), lv, snr in zip(tones, a["tone_levels_db"], a["tone_lobe_snr_db"]):
             if f <= LEVEL_CHECK_MAX_HZ:
                 level_excess = max(level_excess, abs(lv - db) - level_tolerance_db(snr, db))
-        ana[sid] = a
 
-    # Analysis floor as the signal report derives it: the synthetic record at -6 dB modulator level, re PCM full scale.
-    k_1k = _gate_bin(1000.0, GATE_SAMPLES, f_bit)
-    floor = -6.0 - analysis_floor_snr_db(res, f_bit, GATE_SAMPLES, k_1k, -6.0) - (limit_dbfs - GATE_MARGIN_DB)
+    # Analysis floor re PCM full scale.
+    floor = -6.0 - analysis["floor_snr_db"] - (limit_dbfs - GATE_MARGIN_DB)
 
     def bounded(x):
         return max(x, floor + FLOOR_MARGIN_DB)
@@ -559,15 +575,16 @@ def settle_point(climb, window_dbfs):
     return {**point, "msa_dbfs": climb["msa_dbfs"], "error": f"no confirmed level down to {MSA_MIN_DBFS} dBFS"}, None
 
 
-def evaluate_point(point, recs):
-    """A settled point (`settle_point`) with its gate quality (`evaluate_quality`) and coefficients, without `design`."""
+def evaluate_point(point, analysis):
+    """A settled point (`settle_point`) with its gate quality (`quality_from_analysis`) and coefficients, without
+    `design`. `analysis` is its `analyze_gate` result (None for an invalid point)."""
     out = {k: v for k, v in point.items() if k != "design"}
     if "error" in point:
         return out
     res = point["design"]
     return {
         **out,
-        **evaluate_quality(res, point["max_stable_input_dbfs"], recs),
+        **quality_from_analysis(res["f_bit_hz"], point["max_stable_input_dbfs"], analysis),
         "coefficients": {k: res[k] for k in COEFFICIENT_KEYS if k in res},
     }
 
@@ -675,9 +692,9 @@ def _parameters():
     }
 
 
-def _bits_path(key):
+def _stem(key):
     order, name, _, h = key
-    return CACHE_DIR / "bits" / f"{order}_{name}_{h:.2f}.npz"
+    return f"{order}_{name}_{h:.2f}"
 
 
 def _status(point):
@@ -692,20 +709,20 @@ def _climb_job(args):
 
 
 def _settle_job(args):
-    key, climb, window_dbfs = args
+    cache_dir, key, climb, window_dbfs = args
     point, recs = settle_point(climb, window_dbfs)
+    analysis = None
     if recs is not None:
-        np.savez(_bits_path(key), **recs)
-    return key, point, evaluate_point(point, recs)
+        np.savez(cache_dir / "bits" / f"{_stem(key)}.npz", **recs)
+        analysis = analyze_gate(point["design"], point["max_stable_input_dbfs"], recs)
+    return key, point, analysis
 
 
-def _evaluate_job(args):
+def _analyze_job(args):
     key, point = args
-    recs = None
-    if "error" not in point:
-        with np.load(_bits_path(key)) as z:
-            recs = {sid: z[sid] for sid in z.files}
-    return key, evaluate_point(point, recs)
+    with np.load(CACHE_DIR / "bits" / f"{_stem(key)}.npz") as z:
+        recs = {sid: z[sid] for sid in z.files}
+    return key, analyze_gate(point["design"], point["max_stable_input_dbfs"], recs)
 
 
 def _versions():
@@ -719,20 +736,32 @@ def _versions():
     }
 
 
-def design_all(jobs):
-    """Sweeps every order x rate over `h_inf_grid` on `jobs` processes, caches the measurements and selects the presets.
+def _analysis_source():
+    """Fingerprint of the analysis code: cached record analyses are valid only for the dsm_analysis.py they came from.
 
-    Phase 1 climbs every point; phase 2 needs a point's neighbours, so it starts once phase 1 is complete. Returns the
-    designs and the package versions that measured them.
+    The whole file is hashed, not just `analyze_components`, because its helpers and constants (window, weighting,
+    lobe width) decide the result too; a cosmetic edit costs a re-analysis, never a stale one.
+    """
+    return hashlib.sha256(Path(dsm_analysis.__file__).read_bytes()).hexdigest()
+
+
+def build_cache(jobs, verify=None):
+    """Sweeps every order x rate over `h_inf_grid` on `jobs` processes and replaces CACHE_DIR with the measurements.
+
+    Phase 1 climbs every point; phase 2 needs a point's neighbours, so it starts once phase 1 is complete. Phase 2
+    also analyses the gate records (`analyze_gate`), so the cache holds both the bits (for analysis changes) and
+    their analyses (for selection changes, `reselect`). The cache is built beside CACHE_DIR and swapped in last, after
+    `verify(points)` (if given) accepted it: an interrupted or rejected run leaves the previous cache untouched.
+    Returns ({key: evaluated point}, the package versions that measured them).
     """
     _loop_kernel()  # compile (and cache) once before the workers start
     tasks = [(order, name, f_bit, h) for order in ORDERS for name, f_bit in RATES for h in h_inf_grid()]
     # Slowest first: high rates run the longest two-tone records, low H_inf the longest MSA climbs.
     tasks.sort(key=lambda t: (-t[2], t[3]))
-    # The index is written last, so an interrupted run leaves no usable cache.
-    shutil.rmtree(CACHE_DIR, ignore_errors=True)
-    (CACHE_DIR / "bits").mkdir(parents=True)
-    climbs, settled, points = {}, {}, {}
+    staging = CACHE_DIR.with_name(CACHE_DIR.name + "-new")
+    shutil.rmtree(staging, ignore_errors=True)
+    (staging / "bits").mkdir(parents=True)
+    climbs, settled, analyses, points = {}, {}, {}, {}
     with ProcessPoolExecutor(jobs) as ex:
         for done, (key, climb) in enumerate(ex.map(_climb_job, tasks), 1):
             climbs[key] = climb
@@ -744,42 +773,154 @@ def design_all(jobs):
             order, name, f_bit, h = key
             return window_msa_dbfs({hh: climbs[(order, name, f_bit, hh)] for hh in h_inf_grid()}, h)
 
-        settle_tasks = [(key, climbs[key], window_of(key)) for key in tasks]
-        for done, (key, point, evaluated) in enumerate(ex.map(_settle_job, settle_tasks), 1):
-            settled[key], points[key] = point, evaluated
+        settle_tasks = [(staging, key, climbs[key], window_of(key)) for key in tasks]
+        for done, (key, point, analysis) in enumerate(ex.map(_settle_job, settle_tasks), 1):
+            settled[key], analyses[key] = point, analysis
+            points[key] = evaluate_point(point, analysis)
             order, name, _, h = key
             print(
-                f"[2: {done:3d}/{len(tasks)}] order {order} {name:10s} H_inf {h:.2f}: {_status(evaluated)}", flush=True
+                f"[2: {done:3d}/{len(tasks)}] order {order} {name:10s} H_inf {h:.2f}: {_status(points[key])}",
+                flush=True,
             )
 
+    if verify is not None:
+        try:
+            verify(points)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
     versions = _versions()
-    index = {
-        "measurement": _measurement_parameters(),
-        "versions": versions,
-        "points": [{"key": list(key), **settled[key]} for key in tasks],
-    }
-    (CACHE_DIR / "index.json").write_text(json.dumps(index))
+    _write_json(staging / "analysis.json", _analysis_file(analyses))
+    # The index is written last, so an interrupted run leaves no usable cache.
+    _write_json(
+        staging / "index.json",
+        {
+            "measurement": _measurement_parameters(),
+            "versions": versions,
+            "points": [{"key": list(key), **settled[key]} for key in tasks],
+        },
+    )
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    staging.rename(CACHE_DIR)
+    return points, versions
+
+
+def _write_json(path, data):
+    path.write_text(json.dumps(data))
+
+
+def _analysis_file(analyses):
+    return {"source": _analysis_source(), "records": {_stem(key): a for key, a in analyses.items() if a is not None}}
+
+
+def design_all(jobs):
+    """A full run: `build_cache`, then the presets selected from it. Returns the designs and measuring versions."""
+    points, versions = build_cache(jobs)
     return _select_all(points), versions
 
 
-def reselect(jobs):
-    """Re-evaluates the cached gate records (`design_all`) and re-selects the presets with the current rules.
+def _compare_measurements(points, committed_path):
+    """Differences between freshly measured `points` ({key: evaluated point}) and the committed designs.
 
-    Returns the designs and the package versions that measured them.
+    The measurement parameters, every swept point's validity and L (climb, window and confirmed value), and the
+    coefficients of every preset pick must reproduce. L is the measurement the cache exists to keep consistent with
+    the committed coefficients; the quality fields are not compared, since they are what `--reselect` recomputes and
+    the FFT analysis may legitimately differ in the last digits across numpy versions.
+    """
+    committed = json.loads(Path(committed_path).read_text())
+    diffs = []
+    if committed["parameters"]["measurement"] != json.loads(json.dumps(_measurement_parameters())):
+        return [f"{committed_path.name}: committed with other measurement parameters than this script's"]
+    for order in ORDERS:
+        for name, f_bit in RATES:
+            cell = committed["designs"][str(order)][name]
+            fresh = {h: points[(order, name, f_bit, h)] for h in h_inf_grid()}
+            for old in cell["sweep"]:
+                h = old["H_inf"]
+                new = fresh.get(h)
+                where = f"order {order} {name} H_inf {h:.2f}"
+                if new is None:
+                    diffs.append(f"{where}: not in the swept grid")
+                    continue
+                if old.get("error") != new.get("error"):
+                    diffs.append(f"{where}: error {old.get('error')!r} -> {new.get('error')!r}")
+                    continue
+                for k in ("msa_dbfs", "window_msa_dbfs", "max_stable_input_dbfs"):
+                    if old.get(k) != new.get(k):
+                        diffs.append(f"{where}: {k} {old.get(k)} -> {new.get(k)}")
+            for preset, pick in cell["presets"].items():
+                new = fresh[pick["H_inf"]]
+                for k, v in pick["coefficients"].items():
+                    if k not in new.get("coefficients", {}) or not np.allclose(
+                        np.asarray(v, dtype=float), np.asarray(new["coefficients"][k], dtype=float), rtol=1e-9, atol=0
+                    ):
+                        diffs.append(
+                            f"order {order} {name} {preset} (H_inf {pick['H_inf']:.2f}): coefficient {k} differs"
+                        )
+    return diffs
+
+
+def rebuild_cache(jobs, committed_path):
+    """Rebuilds the measurement cache and requires it to reproduce the committed designs (`--rebuild-cache`).
+
+    The cache has to match: the committed coefficients were validated at the committed L, and `--reselect` from a cache
+    whose L or synthesis moved (a numpy/scipy upgrade, a changed measurement rule) would pair new measurements with
+    the old pins or silently re-pin different designs. On divergence nothing is replaced and the script exits with the
+    differences; regenerate the designs with a full run instead.
+    """
+
+    def verify(points):
+        diffs = _compare_measurements(points, committed_path)
+        if diffs:
+            shown = "\n  ".join(diffs[:30])
+            more = f"\n  ... and {len(diffs) - 30} more" if len(diffs) > 30 else ""
+            raise SystemExit(
+                f"rebuilt measurements diverge from {committed_path} ({len(diffs)} differences):\n  {shown}{more}\n"
+                f"The existing cache is untouched; run design_crfb.py without options to regenerate the designs."
+            )
+
+    build_cache(jobs, verify)
+    print(f"\nCache rebuilt in {CACHE_DIR}; it reproduces {committed_path}.")
+
+
+def _load_analyses(index, jobs):
+    """The cached analysis of every gate record, recomputed from the bits (parallel, minutes) if stale or missing."""
+    path = CACHE_DIR / "analysis.json"
+    if path.exists():
+        cached = json.loads(path.read_text())
+        if cached["source"] == _analysis_source():
+            return cached["records"]
+        print("dsm_analysis.py changed since the records were analysed: re-analysing the cached bits", flush=True)
+    else:
+        print("no cached record analyses: analysing the cached bits", flush=True)
+    items = [(tuple(p["key"]), p) for p in index["points"] if "error" not in p]
+    analyses = {}
+    with ProcessPoolExecutor(jobs) as ex:
+        for done, (key, analysis) in enumerate(ex.map(_analyze_job, items), 1):
+            analyses[key] = analysis
+            print(f"[analysis {done:3d}/{len(items)}] {_stem(key)}", flush=True)
+    _write_json(path, _analysis_file(analyses))
+    return {_stem(key): a for key, a in analyses.items()}
+
+
+def reselect(jobs):
+    """Re-evaluates the cached gate records (`build_cache`) and re-selects the presets with the current rules.
+
+    Evaluation reads the cached per-record analyses, so a change to the selection rules or the quality reductions
+    (`quality_from_analysis`, `select_presets`) takes seconds. Only a change to dsm_analysis.py re-runs the FFTs
+    (about 11 minutes), from the cached bits. Returns the designs and the package versions that measured them.
     """
     path = CACHE_DIR / "index.json"
     if not path.exists():
-        raise SystemExit(f"{path}: no complete measurement cache; run design_crfb.py without --reselect")
+        raise SystemExit(f"{path}: no complete measurement cache; run design_crfb.py with --rebuild-cache")
     index = json.loads(path.read_text())
     if index["measurement"] != json.loads(json.dumps(_measurement_parameters())):
-        raise SystemExit(f"{path}: measured with other measurement parameters; run design_crfb.py without --reselect")
-    items = [((*p.pop("key"),), p) for p in index["points"]]
+        raise SystemExit(f"{path}: measured with other measurement parameters; run design_crfb.py with --rebuild-cache")
+    analyses = _load_analyses(index, jobs)
     points = {}
-    with ProcessPoolExecutor(jobs) as ex:
-        for done, (key, evaluated) in enumerate(ex.map(_evaluate_job, items), 1):
-            points[key] = evaluated
-            order, name, _, h = key
-            print(f"[{done:3d}/{len(items)}] order {order} {name:10s} H_inf {h:.2f}: {_status(evaluated)}", flush=True)
+    for p in index["points"]:
+        key = tuple(p.pop("key"))
+        points[key] = evaluate_point(p, analyses.get(_stem(key)))
     return _select_all(points), index["versions"]
 
 
@@ -831,13 +972,24 @@ def main():
         help="worker processes (each needs up to ~0.5 GB at DSD512)",
     )
     ap.add_argument("--out", type=Path, default=DESIGNS_PATH)
-    ap.add_argument(
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument(
         "--reselect",
         action="store_true",
-        help="re-evaluate and re-select from the measurement cache of the last full run, without measuring",
+        help="re-select from the measurement cache of the last full run, without measuring "
+        "(re-analyses the records first if dsm_analysis.py changed since they were analysed)",
+    )
+    mode.add_argument(
+        "--rebuild-cache",
+        action="store_true",
+        help="rebuild the measurement cache (phases 1 and 2, tens of minutes) and check it reproduces the committed "
+        "--out designs; writes no designs, and keeps no cache that diverges from them",
     )
     args = ap.parse_args()
 
+    if args.rebuild_cache:
+        rebuild_cache(args.jobs, args.out)
+        return
     designs, versions = reselect(args.jobs) if args.reselect else design_all(args.jobs)
     data = {
         "schema": DESIGNS_SCHEMA,

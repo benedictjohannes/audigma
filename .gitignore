@@ -6,6 +6,6 @@
 **__pycache__
 **/.tmp_data/
 /references/
-/tools/design/.cache/
+/tools/design/.cache*/
 **/node_modules
 AGENTS.md
