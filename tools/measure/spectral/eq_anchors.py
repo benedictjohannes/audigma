@@ -18,7 +18,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-from dsm_analysis import analyze_components
+from dsm_analysis import LEVEL_CHECK_MAX_HZ, LEVEL_TOL_DB, analyze_components, level_tolerance_db
 
 from .common import (
     CHAIN_FLATNESS_DB,
@@ -34,15 +34,12 @@ from .common import (
 from .signal import (
     DC_DBFS,
     IMD_STIMULI,
-    LEVEL_CHECK_MAX_HZ,
-    LEVEL_TOL_DB,
     PRODUCTION_MARGIN_DB,
     RATE_MULT,
     SWEEP_DBFS,
     TIER_ANCHORS,
     _fmt_level,
     _fmt_ratio,
-    _level_tolerance_db,
     _tones_arg,
     analysis_floor_dbfs,
     anchor_misses,
@@ -86,7 +83,7 @@ def _levels(meta, m, ch, flat_tol):
     expected = [t["level_dbfs"] + t["eq_gain_db"][ch] for t in tones]
     devs = [a - b for a, b in zip(m["tone_levels_db"], expected)]
     tols = [
-        _level_tolerance_db(x, lv, LEVEL_TOL_DB if f <= LEVEL_CHECK_MAX_HZ else flat_tol)
+        level_tolerance_db(x, lv, LEVEL_TOL_DB if f <= LEVEL_CHECK_MAX_HZ else flat_tol)
         for f, x, lv in zip(hz, m["tone_lobe_snr_db"], expected)
     ]
     return hz, expected, devs, tols

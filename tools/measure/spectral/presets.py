@@ -11,11 +11,11 @@ import os
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
 from design_crfb import NTF_PRESETS, TARGET_ANCHORS, load_designs, preset_design
+from dsm_analysis import LEVEL_CHECK_MAX_HZ
 
 from .analysis import bitexact_mismatches
 from .common import DIRECT_RATES, N_SAMPLES, ORDERS, TMP_DIR, Section, run_harness
 from .signal import (
-    LEVEL_CHECK_MAX_HZ,
     PRODUCTION_MARGIN_DB,
     _fmt_level,
     _fmt_ratio,

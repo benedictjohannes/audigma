@@ -17,10 +17,10 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-from dsm_analysis import B_AUDIO_HZ, analysis_window, analyze_components
+from dsm_analysis import B_AUDIO_HZ, analysis_window, analyze_components, level_tolerance_db
 
 from .common import DIRECT_RATES, N_SAMPLES, ORDERS, TMP_DIR, Section, run_harness
-from .signal import PRODUCTION_MARGIN_DB, _level_tolerance_db, _run_one
+from .signal import PRODUCTION_MARGIN_DB, _run_one
 
 # (id, harness --source, margin M, realistic). The hottest sine runs at the default M and at M = 0.
 STIMULI = [
@@ -34,7 +34,6 @@ STIMULI = [
 LABELS = {
     "sine_-6": "1 kHz sine -6 dBFS",
     "sine_-3": "1 kHz sine -3 dBFS",
-    "sine_max": "1 kHz sine at highest shipped L",
     "ones": "all ones (100%, DC)",
     "square": "square 100% (~1 kHz)",
 }
@@ -42,6 +41,15 @@ LABELS = {
 
 def _db(x):
     return 20.0 * np.log10(max(float(x), 1e-300))
+
+
+def _label(r):
+    """Stimulus label; a sine shows its level where the harness clamped it to the highest shipped `L`."""
+    if r["id"] == "sine_max":
+        return f"1 kHz sine at highest shipped L ({r['src']['level_dbfs']:.2f} dBFS)"
+    if r["id"] == "sine_-3" and r["src"]["level_dbfs"] != -3.0:
+        return f"1 kHz sine -3 dBFS, clamped to highest shipped L ({r['src']['level_dbfs']:.2f} dBFS)"
+    return LABELS[r["id"]]
 
 
 def _source_noise(x, k, fs):
@@ -123,7 +131,7 @@ def _run_dsd(harness_bin, order, rate_str, sid, source, margin, realistic):
         row["lobe_snr_db"] = m["tone_lobe_snr_db"][0]
         row["noise_db"] = m["noise_db"]
         row["level_dev_db"] = row["level_dbfs"] - meta["source"]["level_dbfs"]
-        row["level_tol_db"] = _level_tolerance_db(row["lobe_snr_db"], meta["source"]["level_dbfs"])
+        row["level_tol_db"] = level_tolerance_db(row["lobe_snr_db"], meta["source"]["level_dbfs"])
     pcm_out.unlink()
     return row
 
@@ -156,7 +164,7 @@ def run(harness_bin):
             r["pcm_overloads"] = p["overloads"]
             r["pcm_noise_db"] = p["noise_db"]
             r["vs_pcm_db"] = r["level_dbfs"] - r["pcm_level_dbfs"]
-            r["vs_pcm_tol_db"] = _level_tolerance_db(
+            r["vs_pcm_tol_db"] = level_tolerance_db(
                 min(r["lobe_snr_db"], p["tone_lobe_snr_db"][0]), r["src"]["level_dbfs"]
             )
 
@@ -251,7 +259,8 @@ stream decimates to 0 dBFS PCM (`Design.md §1.6`), so a source at `S` dBFS reac
 
 **Sources** (generated in the harness at the target rate, the same rate the chain remodulates to):
 - *Realistic:* a coherent 1 kHz sine through a production modulator at the source rate with TPDF dither (seed
-  {sines[0]["src"]["dither_seed"]}, independent of the target's): -6 dBFS (Scarlet Book 0 dB SACD, 50% modulation), -3 dBFS (SACD +3 dB maximum)
+  {sines[0]["src"]["dither_seed"]}, independent of the target's): -6 dBFS (Scarlet Book 0 dB SACD, 50% modulation), -3 dBFS (SACD +3 dB maximum;
+  where no shipped modulator at the rate is stable at -3 dBFS, the highest shipped `L` instead, marked in the Stimulus column)
   and the highest `L` of any shipped order and NTF preset at that rate (§4.3 table). The source modulator is the target's
   order with the `reference` preset where its `L` covers the level, otherwise the shipped modulator with the highest `L`
   (column "Source"). Records: N = 2^20 bits after the chain settled (the DC blocker for 30 time constants,
@@ -284,9 +293,7 @@ reported, not gated.
         for r in rows:
             if r["order"] != order:
                 continue
-            label = LABELS[r["id"]]
-            if r["id"] == "sine_max":
-                label += f" ({r['src']['level_dbfs']:.2f} dBFS)"
+            label = _label(r)
             lv = f"{r['level_dev_db']:+.4f}" if r["realistic"] else "—"
             vp = f"{r['vs_pcm_db']:+.4f}" if r["realistic"] else "—"
             text += (
@@ -311,7 +318,7 @@ peak, total RMS and the in-band (20 Hz-20 kHz) and ultrasonic (above 20 kHz) RMS
         if not r["realistic"] or r["margin"] != PRODUCTION_MARGIN_DB:
             continue
         s = r["source_noise"]
-        label = LABELS[r["id"]] if r["id"] != "sine_max" else f"1 kHz sine {r['src']['level_dbfs']:.2f} dBFS (max)"
+        label = _label(r) if r["id"] != "sine_max" else f"1 kHz sine {r['src']['level_dbfs']:.2f} dBFS (max)"
         text += (
             f"| {r['order']} | {r['rate'].upper()} | {r['meta']['intermediate_rate_hz'] / 1e3:g} | {label} | {_source_name(r['src'])} | "
             f"{s['tone_dbfs']:.3f} | {s['peak_over_tone_db']:+.3f} | {s['noise_peak_dbfs']:.1f} | {s['noise_rms_dbfs']:.1f} | "

@@ -23,6 +23,11 @@ Running the script designs every `[resampler] modulator_ntf` preset (Design.md �
 writes `crfb_designs.json`; `export_tables.py` turns that file into `tables.rs`. The sweep takes tens of minutes, so
 the committed JSON pins the coefficients that were measured: a different numpy/scipy could move the synthesis
 slightly and invalidate a stored L.
+
+A full run also leaves its measurements in CACHE_DIR (gitignored, ~1.5 GB): every sweep point with its confirmed L and
+the bitstream of every quality-gate record. `--reselect` re-analyses those records and re-selects the presets with the
+current evaluation and selection rules, without measuring; it refuses a cache measured with other measurement
+parameters.
 """
 
 import argparse
@@ -31,6 +36,7 @@ import json
 import math
 import os
 import platform
+import shutil
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -41,19 +47,23 @@ from dsm_analysis import (
     AUDIBILITY_DR_A_DB,
     AUDIBILITY_SPUR_DBFS,
     FLOOR_MARGIN_DB,
+    LEVEL_CHECK_MAX_HZ,
+    LEVEL_TOL_DB,
     TRANSPARENCY_NOISE_DBFS,
     TRANSPARENCY_SPUR_DBFS,
     analysis_floor_snr_db,
     analyze_components,
     analyze_record,
     feedback_gammas,
+    level_tolerance_db,
     simulate_crfb,
 )
 from scipy.optimize import root_scalar
 
 B_AUDIO_HZ = 20000.0
 DESIGNS_PATH = Path(__file__).resolve().parent / "crfb_designs.json"
-DESIGNS_SCHEMA = 3
+DESIGNS_SCHEMA = 4
+CACHE_DIR = Path(__file__).resolve().parent / ".cache"
 
 ORDERS = (5, 7)
 RATES = (
@@ -76,7 +86,8 @@ H_INF_FLOOR = 1.10
 # One step moves the in-band noise by ~1.7 dB and L by ~0.1 dB (Design.md §4.3); finer steps only select on the
 # noise of the measurement.
 H_INF_STEP = 0.01
-# Anchors (Design.md §8.6) each targeted preset must meet, as checked by `measure_quality`.
+# Anchors (Design.md §8.6) each targeted preset must meet, as evaluated by `evaluate_quality`. Every targeted preset must
+# also pass the tone level check (`level`), as the signal and presets reports require of every record.
 TARGET_ANCHORS = {
     "reference": ("audibility", "transparency"),
     "comfortable": ("audibility",),
@@ -120,7 +131,13 @@ MSA_STATE_BOUND = 50.0
 # left out: the DC blocker (Design.md §4.1) removes them before the modulator. Levels are dB re the PCM full scale,
 # which reaches the modulator at L - M; the cascade ahead of the modulator is linear and flat in band, so it is left out.
 GATE_SAMPLES = 1 << 20
+# Settling bits after the fade-in, before the analysed record starts.
 GATE_WARMUP = 1 << 17
+# Raised-cosine fade-in of every record, in seconds. An abrupt start at some tone phases leaves a DC offset in the
+# integrators that persists through the whole record (about -6 dB DR (A) at DSD64 5th order, 1 kHz at -60 dBFS), which
+# the production chain does not show: its DC blocker's onset transient cancels the offset. DR (A) at DSD64 was identical
+# from 5 to 40 ms, so 10 ms leaves margin; it is a time, so the ramp has the same shape at every rate.
+GATE_FADE_S = 0.010
 # Default `[gain] dsd_safety_margin_db` (Design.md §4.4), the margin the signal report gates at.
 GATE_MARGIN_DB = 0.25
 GATE_SWEEP_DBFS = (0.0, -1.0, -3.0, -6.0, -10.0, -20.0, -40.0, -60.0, -80.0, -100.0, -120.0)
@@ -232,54 +249,79 @@ def _gate_stimuli(f_bit_hz):
     return out
 
 
-def measure_quality(res, limit_dbfs):
-    """Quality anchors (Design.md §8.6) of a modulator whose PCM full scale reaches it at `limit_dbfs` - M.
+def _gate_bin(f_hz, n, f_bit_hz):
+    return int(round(f_hz * n / f_bit_hz))
 
-    Same reductions as the signal report's tier check: DR (A) from the -60 dBFS tone, the worst spur, noise and
-    harmonic/IMD level over every record; levels within FLOOR_MARGIN_DB of the analysis floor count as that bound.
-    Returns the levels, `audibility` / `transparency` (anchor met) and the 0 dBFS SINAD, or {"overload": id} if a
-    record diverged.
+
+def gate_records(res, limit_dbfs):
+    """The quality-gate records of a modulator whose PCM full scale reaches it at `limit_dbfs` - M.
+
+    Returns {id: analysed bits packed with `np.packbits`, fade-in and warm-up cut off}, or None if a record diverged.
     """
     kernel = _loop_kernel()
     order, g, gamma, b1 = _loop_args(res)
     f_bit = res["f_bit_hz"]
+    fade = math.ceil(GATE_FADE_S * f_bit)
+    warmup = fade + GATE_WARMUP
     recs = {}
     for sid, tones, margin, n in _gate_stimuli(f_bit):
-        gain_db = limit_dbfs - margin
-        t = np.arange(-GATE_WARMUP, n, dtype=float)
+        t = np.arange(-warmup, n, dtype=float)
         u = np.zeros(len(t))
-        bins = []
         for f, db in tones:
-            k = int(round(f * n / f_bit))
-            bins.append(k)
-            u += 10.0 ** ((db + gain_db) / 20.0) * np.sin(2.0 * np.pi * k * t / n)
+            u += 10.0 ** ((db + limit_dbfs - margin) / 20.0) * np.sin(2.0 * np.pi * _gate_bin(f, n, f_bit) * t / n)
+        u[:fade] *= 0.5 - 0.5 * np.cos(np.pi * np.arange(fade) / fade)
         d = np.random.default_rng(GATE_DITHER_SEED).triangular(-MSA_DITHER_PEAK, 0.0, MSA_DITHER_PEAK, len(t))
         bits = np.empty(len(t), dtype=np.uint8)
         if kernel(order, g, gamma, b1, u, d, MSA_STATE_BOUND, bits) >= 0:
-            return {"overload": sid}
-        recs[sid] = analyze_components(np.where(bits[GATE_WARMUP:] == 1, 1.0, -1.0), f_bit, bins, ref_db=gain_db)
+            return None
+        recs[sid] = np.packbits(bits[warmup:])
+    return recs
+
+
+def evaluate_quality(res, limit_dbfs, recs):
+    """Quality anchors (Design.md §8.6) and tone level check of the gate records `recs` (from `gate_records`).
+
+    Same reductions as the signal report's tier check: DR (A) from the -60 dBFS tone, the worst spur, noise and
+    harmonic/IMD level over every record; levels within FLOOR_MARGIN_DB of the analysis floor count as that bound.
+    The level check is the reports' one for tones up to LEVEL_CHECK_MAX_HZ; the higher (CCIF) tones are held to the
+    chain flatness there, which belongs to the cascade the gate leaves out. Returns the levels, `audibility` /
+    `transparency` (anchor met), `level` (every checked tone within tolerance) with the worst excess over the
+    tolerance, and the 0 dBFS SINAD.
+    """
+    f_bit = res["f_bit_hz"]
+    ana = {}
+    level_excess = -math.inf
+    for sid, tones, margin, n in _gate_stimuli(f_bit):
+        v = np.where(np.unpackbits(recs[sid], count=n) == 1, 1.0, -1.0)
+        a = analyze_components(v, f_bit, [_gate_bin(f, n, f_bit) for f, _ in tones], ref_db=limit_dbfs - margin)
+        for (f, db), lv, snr in zip(tones, a["tone_levels_db"], a["tone_lobe_snr_db"]):
+            if f <= LEVEL_CHECK_MAX_HZ:
+                level_excess = max(level_excess, abs(lv - db) - level_tolerance_db(snr, db))
+        ana[sid] = a
 
     # Analysis floor as the signal report derives it: the synthetic record at -6 dB modulator level, re PCM full scale.
-    k_1k = int(round(1000.0 * GATE_SAMPLES / f_bit))
+    k_1k = _gate_bin(1000.0, GATE_SAMPLES, f_bit)
     floor = -6.0 - analysis_floor_snr_db(res, f_bit, GATE_SAMPLES, k_1k, -6.0) - (limit_dbfs - GATE_MARGIN_DB)
 
     def bounded(x):
         return max(x, floor + FLOOR_MARGIN_DB)
 
-    dr = min(-recs[GATE_DR_ID]["thdn_a_db"], -(floor + FLOOR_MARGIN_DB))
-    spur = max(r["spur_db"] for r in recs.values())
-    noise = max(bounded(r["noise_db"]) for r in recs.values())
-    dist = max(bounded(x) for r in recs.values() for x in (r.get("harm_db"), r.get("imd_level_db")) if x is not None)
+    dr = min(-ana[GATE_DR_ID]["thdn_a_db"], -(floor + FLOOR_MARGIN_DB))
+    spur = max(r["spur_db"] for r in ana.values())
+    noise = max(bounded(r["noise_db"]) for r in ana.values())
+    dist = max(bounded(x) for r in ana.values() for x in (r.get("harm_db"), r.get("imd_level_db")) if x is not None)
     return {
         "dr_a_db": dr,
         "spur_dbfs": spur,
         "noise_dbfs": noise,
         "distortion_dbfs": dist,
-        "sinad_0dbfs_db": recs["1k_0"]["sinad_db"],
+        "sinad_0dbfs_db": ana["1k_0"]["sinad_db"],
+        "level_excess_db": float(level_excess),
         "audibility": bool(dr >= AUDIBILITY_DR_A_DB and spur <= AUDIBILITY_SPUR_DBFS),
         "transparency": bool(
             noise <= TRANSPARENCY_NOISE_DBFS and dist <= TRANSPARENCY_NOISE_DBFS and spur <= TRANSPARENCY_SPUR_DBFS
         ),
+        "level": bool(level_excess <= 0.0),
     }
 
 
@@ -410,8 +452,8 @@ COEFFICIENT_KEYS = ("g1", "g2", "g3", "a", "gamma", "b1")
 
 # Robust picks. A single MSA climb is one trajectory per dither sequence, so neighbouring H_inf differ by +-0.25-0.5 dB
 # and the best of many points is biased upwards (one H_inf passed its climb, then overloaded at L with the gate's
-# dither). The anchor gate has the same problem near the floor: one dither sequence per record, and DR (A) jumps by up
-# to 25 dB between neighbouring H_inf there (a pick at 121.9 dB measured 118.9 dB on the production chain).
+# dither). The anchor gate has the same problem: one dither sequence per record, and DR (A) moves by up to ~7 dB
+# between neighbouring H_inf.
 # - L: each point takes the lowest climb result within +-WINDOW_STEPS swept grid steps, then must hold at that level
 #   for every MSA stimulus with each of L_CONFIRM_SEEDS and in every quality-gate record; it is lowered in MSA_STEP_DB
 #   steps until it does.
@@ -427,6 +469,14 @@ COEFFICIENT_KEYS = ("g1", "g2", "g3", "a", "gamma", "b1")
 #   protective side.
 WINDOW_STEPS = 1
 L_CONFIRM_SEEDS = tuple(range(3, 11))
+# Price of L in the selection, in dB of DR (A) per MSA_STEP_DB of L. One grid step of L buys about 1 dB of DR (A) at
+# DSD64 but up to ~20 dB at DSD128 and above, and the highest L of a sweep is partly a lucky climb (L scatters by a grid
+# step or two between neighbouring designs). So a targeted preset gives up L one passing level at a time, as long as
+# each step buys at least this much DR (A).
+L_STEP_PRICE_DR_DB = 3.0
+# Most L a targeted preset gives up below its highest passing L, whatever DR (A) that would buy. `comfortable` exists
+# for headroom, so it keeps L within 0.5 dB of the most its anchors allow; `reference` has no cap.
+L_MAX_GIVE_UP_DB = {"comfortable": 0.5}
 
 
 def h_inf_grid():
@@ -482,37 +532,55 @@ def _msa_holds(res, level_dbfs):
 
 
 def settle_point(climb, window_dbfs):
-    """Phase 2 of a sweep point: L from the window value, confirmed (see WINDOW_STEPS), and the anchors at that L."""
+    """Phase 2 of a sweep point: L from the window value, confirmed (see WINDOW_STEPS), and the gate records at that L.
+
+    Returns the point (with its `design`) and its gate records (`gate_records`; None for an invalid point).
+    """
     point = {"H_inf": climb["H_inf"]}
     if "error" in climb:
-        return {**point, "error": climb["error"]}
+        return {**point, "error": climb["error"]}, None
     if window_dbfs is None:
-        return {**point, "msa_dbfs": climb["msa_dbfs"], "error": "invalid design within the L window"}
+        return {**point, "msa_dbfs": climb["msa_dbfs"], "error": "invalid design within the L window"}, None
     res = climb["design"]
     level = window_dbfs
     while level >= MSA_MIN_DBFS:
         if _msa_holds(res, level):
-            quality = measure_quality(res, level)
-            if "overload" not in quality:
-                return {
+            recs = gate_records(res, level)
+            if recs is not None:
+                point = {
                     **point,
                     "msa_dbfs": climb["msa_dbfs"],
                     "window_msa_dbfs": window_dbfs,
                     "max_stable_input_dbfs": level,
-                    **quality,
-                    "coefficients": {k: res[k] for k in COEFFICIENT_KEYS if k in res},
+                    "design": res,
                 }
+                return point, recs
         level -= MSA_STEP_DB
-    return {**point, "msa_dbfs": climb["msa_dbfs"], "error": f"no confirmed level down to {MSA_MIN_DBFS} dBFS"}
+    return {**point, "msa_dbfs": climb["msa_dbfs"], "error": f"no confirmed level down to {MSA_MIN_DBFS} dBFS"}, None
+
+
+def evaluate_point(point, recs):
+    """A settled point (`settle_point`) with its gate quality (`evaluate_quality`) and coefficients, without `design`."""
+    out = {k: v for k, v in point.items() if k != "design"}
+    if "error" in point:
+        return out
+    res = point["design"]
+    return {
+        **out,
+        **evaluate_quality(res, point["max_stable_input_dbfs"], recs),
+        "coefficients": {k: res[k] for k in COEFFICIENT_KEYS if k in res},
+    }
 
 
 def select_presets(sweep):
-    """The design of every `modulator_ntf` preset from one cell's sweep (points as returned by `settle_point`).
+    """The design of every `modulator_ntf` preset from one cell's sweep (points as returned by `evaluate_point`).
 
-    Targeted presets: among points at or below the baseline H_inf that meet the preset's anchors throughout their window
-    (see WINDOW_STEPS) and keep L at least the baseline's, take the highest L; on that L (the MSA_STEP_DB grid makes
-    plateaus), the highest H_inf, which keeps the most in-band noise shaping for no loss of L. With no such point the
-    baseline is kept (`meets_target` false).
+    Targeted presets: the points at or below the baseline H_inf that meet the preset's anchors and the level check
+    throughout their window (see WINDOW_STEPS) and keep L at least the baseline's pass. Each passing L level offers its
+    highest H_inf, which keeps the most in-band noise shaping for that L. Starting from the highest L, the pick moves to
+    the next lower passing level while that buys at least L_STEP_PRICE_DR_DB of DR (A) per MSA_STEP_DB of L given up,
+    and never below the preset's L_MAX_GIVE_UP_DB under the highest L. With no passing point the baseline is kept
+    (`meets_target` false).
     """
     by_h = {p["H_inf"]: p for p in sweep}
     baseline = by_h[H_INF_BASELINE]
@@ -520,7 +588,7 @@ def select_presets(sweep):
         raise ValueError(f"baseline H_inf {H_INF_BASELINE} is not a valid design: {baseline}")
 
     def meets(p, anchors):
-        return "error" not in p and all(p[a] for a in anchors)
+        return "error" not in p and p["level"] and all(p[a] for a in anchors)
 
     chosen = {}
     for preset, anchors in TARGET_ANCHORS.items():
@@ -532,8 +600,20 @@ def select_presets(sweep):
             and p["max_stable_input_dbfs"] >= baseline["max_stable_input_dbfs"]
         ]
         if passing:
-            best = max(p["max_stable_input_dbfs"] for p in passing)
-            pick = max((p for p in passing if p["max_stable_input_dbfs"] == best), key=lambda p: p["H_inf"])
+            levels = sorted({p["max_stable_input_dbfs"] for p in passing}, reverse=True)
+            cap = L_MAX_GIVE_UP_DB.get(preset)
+            if cap is not None:
+                levels = [lv for lv in levels if lv >= levels[0] - cap]
+            offer = {
+                lv: max((p for p in passing if p["max_stable_input_dbfs"] == lv), key=lambda p: p["H_inf"])
+                for lv in levels
+            }
+            pick = offer[levels[0]]
+            for lv in levels[1:]:
+                steps = (pick["max_stable_input_dbfs"] - lv) / MSA_STEP_DB
+                if offer[lv]["dr_a_db"] - pick["dr_a_db"] < L_STEP_PRICE_DR_DB * steps:
+                    break
+                pick = offer[lv]
         else:
             pick = baseline
         chosen[preset] = {**pick, "meets_target": bool(passing)}
@@ -545,13 +625,12 @@ def select_presets(sweep):
     return chosen
 
 
-def _parameters():
+def _measurement_parameters():
+    """Everything the cached measurements depend on (`--reselect` refuses a cache measured with others)."""
     return {
-        "h_inf_baseline": H_INF_BASELINE,
-        "h_inf_floor": H_INF_FLOOR,
-        "h_inf_step": H_INF_STEP,
-        "fixed_h_inf": FIXED_H_INF,
-        "target_anchors": TARGET_ANCHORS,
+        "orders": ORDERS,
+        "rates": RATES,
+        "h_inf_grid": h_inf_grid(),
         "msa": {
             "stimuli_hz": MSA_STIMULI_HZ,
             "samples": MSA_SAMPLES,
@@ -568,15 +647,44 @@ def _parameters():
         "gate": {
             "samples": GATE_SAMPLES,
             "warmup": GATE_WARMUP,
+            "fade_s": GATE_FADE_S,
             "margin_db": GATE_MARGIN_DB,
             "sweep_dbfs": GATE_SWEEP_DBFS,
-            "dr_stimulus": GATE_DR_ID,
             "imd": GATE_IMD,
             "dither_seed": GATE_DITHER_SEED,
-            "audibility": {"dr_a_db": AUDIBILITY_DR_A_DB, "spur_dbfs": AUDIBILITY_SPUR_DBFS},
-            "transparency": {"noise_dbfs": TRANSPARENCY_NOISE_DBFS, "spur_dbfs": TRANSPARENCY_SPUR_DBFS},
         },
     }
+
+
+def _parameters():
+    return {
+        "h_inf_baseline": H_INF_BASELINE,
+        "h_inf_floor": H_INF_FLOOR,
+        "h_inf_step": H_INF_STEP,
+        "fixed_h_inf": FIXED_H_INF,
+        "measurement": _measurement_parameters(),
+        "selection": {
+            "target_anchors": TARGET_ANCHORS,
+            "dr_stimulus": GATE_DR_ID,
+            "audibility": {"dr_a_db": AUDIBILITY_DR_A_DB, "spur_dbfs": AUDIBILITY_SPUR_DBFS},
+            "transparency": {"noise_dbfs": TRANSPARENCY_NOISE_DBFS, "spur_dbfs": TRANSPARENCY_SPUR_DBFS},
+            "level": {"tol_db": LEVEL_TOL_DB, "check_max_hz": LEVEL_CHECK_MAX_HZ},
+            "l_step_price_dr_db": L_STEP_PRICE_DR_DB,
+            "l_max_give_up_db": L_MAX_GIVE_UP_DB,
+        },
+    }
+
+
+def _bits_path(key):
+    order, name, _, h = key
+    return CACHE_DIR / "bits" / f"{order}_{name}_{h:.2f}.npz"
+
+
+def _status(point):
+    return point.get("error") or (
+        f"L {point['max_stable_input_dbfs']:6.2f} (climb {point['msa_dbfs']:6.2f}), DR(A) {point['dr_a_db']:6.1f}, "
+        f"noise {point['noise_dbfs']:7.1f}, spur {point['spur_dbfs']:7.1f}, level {point['level_excess_db']:+.4f}"
+    )
 
 
 def _climb_job(args):
@@ -585,19 +693,46 @@ def _climb_job(args):
 
 def _settle_job(args):
     key, climb, window_dbfs = args
-    return key, settle_point(climb, window_dbfs)
+    point, recs = settle_point(climb, window_dbfs)
+    if recs is not None:
+        np.savez(_bits_path(key), **recs)
+    return key, point, evaluate_point(point, recs)
+
+
+def _evaluate_job(args):
+    key, point = args
+    recs = None
+    if "error" not in point:
+        with np.load(_bits_path(key)) as z:
+            recs = {sid: z[sid] for sid in z.files}
+    return key, evaluate_point(point, recs)
+
+
+def _versions():
+    import numba
+
+    return {
+        "python": platform.python_version(),
+        "numpy": np.__version__,
+        "scipy": scipy.__version__,
+        "numba": numba.__version__,
+    }
 
 
 def design_all(jobs):
-    """Sweeps every order x rate over `h_inf_grid` on `jobs` processes and selects the presets.
+    """Sweeps every order x rate over `h_inf_grid` on `jobs` processes, caches the measurements and selects the presets.
 
-    Phase 1 climbs every point; phase 2 needs a point's neighbours, so it starts once phase 1 is complete.
+    Phase 1 climbs every point; phase 2 needs a point's neighbours, so it starts once phase 1 is complete. Returns the
+    designs and the package versions that measured them.
     """
     _loop_kernel()  # compile (and cache) once before the workers start
     tasks = [(order, name, f_bit, h) for order in ORDERS for name, f_bit in RATES for h in h_inf_grid()]
     # Slowest first: high rates run the longest two-tone records, low H_inf the longest MSA climbs.
     tasks.sort(key=lambda t: (-t[2], t[3]))
-    climbs, points = {}, {}
+    # The index is written last, so an interrupted run leaves no usable cache.
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    (CACHE_DIR / "bits").mkdir(parents=True)
+    climbs, settled, points = {}, {}, {}
     with ProcessPoolExecutor(jobs) as ex:
         for done, (key, climb) in enumerate(ex.map(_climb_job, tasks), 1):
             climbs[key] = climb
@@ -610,15 +745,45 @@ def design_all(jobs):
             return window_msa_dbfs({hh: climbs[(order, name, f_bit, hh)] for hh in h_inf_grid()}, h)
 
         settle_tasks = [(key, climbs[key], window_of(key)) for key in tasks]
-        for done, (key, point) in enumerate(ex.map(_settle_job, settle_tasks), 1):
-            points[key] = point
+        for done, (key, point, evaluated) in enumerate(ex.map(_settle_job, settle_tasks), 1):
+            settled[key], points[key] = point, evaluated
             order, name, _, h = key
-            status = point.get("error") or (
-                f"L {point['max_stable_input_dbfs']:6.2f} (climb {point['msa_dbfs']:6.2f}), "
-                f"DR(A) {point['dr_a_db']:6.1f}, noise {point['noise_dbfs']:7.1f}, spur {point['spur_dbfs']:7.1f}"
+            print(
+                f"[2: {done:3d}/{len(tasks)}] order {order} {name:10s} H_inf {h:.2f}: {_status(evaluated)}", flush=True
             )
-            print(f"[2: {done:3d}/{len(tasks)}] order {order} {name:10s} H_inf {h:.2f}: {status}", flush=True)
 
+    versions = _versions()
+    index = {
+        "measurement": _measurement_parameters(),
+        "versions": versions,
+        "points": [{"key": list(key), **settled[key]} for key in tasks],
+    }
+    (CACHE_DIR / "index.json").write_text(json.dumps(index))
+    return _select_all(points), versions
+
+
+def reselect(jobs):
+    """Re-evaluates the cached gate records (`design_all`) and re-selects the presets with the current rules.
+
+    Returns the designs and the package versions that measured them.
+    """
+    path = CACHE_DIR / "index.json"
+    if not path.exists():
+        raise SystemExit(f"{path}: no complete measurement cache; run design_crfb.py without --reselect")
+    index = json.loads(path.read_text())
+    if index["measurement"] != json.loads(json.dumps(_measurement_parameters())):
+        raise SystemExit(f"{path}: measured with other measurement parameters; run design_crfb.py without --reselect")
+    items = [((*p.pop("key"),), p) for p in index["points"]]
+    points = {}
+    with ProcessPoolExecutor(jobs) as ex:
+        for done, (key, evaluated) in enumerate(ex.map(_evaluate_job, items), 1):
+            points[key] = evaluated
+            order, name, _, h = key
+            print(f"[{done:3d}/{len(items)}] order {order} {name:10s} H_inf {h:.2f}: {_status(evaluated)}", flush=True)
+    return _select_all(points), index["versions"]
+
+
+def _select_all(points):
     designs = {}
     for order in ORDERS:
         for name, f_bit in RATES:
@@ -666,20 +831,18 @@ def main():
         help="worker processes (each needs up to ~0.5 GB at DSD512)",
     )
     ap.add_argument("--out", type=Path, default=DESIGNS_PATH)
+    ap.add_argument(
+        "--reselect",
+        action="store_true",
+        help="re-evaluate and re-select from the measurement cache of the last full run, without measuring",
+    )
     args = ap.parse_args()
 
-    import numba
-
-    designs = design_all(args.jobs)
+    designs, versions = reselect(args.jobs) if args.reselect else design_all(args.jobs)
     data = {
         "schema": DESIGNS_SCHEMA,
         "generated_by": "tools/design/design_crfb.py",
-        "versions": {
-            "python": platform.python_version(),
-            "numpy": np.__version__,
-            "scipy": scipy.__version__,
-            "numba": numba.__version__,
-        },
+        "versions": versions,
         "parameters": _parameters(),
         "designs": designs,
     }

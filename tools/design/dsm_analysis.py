@@ -34,6 +34,22 @@ AUDIBILITY_SPUR_DBFS = -120.0
 # Anchor 2, 24-bit transparency: a TPDF-dithered 24-bit quantizer's in-band noise is -141.5 dBFS.
 TRANSPARENCY_NOISE_DBFS = -141.0
 TRANSPARENCY_SPUR_DBFS = -141.0
+# Tone level check (signal report and NTF quality gate): the measured tone level must match the requested one, within a
+# tolerance plus the reading error the tone bin allows: 3 sigma of the noise inside the tone lobe, plus a coherent in-bin
+# component up to TRANSPARENCY_SPUR_DBFS (one the quality gate accepts; the lobe noise estimate cannot see it). Tones up
+# to LEVEL_CHECK_MAX_HZ: LEVEL_TOL_DB (method check: gain staging, cascade DC gain, DC blocker). Above it the reports
+# apply the chain flatness requirement of the rate's tier instead (the modulator's signal transfer function lifts
+# 19-20 kHz by up to +0.015 dB at DSD64).
+LEVEL_TOL_DB = 0.01
+LEVEL_CHECK_MAX_HZ = 10_000.0
+
+
+def level_tolerance_db(lobe_snr_db, level_dbfs, tol_db=LEVEL_TOL_DB):
+    """Allowed |measured - requested| level (dB) of a tone at `level_dbfs` whose lobe SNR is `lobe_snr_db`."""
+    noise = 3 * 10 ** (-lobe_snr_db / 20)
+    coherent = 10 ** ((TRANSPARENCY_SPUR_DBFS - level_dbfs) / 20)
+    return tol_db + 20 * np.log10(1 + noise + coherent)
+
 
 _NUTTALL_C1 = (0.355768, 0.487396, 0.144232, 0.012604)
 

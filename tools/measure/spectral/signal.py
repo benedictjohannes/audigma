@@ -20,11 +20,14 @@ from dsm_analysis import (
     AUDIBILITY_DR_A_DB,
     AUDIBILITY_SPUR_DBFS,
     FLOOR_MARGIN_DB,
+    LEVEL_CHECK_MAX_HZ,
+    LEVEL_TOL_DB,
     SPUR_LOCAL_BINS,
     TRANSPARENCY_NOISE_DBFS,
     TRANSPARENCY_SPUR_DBFS,
     analysis_floor_snr_db,
     analyze_components,
+    level_tolerance_db,
     spur_prominence_noise_db,
 )
 
@@ -47,20 +50,6 @@ DC_DBFS = [-40.0, -80.0]
 # The DC blocker must leave at most this fraction of a DC offset (method check for O7; the chain settles for 30 blocker time
 # constants, -261 dB, so anything left is the record's own low-frequency noise).
 DC_REMOVED_DB = 60.0
-# Measured tone level must match the requested one, within a tolerance plus the reading error the tone bin allows: 3 sigma
-# of the noise inside the tone lobe, plus a coherent in-bin component up to TRANSPARENCY_SPUR_DBFS (one the quality gate
-# accepts; the lobe noise estimate cannot see it). Tones up to LEVEL_CHECK_MAX_HZ: LEVEL_TOL_DB (method check: gain
-# staging, cascade DC gain, DC blocker). Above it: the chain flatness requirement CHAIN_FLATNESS_DB of the rate's tier
-# (the modulator's signal transfer function lifts 19-20 kHz by up to +0.015 dB at DSD64).
-LEVEL_TOL_DB = 0.01
-LEVEL_CHECK_MAX_HZ = 10_000.0
-
-
-def _level_tolerance_db(lobe_snr_db, level_dbfs, tol_db=LEVEL_TOL_DB):
-    noise = 3 * 10 ** (-lobe_snr_db / 20)
-    coherent = 10 ** ((TRANSPARENCY_SPUR_DBFS - level_dbfs) / 20)
-    return tol_db + 20 * np.log10(1 + noise + coherent)
-
 
 # Two-tone records are longer so the SMPTE 60 Hz sidebands are resolved at every rate (bin ~2.7-2.9 Hz).
 RATE_MULT = {"dsd64": 1, "dsd128": 2, "dsd256": 4, "dsd512": 8}
@@ -135,7 +124,7 @@ def _run_one(harness_bin, order, rate_str, sid, tones, margin, dither, long, dc_
     tone_hz = [t["f_hz"] for t in meta["tones"] if t["f_hz"] > 0]
     flat_tol = CHAIN_FLATNESS_DB[quality_tier(rate_str)]
     tols = [
-        _level_tolerance_db(x, lv, LEVEL_TOL_DB if f <= LEVEL_CHECK_MAX_HZ else flat_tol)
+        level_tolerance_db(x, lv, LEVEL_TOL_DB if f <= LEVEL_CHECK_MAX_HZ else flat_tol)
         for f, x, lv in zip(tone_hz, m["tone_lobe_snr_db"], expected)
     ]
     devs = [a - b for a, b in zip(m["tone_levels_db"], expected)]

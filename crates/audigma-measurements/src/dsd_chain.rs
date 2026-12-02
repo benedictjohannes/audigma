@@ -205,7 +205,8 @@ fn shipped_limits(bit_rate: DsdBitRateHz) -> Vec<(u8, ModulatorNtf, f64)> {
 
 /// The source modulator for a sine at `level` (`None`: the hottest shipped `L`): the target's order with the
 /// default preset where it is stable at `level`, otherwise the shipped modulator with the highest `L` (ties: the
-/// target's order first, then the preset order of `ModulatorNtf::ALL`). Returns (order, preset, its `L`, level).
+/// target's order first, then the preset order of `ModulatorNtf::ALL`). A `level` above every shipped `L` is clamped
+/// to the highest `L`: no shipped modulator could produce it. Returns (order, preset, its `L`, level).
 fn select_source_modulator(
     bit_rate: DsdBitRateHz,
     target_order: u8,
@@ -228,12 +229,8 @@ fn select_source_modulator(
                     .expect("no default modulator for this order and rate");
             if db <= default_limit {
                 (target_order, ModulatorNtf::Reference, default_limit, db)
-            } else if db <= h_limit {
-                (h_order, h_ntf, h_limit, db)
             } else {
-                panic!(
-                    "no shipped modulator at {bit_rate} is stable at {db} dBFS (highest L {h_limit})"
-                )
+                (h_order, h_ntf, h_limit, db.min(h_limit))
             }
         }
     }
