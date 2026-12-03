@@ -302,6 +302,16 @@
           "items": {
             "$ref": "#/$defs/EqFilterConfig"
           }
+        },
+        "graphical": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GraphicLayout"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -336,6 +346,36 @@
         }
       },
       "additionalProperties": false
+    },
+    "GraphicLayout": {
+      "anyOf": [
+        {
+          "enum": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            10,
+            15,
+            31
+          ]
+        },
+        {
+          "enum": [
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "10",
+            "15",
+            "31",
+            "10_winamp",
+            "6_spotify"
+          ]
+        }
+      ]
     },
     "InputBackend": {
       "type": "string",

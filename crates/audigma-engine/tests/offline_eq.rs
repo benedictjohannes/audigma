@@ -73,6 +73,7 @@ fn with_presets(mut settings: Settings, primary: &str) -> Settings {
                 "boost".to_string(),
                 EqPreset {
                     description: None,
+                    graphical: None,
                     filters: vec![filter(EqFilterType::Peaking, 1_000.0, 6.0)],
                 },
             ),
@@ -80,6 +81,7 @@ fn with_presets(mut settings: Settings, primary: &str) -> Settings {
                 "center".to_string(),
                 EqPreset {
                     description: None,
+                    graphical: None,
                     filters: vec![center],
                 },
             ),

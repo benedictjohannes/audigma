@@ -445,6 +445,7 @@ fn live_pipeline_compiles_the_eq_for_the_running_rate_and_positions() {
             "left".to_string(),
             EqPreset {
                 description: None,
+                graphical: None,
                 filters: vec![EqFilterConfig {
                     filter_type: audigma_dsp::EqFilterType::LowShelf,
                     freq_hz: 100.0,

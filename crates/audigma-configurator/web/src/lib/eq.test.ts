@@ -486,6 +486,37 @@ describe("presetValue / presetTable", () => {
     expect(setDescription(P([]), "hi").description).toBe("hi");
     expect(setDescription(P([], "hi"), "").description).toBeNull();
   });
+  test("graphical survives presetValue -> presetTable, number and string", () => {
+    for (const graphical of [5, "10_winamp"]) {
+      const stored = { description: "d", graphical, filters: [PEAK] };
+      const p = presetValue({ "eq.presets": { a: stored } }, "a");
+      expect(p.graphical).toBe(graphical);
+      expect(presetTable(p)).toEqual(stored);
+    }
+  });
+  test("absent graphical stays absent, junk is dropped", () => {
+    const p = presetValue({ "eq.presets": { a: { filters: [PEAK] } } }, "a");
+    expect("graphical" in p).toBe(false);
+    expect(presetTable(p)).not.toHaveProperty("graphical");
+    const junk = presetValue({ "eq.presets": { a: { graphical: [1], filters: [] } } }, "a");
+    expect("graphical" in junk).toBe(false);
+  });
+  test("graphical survives edits, rename and an import drops it", () => {
+    const set: Values = {
+      "eq.presets": { a: { graphical: 10, filters: [{ ...PEAK, q: 1 }] } },
+    };
+    const edited = setFilterNumber(presetValue(set, "a"), 0, "gain_db", 6);
+    expect(edited.graphical).toBe(10);
+    expect(presetTable(edited)).toMatchObject({ graphical: 10 });
+    expect(setDescription(edited, "x").graphical).toBe(10);
+    expect(renameEdit(set, "a", "z").set["eq.presets.z"]).toEqual({
+      graphical: 10,
+      filters: [{ ...PEAK, q: 1 }],
+    });
+    const imported = importedPreset({ filters: [{ type: "peaking", freq_hz: 1 }] }, "");
+    expect("graphical" in imported).toBe(false);
+    expect(presetTable(imported)).not.toHaveProperty("graphical");
+  });
 });
 
 describe("filter edits", () => {

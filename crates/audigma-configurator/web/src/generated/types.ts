@@ -2,6 +2,7 @@
 
 
 export type EqFilterType = ("peaking" | "low-shelf" | "high-shelf" | "low-pass" | "high-pass" | "notch" | "all-pass")
+export type GraphicLayout = ((4 | 5 | 6 | 7 | 8 | 10 | 15 | 31) | ("4" | "5" | "6" | "7" | "8" | "10" | "15" | "31" | "10_winamp" | "6_spotify"))
 export type InputBackend = "pipewire"
 export type PcmRateHz = number
 export type QuantumFrames = (512 | 1024)
@@ -40,6 +41,7 @@ primary?: (string | null)
 export interface EqPreset {
 description?: (string | null)
 filters?: EqFilterConfig[]
+graphical?: (GraphicLayout | null)
 }
 export interface EqFilterConfig {
 channels?: (string[] | null)

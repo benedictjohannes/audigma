@@ -312,6 +312,7 @@ mod tests {
     fn preset(filters: Vec<EqFilterConfig>) -> EqPreset {
         EqPreset {
             description: None,
+            graphical: None,
             filters,
         }
     }

@@ -375,6 +375,8 @@ export const FILTER_TYPE_SHORT: Record<(typeof FILTER_TYPES)[number], string> = 
 export type FilterValue = { [key: string]: ConfigValue };
 export interface PresetValue {
   description: string | null;
+  /** The graphical layout (`4`, `"10_winamp"`, ...); absent for a parametric preset. */
+  graphical?: number | string;
   filters: FilterValue[];
 }
 export type NumberField = "freq_hz" | "gain_db" | "q";
@@ -388,16 +390,21 @@ export function presetValue(set: Values, name: string): PresetValue {
   const p = isTable(table) ? table[name] : undefined;
   if (!isTable(p)) return { description: null, filters: [] };
   const filters = Array.isArray(p.filters) ? p.filters.filter(isTable) : [];
-  return {
+  const out: PresetValue = {
     description: typeof p.description === "string" ? p.description : null,
     filters: filters as FilterValue[],
   };
+  if (typeof p.graphical === "number" || typeof p.graphical === "string") {
+    out.graphical = p.graphical;
+  }
+  return out;
 }
 
 /** The table to send for `eq.presets.<name>`: no `description` when null or empty. */
 export function presetTable(p: PresetValue): ConfigValue {
   const out: { [key: string]: ConfigValue } = {};
   if (p.description !== null && p.description !== "") out.description = p.description;
+  if (p.graphical !== undefined) out.graphical = p.graphical;
   out.filters = p.filters;
   return out;
 }

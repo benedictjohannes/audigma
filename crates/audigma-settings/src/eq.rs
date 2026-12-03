@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use audigma_dsp::{
     CompiledEq, EQ_DEFAULT_Q, EQ_FC_CLAMP_FRACTION, EQ_MAX_FILTERS_PER_PRESET, EqError, EqFilter,
-    EqFilterType, EqSlot, FilterProblem, PcmRateHz, PreampMode,
+    EqFilterType, EqSlot, FilterProblem, GraphicLayout, PcmRateHz, PreampMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +41,9 @@ pub struct EqConfig {
 #[serde(deny_unknown_fields)]
 pub struct EqPreset {
     pub description: Option<String>,
+    /// A graphical EQ layout (`docs/processing/ParametricEq.md` §10). The layout fixes every
+    /// filter's `type`, `freq_hz` and `q`; only the gains move. Absent means parametric.
+    pub graphical: Option<GraphicLayout>,
     /// May be empty or omitted: a flat preset compiles to no chain.
     #[serde(default)]
     pub filters: Vec<EqFilterConfig>,
@@ -55,14 +58,15 @@ pub struct EqFilterConfig {
     pub filter_type: EqFilterType,
     pub freq_hz: f64,
     pub gain_db: Option<f64>,
-    /// Defaults to [`EQ_DEFAULT_Q`].
+    /// Defaults to [`EQ_DEFAULT_Q`]; in a graphical preset, to the band's Q.
     pub q: Option<f64>,
     /// Channel position tokens of `input.channel_positions`; omitted means every channel.
     pub channels: Option<Vec<String>>,
 }
 
 impl EqFilterConfig {
-    /// The library filter value (defaults filled in, nothing validated).
+    /// The parametric library filter value (an omitted `q` is [`EQ_DEFAULT_Q`], nothing
+    /// validated). A graphical preset resolves its filters through [`EqPreset::to_filters`].
     pub fn to_filter(&self) -> EqFilter {
         EqFilter {
             filter_type: self.filter_type,
@@ -75,14 +79,29 @@ impl EqFilterConfig {
 }
 
 impl EqPreset {
-    /// The filters as library values, in file order.
+    /// The filters as library values, in file order, with an omitted `q` resolved: the band's Q
+    /// in a graphical preset (`EQ_DEFAULT_Q` for a frequency that is no band, which validation
+    /// reports), [`EQ_DEFAULT_Q`] otherwise.
     pub fn to_filters(&self) -> Vec<EqFilter> {
-        self.filters.iter().map(EqFilterConfig::to_filter).collect()
+        self.filters
+            .iter()
+            .map(|f| {
+                let mut filter = f.to_filter();
+                if let (Some(layout), None) = (self.graphical, f.q)
+                    && let Some((_, band)) = layout.band_at(f.freq_hz)
+                {
+                    filter.q = band.q;
+                }
+                filter
+            })
+            .collect()
     }
 
     /// Equal once defaults are filled in (an explicit default `q` is no change).
     pub(crate) fn same_as(&self, other: &Self) -> bool {
-        self.description == other.description && self.to_filters() == other.to_filters()
+        self.description == other.description
+            && self.graphical == other.graphical
+            && self.to_filters() == other.to_filters()
     }
 }
 
@@ -171,13 +190,27 @@ impl EqConfig {
                     ),
                 ));
             }
+            let resolved = preset.to_filters();
+            let mut band_users: Vec<Option<usize>> =
+                vec![None; preset.graphical.map_or(0, |l| l.bands().len())];
             for (index, filter) in preset.filters.iter().enumerate() {
                 let filter_at = format!("{at}.filters[{index}]");
-                if let Err(problem) = filter.to_filter().validate() {
+                if let Err(problem) = resolved[index].validate() {
                     errors.push(SettingsError::invalid(
                         format!("{filter_at}.{}", problem_key(&problem)),
                         problem.to_string(),
                     ));
+                }
+                if let Some(layout) = preset.graphical {
+                    check_graphical(
+                        layout,
+                        filter,
+                        index,
+                        &filter_at,
+                        &mut band_users,
+                        &mut errors,
+                    );
+                    continue;
                 }
                 if let Some(token) = filter
                     .channels
@@ -227,6 +260,74 @@ fn problem_key(problem: &FilterProblem) -> &'static str {
     }
 }
 
+/// The rules a filter of a graphical preset adds to the parametric ones
+/// (`docs/processing/ParametricEq.md` §10): it applies to every channel and sits exactly on a
+/// band of the layout with that band's type and Q, at most once per band. `band_users` holds, per
+/// band, the index of the filter that already set it.
+fn check_graphical(
+    layout: GraphicLayout,
+    filter: &EqFilterConfig,
+    index: usize,
+    filter_at: &str,
+    band_users: &mut [Option<usize>],
+    errors: &mut Vec<SettingsError>,
+) {
+    if filter.channels.is_some() {
+        errors.push(SettingsError::invalid(
+            format!("{filter_at}.channels"),
+            format!(
+                "a graphical preset (layout `{layout}`) applies to every channel; convert it to parametric to set channels"
+            ),
+        ));
+    }
+    let Some((band_index, band)) = layout.band_at(filter.freq_hz) else {
+        let bands: Vec<String> = layout
+            .bands()
+            .iter()
+            .map(|b| b.freq_hz.to_string())
+            .collect();
+        errors.push(SettingsError::invalid(
+            format!("{filter_at}.freq_hz"),
+            format!(
+                "`{}` Hz is not a band of graphical layout `{layout}` (bands: {})",
+                filter.freq_hz,
+                bands.join(", ")
+            ),
+        ));
+        return;
+    };
+    if filter.filter_type != band.filter_type {
+        errors.push(SettingsError::invalid(
+            format!("{filter_at}.type"),
+            format!(
+                "the {} Hz band of graphical layout `{layout}` is `{}`",
+                band.freq_hz, band.filter_type
+            ),
+        ));
+    }
+    if let Some(q) = filter.q
+        && q != band.q
+    {
+        errors.push(SettingsError::invalid(
+            format!("{filter_at}.q"),
+            format!(
+                "the {} Hz band of graphical layout `{layout}` has q {}; omit `q` or write exactly that value",
+                band.freq_hz, band.q
+            ),
+        ));
+    }
+    match band_users[band_index] {
+        Some(first) => errors.push(SettingsError::invalid(
+            format!("{filter_at}.freq_hz"),
+            format!(
+                "the {} Hz band of graphical layout `{layout}` is already set by filters[{first}]",
+                band.freq_hz
+            ),
+        )),
+        None => band_users[band_index] = Some(index),
+    }
+}
+
 fn unknown_channel<S: AsRef<str>>(token: &str, positions: &[S]) -> String {
     let known: Vec<&str> = positions.iter().map(AsRef::as_ref).collect();
     format!(
@@ -242,9 +343,14 @@ pub struct EqExplain {
     pub running_rate: PcmRateHz,
     /// The primary preset, `None` when the slot is off.
     pub primary: Option<String>,
+    /// The graphical layout of the primary preset; `None` when it is parametric or the slot is off.
+    pub primary_graphical: Option<GraphicLayout>,
     /// The overlay preset, `None` when the slot is off or the overlay is ignored (same filters as
     /// the primary).
     pub overlay: Option<String>,
+    /// The graphical layout of the overlay preset; `None` when it is parametric or the overlay is
+    /// not reported.
+    pub overlay_graphical: Option<GraphicLayout>,
     /// [`CompiledEq::peak_gain_db`].
     pub peak_gain_db: f64,
     /// [`CompiledEq::preamp_db`]: the auto-preamp ([`PreampMode::Auto`]) on every config path.
@@ -416,7 +522,9 @@ impl Settings {
         EqExplain {
             running_rate,
             primary: primary.map(str::to_string),
+            primary_graphical: primary.and_then(|name| eq.presets[name].graphical),
             overlay: overlay.map(str::to_string),
+            overlay_graphical: overlay.and_then(|name| eq.presets[name].graphical),
             peak_gain_db: chain.peak_gain_db(),
             preamp_db: chain.preamp_db(),
             clamped,
@@ -721,5 +829,177 @@ channels = ["XX"]
             .compile_eq(&["FL", "FR"], PcmRateHz::PCM_44100, PreampMode::Auto)
             .unwrap_err();
         assert_eq!(e.path(), Some("eq.presets.c.filters[0].channels"));
+    }
+
+    fn band_filter(layout: GraphicLayout, index: usize, gain: f64, with_q: bool) -> String {
+        let band = layout.bands()[index];
+        let q = if with_q {
+            format!("q = {:?}\n", band.q)
+        } else {
+            String::new()
+        };
+        format!(
+            "[[eq.presets.g.filters]]\ntype = \"{}\"\nfreq_hz = {:?}\ngain_db = {gain}\n{q}",
+            band.filter_type.name(),
+            band.freq_hz
+        )
+    }
+
+    #[test]
+    fn graphical_loads_from_an_integer_or_a_string_and_rejects_unknown_layouts() {
+        let int = parse("[eq.presets.g]\ngraphical = 5\n").unwrap();
+        let string = parse("[eq.presets.g]\ngraphical = \"5\"\n").unwrap();
+        assert_eq!(
+            int.eq_config().presets["g"].graphical,
+            Some(GraphicLayout::Bands5)
+        );
+        assert_eq!(int.eq_config().presets, string.eq_config().presets);
+        let e = parse("[eq.presets.g]\ngraphical = 9\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("10_winamp"), "{e}");
+    }
+
+    #[test]
+    fn a_graphical_filter_of_the_wrong_type_is_refused_naming_the_band() {
+        let extra = "[[eq.presets.g.filters]]\ntype = \"peaking\"\nfreq_hz = 80.0\ngain_db = 1\n";
+        let extra = format!("[eq.presets.g]\ngraphical = 5\n{extra}");
+        assert_eq!(error_path(&extra), "eq.presets.g.filters[0].type");
+        let e = parse(&extra).unwrap_err().to_string();
+        assert!(
+            e.contains("80 Hz band") && e.contains("`5`") && e.contains("low-shelf"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_graphical_frequency_off_the_band_table_is_refused_listing_the_bands() {
+        let extra = "[eq.presets.g]\ngraphical = 10\n[[eq.presets.g.filters]]\ntype = \"peaking\"\nfreq_hz = 1000.0001\ngain_db = 1\n";
+        assert_eq!(error_path(extra), "eq.presets.g.filters[0].freq_hz");
+        let e = parse(extra).unwrap_err().to_string();
+        assert!(
+            e.contains(
+                "`1000.0001` Hz is not a band of graphical layout `10` (bands: 31.5, 63, 125"
+            ),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_graphical_q_that_is_not_exactly_the_band_q_is_refused() {
+        let band = GraphicLayout::Bands5.bands()[0];
+        let extra = format!(
+            "[eq.presets.g]\ngraphical = 5\n[[eq.presets.g.filters]]\ntype = \"low-shelf\"\nfreq_hz = 80.0\ngain_db = 1\nq = {:?}\n",
+            band.q + 1e-5
+        );
+        assert_eq!(error_path(&extra), "eq.presets.g.filters[0].q");
+        let e = parse(&extra).unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("{:?}", band.q)) && e.contains("omit `q`"),
+            "{e}"
+        );
+        let exact = extra.replace(&format!("{:?}", band.q + 1e-5), &format!("{:?}", band.q));
+        parse(&exact).unwrap();
+    }
+
+    #[test]
+    fn a_graphical_preset_refuses_channels() {
+        let extra = "[eq.presets.g]\ngraphical = 5\n[[eq.presets.g.filters]]\ntype = \"low-shelf\"\nfreq_hz = 80.0\ngain_db = 1\nchannels = [\"FL\"]\n";
+        assert_eq!(error_path(extra), "eq.presets.g.filters[0].channels");
+        let e = parse(extra).unwrap_err().to_string();
+        assert!(
+            e.contains("every channel") && e.contains("parametric"),
+            "{e}"
+        );
+        // An unknown token is reported once, as the graphical rule, not as an unknown channel.
+        let unknown = extra.replace("FL", "XX");
+        let s = Settings::from_toml_str_unvalidated(&format!("{BASE}{unknown}")).unwrap();
+        assert_eq!(s.eq_validation_errors().len(), 1);
+    }
+
+    #[test]
+    fn a_second_filter_on_a_graphical_band_is_refused() {
+        let mut extra = String::from("[eq.presets.g]\ngraphical = 10\n");
+        extra.push_str(&band_filter(GraphicLayout::Iso10, 0, 1.0, false));
+        extra.push_str(&band_filter(GraphicLayout::Iso10, 5, 1.0, false));
+        extra.push_str(&band_filter(GraphicLayout::Iso10, 3, 1.0, false));
+        extra.push_str(&band_filter(GraphicLayout::Iso10, 5, 2.0, false));
+        assert_eq!(error_path(&extra), "eq.presets.g.filters[3].freq_hz");
+        let e = parse(&extra).unwrap_err().to_string();
+        assert!(e.contains("already set by filters[1]"), "{e}");
+    }
+
+    #[test]
+    fn a_graphical_filter_without_gain_is_refused() {
+        let extra = "[eq.presets.g]\ngraphical = 5\n[[eq.presets.g.filters]]\ntype = \"low-shelf\"\nfreq_hz = 80.0\n";
+        assert_eq!(error_path(extra), "eq.presets.g.filters[0].gain_db");
+    }
+
+    #[test]
+    fn a_graphical_preset_may_omit_q_and_bands_and_takes_the_band_qs() {
+        let layout = GraphicLayout::Iso10;
+        let mut implicit = String::from("[eq.presets.g]\ngraphical = 10\n");
+        let mut explicit = implicit.clone();
+        // Bands out of file order and not all present.
+        for index in [7, 2, 4] {
+            implicit.push_str(&band_filter(layout, index, 3.0, false));
+            explicit.push_str(&band_filter(layout, index, 3.0, true));
+        }
+        let implicit = parse(&implicit).unwrap();
+        let explicit = parse(&explicit).unwrap();
+        let filters = implicit.eq_config().presets["g"].to_filters();
+        assert_eq!(filters.len(), 3);
+        for (filter, index) in filters.iter().zip([7, 2, 4]) {
+            assert_eq!(filter.q, layout.bands()[index].q);
+            assert_ne!(filter.q, EQ_DEFAULT_Q);
+        }
+        assert!(implicit.eq_config().presets["g"].same_as(&explicit.eq_config().presets["g"]));
+        // The graphical layout is part of the preset's identity.
+        let mut parametric = implicit.eq_config().presets["g"].clone();
+        parametric.graphical = None;
+        assert!(!implicit.eq_config().presets["g"].same_as(&parametric));
+    }
+
+    #[test]
+    fn a_full_31_band_graphical_preset_fits_the_filter_limit() {
+        let mut extra = String::from("[eq.presets.g]\ngraphical = 31\n");
+        for index in 0..31 {
+            extra.push_str(&band_filter(GraphicLayout::Iso31, index, 1.0, false));
+        }
+        parse(&extra).unwrap();
+    }
+
+    #[test]
+    fn serialising_a_graphical_preset_writes_an_integer_or_a_string_layout() {
+        let text = |layout: &str| {
+            let s = parse(&format!("[eq.presets.g]\ngraphical = {layout}\n")).unwrap();
+            toml::to_string(&s).unwrap()
+        };
+        let int = text("5");
+        assert!(int.contains("graphical = 5\n"), "{int}");
+        let winamp = text("\"10_winamp\"");
+        assert!(winamp.contains("graphical = \"10_winamp\"\n"), "{winamp}");
+        let parametric = toml::to_string(&parse(HD650).unwrap()).unwrap();
+        assert!(!parametric.contains("graphical"), "{parametric}");
+    }
+
+    #[test]
+    fn explain_reports_the_layout_of_each_slot() {
+        let layout = GraphicLayout::Iso10;
+        let mut extra = String::from(
+            "[eq]\nprimary = \"g\"\noverlay = \"w\"\n[eq.presets.g]\ngraphical = 10\n",
+        );
+        extra.push_str(&band_filter(layout, 2, 3.0, false));
+        extra.push_str("[eq.presets.w]\ngraphical = \"10_winamp\"\n");
+        extra.push_str(
+            "[[eq.presets.w.filters]]\ntype = \"peaking\"\nfreq_hz = 70.0\ngain_db = 2\n",
+        );
+        let s = parse(&extra).unwrap();
+        let e = s.explain_eq(PcmRateHz::PCM_48000).unwrap().unwrap();
+        assert_eq!(e.primary_graphical, Some(GraphicLayout::Iso10));
+        assert_eq!(e.overlay_graphical, Some(GraphicLayout::Winamp10));
+        let plain = parse(&format!("[eq]\nprimary = \"hd650\"\n{HD650}")).unwrap();
+        let e = plain.explain_eq(PcmRateHz::PCM_48000).unwrap().unwrap();
+        assert_eq!((e.primary_graphical, e.overlay_graphical), (None, None));
     }
 }

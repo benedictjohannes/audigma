@@ -22,9 +22,9 @@ use audigma_configurator::live::{
 };
 use audigma_configurator::writer::{self, CommentLevel, WriteOptions};
 use audigma_dsp::rates::PcmRateHz;
-use audigma_dsp::{CompiledEq, EqSlot, PreampMode};
+use audigma_dsp::{CompiledEq, EqFilter, EqSlot, PreampMode};
 use audigma_engine::{ConfigStatus, DaemonControlHandle, DaemonState, EqSelection, LivePipeline};
-use audigma_settings::{ApplyTier, Change, EqFilterConfig, Settings, SettingsError};
+use audigma_settings::{ApplyTier, Change, EqPreset, Settings, SettingsError};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CliError;
@@ -91,18 +91,20 @@ pub struct DaemonConfig {
 }
 
 /// Everything a compiled EQ chain and its `eq_apply` log line depend on besides the running
-/// rate: `enabled`, the slot names, the filters of the presets the slots name and the channel
-/// positions. Editing anything else in `[eq]` (a preset no slot names, a description) leaves it
-/// equal, so such an apply publishes and logs nothing.
+/// rate: `enabled`, the slot names, the resolved filters of the presets the slots name and the
+/// channel positions. Filters are compared resolved ([`EqPreset::to_filters`]), so an omitted `q`
+/// and the explicit band Q of a graphical preset are equal, while removing `graphical` from a
+/// preset that omits `q` is a change. Editing anything else in `[eq]` (a preset no slot names, a
+/// description) leaves it equal, so such an apply publishes and logs nothing.
 #[derive(Debug, Clone, PartialEq)]
 struct EqSource {
     enabled: bool,
     primary: Option<String>,
     overlay: Option<String>,
-    /// The filters of the preset `primary` names; `None` when unnamed or missing.
-    primary_filters: Option<Vec<EqFilterConfig>>,
-    /// The filters of the preset `overlay` names; `None` when unnamed or missing.
-    overlay_filters: Option<Vec<EqFilterConfig>>,
+    /// The resolved filters of the preset `primary` names; `None` when unnamed or missing.
+    primary_filters: Option<Vec<EqFilter>>,
+    /// The resolved filters of the preset `overlay` names; `None` when unnamed or missing.
+    overlay_filters: Option<Vec<EqFilter>>,
     channel_positions: Vec<String>,
 }
 
@@ -111,7 +113,7 @@ impl EqSource {
         let eq = settings.eq_config();
         let slot = |slot| {
             let name = eq.slot(slot)?;
-            let filters = eq.presets.get(name).map(|p| p.filters.clone());
+            let filters = eq.presets.get(name).map(EqPreset::to_filters);
             Some((name.to_string(), filters))
         };
         let (primary, primary_filters) = slot(EqSlot::Primary).unzip();
@@ -915,5 +917,25 @@ mod tests {
             .publish_eq(&parse(eq(false, "b", "x", 4.0, 1.0)))
             .unwrap();
         assert_eq!(control.eq_generation(), g0 + 3, "enabled");
+    }
+
+    #[test]
+    fn the_eq_source_compares_resolved_filters() {
+        let source = |graphical: &str, q: &str| {
+            let text = format!(
+                "{FILE}\n[eq]\nprimary = \"g\"\n\n[eq.presets.g]\n{graphical}filters = \
+                 [{{ type = \"low-shelf\", freq_hz = 80.0, gain_db = 3.0{q} }}]\n"
+            );
+            EqSource::of(&Settings::from_toml_str(&text).unwrap())
+        };
+        let band_q = audigma_dsp::GraphicLayout::Bands5.bands()[0].q;
+        let implicit = source("graphical = 5\n", "");
+        // An omitted `q` and the explicit band Q are the same chain.
+        assert_eq!(
+            implicit,
+            source("graphical = 5\n", &format!(", q = {band_q:?}"))
+        );
+        // Dropping `graphical` turns the omitted `q` into the parametric default: a new chain.
+        assert_ne!(implicit, source("", ""));
     }
 }

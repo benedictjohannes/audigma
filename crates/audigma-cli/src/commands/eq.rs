@@ -51,7 +51,9 @@ pub fn eq_json(eq: &EqExplain) -> serde_json::Value {
     json!({
         "running_rate_hz": eq.running_rate.get(),
         "primary": eq.primary,
+        "primary_graphical": eq.primary_graphical,
         "overlay": eq.overlay,
+        "overlay_graphical": eq.overlay_graphical,
         "peak_gain_db": eq.peak_gain_db,
         "preamp_db": eq.preamp_db,
         "warnings": eq.clamped.iter().map(|w| json!({
@@ -66,10 +68,19 @@ pub fn eq_lines(eq: Option<&EqExplain>) -> Vec<String> {
     let Some(eq) = eq else {
         return vec!["EQ:            none".to_string()];
     };
-    let slots: Vec<String> = [("primary", &eq.primary), ("overlay", &eq.overlay)]
-        .into_iter()
-        .filter_map(|(slot, name)| Some(format!("{slot} {}", name.as_deref()?)))
-        .collect();
+    let slots: Vec<String> = [
+        ("primary", &eq.primary, eq.primary_graphical),
+        ("overlay", &eq.overlay, eq.overlay_graphical),
+    ]
+    .into_iter()
+    .filter_map(|(slot, name, layout)| {
+        let name = name.as_deref()?;
+        Some(match layout {
+            Some(layout) => format!("{slot} {name} (graphical {layout})"),
+            None => format!("{slot} {name}"),
+        })
+    })
+    .collect();
     let mut lines = vec![
         format!(
             "EQ:            {} at {} Hz",
@@ -83,4 +94,61 @@ pub fn eq_lines(eq: Option<&EqExplain>) -> Vec<String> {
     ];
     lines.extend(eq.clamped.iter().map(|w| format!("warning: {w}")));
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use audigma_dsp::{GraphicLayout, PcmRateHz};
+
+    use super::*;
+
+    fn explain(
+        primary_graphical: Option<GraphicLayout>,
+        overlay_graphical: Option<GraphicLayout>,
+        overlay: Option<&str>,
+    ) -> EqExplain {
+        EqExplain {
+            running_rate: PcmRateHz::PCM_48000,
+            primary: Some("hd650".to_string()),
+            primary_graphical,
+            overlay: overlay.map(str::to_string),
+            overlay_graphical,
+            peak_gain_db: 3.0,
+            preamp_db: -3.0,
+            clamped: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_text_report_prints_the_layout_beside_the_preset_name() {
+        let e = explain(
+            Some(GraphicLayout::Iso10),
+            Some(GraphicLayout::Winamp10),
+            Some("air"),
+        );
+        assert_eq!(
+            eq_lines(Some(&e))[0],
+            "EQ:            primary hd650 (graphical 10), overlay air (graphical 10_winamp) at 48000 Hz"
+        );
+        let parametric = explain(None, None, Some("air"));
+        assert_eq!(
+            eq_lines(Some(&parametric))[0],
+            "EQ:            primary hd650, overlay air at 48000 Hz"
+        );
+    }
+
+    #[test]
+    fn the_json_report_carries_the_layouts_as_serialised_or_null() {
+        let e = explain(
+            Some(GraphicLayout::Iso10),
+            Some(GraphicLayout::Winamp10),
+            Some("air"),
+        );
+        let json = eq_json(&e);
+        assert_eq!(json["primary_graphical"], serde_json::json!(10));
+        assert_eq!(json["overlay_graphical"], serde_json::json!("10_winamp"));
+        let off = eq_json(&explain(None, None, None));
+        assert_eq!(off["primary_graphical"], serde_json::Value::Null);
+        assert_eq!(off["overlay_graphical"], serde_json::Value::Null);
+    }
 }

@@ -119,6 +119,41 @@ fn only_changed_omits_defaults_and_explicit_writes_them() {
 }
 
 #[test]
+fn graphical_key_is_written_between_description_and_filters() {
+    let band = |freq_hz: f64| json!([{ "type": "peaking", "freq_hz": freq_hz, "gain_db": 2.0 }]);
+    let d = draft_from(
+        BASE,
+        &[
+            (
+                "eq.presets.five",
+                json!({ "description": "d", "graphical": 5, "filters": band(887.0) }),
+            ),
+            (
+                "eq.presets.winamp",
+                json!({ "graphical": "10_winamp", "filters": band(1000.0) }),
+            ),
+        ],
+    );
+    let text = out(&d, None, &opts(CommentLevel::None, true));
+    let section = |name: &str| {
+        let head = format!("[eq.presets.{name}]");
+        let start = text.find(&head).unwrap_or_else(|| panic!("{head}\n{text}"));
+        let rest = &text[start..];
+        let end = rest
+            .find("[[")
+            .unwrap_or_else(|| panic!("no filters\n{text}"));
+        rest[..end].to_string()
+    };
+    let five = section("five");
+    let description = five.find("description = \"d\"").unwrap();
+    let graphical = five
+        .find("graphical = 5\n")
+        .unwrap_or_else(|| panic!("{five}"));
+    assert!(description < graphical, "{five}");
+    assert!(section("winamp").contains("graphical = \"10_winamp\""));
+}
+
+#[test]
 fn comment_levels_cycle_back_to_the_direct_rendering() {
     let d = sample();
     let direct = out(&d, None, &opts(CommentLevel::Full, true));

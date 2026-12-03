@@ -144,6 +144,7 @@ pub fn parse(text: &str, positions: &[String]) -> Result<ApoImport, Vec<ApoLineE
         Ok(ApoImport {
             preset: EqPreset {
                 description: None,
+                graphical: None,
                 filters,
             },
             preamps,

@@ -414,7 +414,7 @@ fn to_item(path: &str, v: &toml::Value) -> Item {
 /// feature is not an option: features unify across the workspace, so it would reorder every
 /// `toml::Table` of every crate.) Keys not listed follow, sorted.
 const KEY_ORDER: &[(&str, &[&str])] = &[
-    ("eq.presets.*", &["description", "filters"]),
+    ("eq.presets.*", &["description", "graphical", "filters"]),
     (
         "eq.presets.*.filters",
         &["type", "freq_hz", "gain_db", "q", "channels"],
