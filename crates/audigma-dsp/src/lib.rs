@@ -35,8 +35,8 @@ pub use eq::{
     Biquad, CompiledEq, EQ_CROSSFADE_SECONDS, EQ_DEFAULT_Q, EQ_FC_CLAMP_FRACTION, EQ_FREQ_MAX_HZ,
     EQ_FREQ_MIN_HZ, EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EQ_MAX_FILTERS_PER_PRESET,
     EQ_MAX_SECTIONS_PER_CHANNEL, EQ_MIN_RATE_HZ, EQ_Q_MAX, EQ_Q_MIN, EqChannelChain, EqError,
-    EqFilter, EqFilterType, EqSlot, FilterProblem, PreampMode, SvfSection, SvfState,
-    eq_fade_samples, prototype_magnitude,
+    EqFilter, EqFilterType, EqSlot, FilterProblem, GraphicBand, GraphicLayout, PreampMode,
+    SvfSection, SvfState, eq_fade_samples, prototype_magnitude,
 };
 pub use fir::{
     DSD_BYTE_TO_FLOATS, FirError, HalfBandCascade, HalfBandDecimationCascade,

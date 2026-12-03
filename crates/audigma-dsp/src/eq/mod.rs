@@ -13,9 +13,12 @@
 
 mod compile;
 mod design;
+mod graphic;
+mod graphic_tables;
 
 pub use compile::{CompiledEq, EqChannelChain, PreampMode};
 pub use design::{Biquad, SvfSection, SvfState};
+pub use graphic::{GraphicBand, GraphicLayout};
 
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::fmt;
