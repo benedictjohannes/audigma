@@ -995,7 +995,7 @@ export function handleLabel(f: FilterValue, index: number): string {
 
 // ---- graphical presets (docs/processing/ParametricEq.md §10) -------------------------------
 
-/** Slider window in dB either side of 0; the config limit stays −30..+20 dB. */
+/** Slider limit in dB either side of 0: a graphical `gain_db` outside it is refused by the config. */
 export const GRAPHIC_WINDOW_DB = 12;
 
 /** Clamps to ±GRAPHIC_WINDOW_DB. */
@@ -1037,38 +1037,37 @@ export interface GraphicBandView {
   type: EqFilterType;
   freq_hz: number;
   q: number;
-  /** The real value; 0 when the band has no filter. */
+  /** The slider value; 0 when the band has no filter. */
   gain_db: number;
-  /** `gain_db` clamped to ±GRAPHIC_WINDOW_DB (the slider position). */
-  shown: number;
-  /** `gain_db` beyond the window. */
-  outside: boolean;
 }
 
 /**
  * Matches each filter to a band. null (broken) when any filter: is not a table with a numeric
- * gain_db; has a type or freq_hz that is not exactly a band's; has a q that is not exactly that
+ * gain_db within ±GRAPHIC_WINDOW_DB; has a type or freq_hz that is not exactly a band's; has a q that is not exactly that
  * band's q; has `channels`; or hits a band already taken. Bands without a filter are 0 dB.
  */
 export function graphicBands(p: PresetValue, layout: EqLayout): GraphicBandView[] | null {
   const gains: (number | null)[] = layout.bands.map(() => null);
   for (const f of p.filters) {
-    if (!isTable(f) || !isFiniteNumber(f.gain_db) || f.channels !== undefined) return null;
+    if (
+      !isTable(f) ||
+      !isFiniteNumber(f.gain_db) ||
+      Math.abs(f.gain_db) > GRAPHIC_WINDOW_DB ||
+      f.channels !== undefined
+    )
+      return null;
     const i = layout.bands.findIndex((b) => onBand(f, b));
     if (i < 0 || gains[i] !== null) return null;
     if (f.q !== undefined && f.q !== layout.bands[i]?.q) return null;
     gains[i] = f.gain_db;
   }
   return layout.bands.map((b, i) => {
-    const gain_db = gains[i] ?? 0;
-    const shown = windowed(gain_db);
-    return { type: b.type, freq_hz: b.freq_hz, q: b.q, gain_db, shown, outside: shown !== gain_db };
+    return { type: b.type, freq_hz: b.freq_hz, q: b.q, gain_db: gains[i] ?? 0 };
   });
 }
 
 /**
- * The complete form with band `index` at `gain` (rounded to 0.01 dB, clamped to the config
- * limits): every band in layout order with type, freq_hz, gain_db and the exact q; other gains
+ * The complete form with band `index` at `gain` (rounded to 0.01 dB, clamped to ±GRAPHIC_WINDOW_DB): every band in layout order with type, freq_hz, gain_db and the exact q; other gains
  * and unknown keys kept. Precondition: graphicBands(p, layout) !== null. Keeps description and
  * graphical as written.
  */
@@ -1081,22 +1080,18 @@ export function setBandGain(
   const filters = layout.bands.map((b, i): FilterValue => {
     const f = p.filters.find((x) => onBand(x, b));
     const out: FilterValue = { type: b.type, freq_hz: b.freq_hz, gain_db: 0, q: b.q, ...f };
-    if (i === index) out.gain_db = clampValue("gain_db", roundValue("gain_db", gain));
+    if (i === index) out.gain_db = windowed(roundValue("gain_db", gain));
     return out;
   });
   return { ...p, filters };
 }
 
 /**
- * One keyboard/wheel step from the real gain `current` (stepValue on "gain_db"). Inside the
- * window the result is clamped to the window; from outside it a step toward the window moves the
- * real value (−20 → −19.9) and a step away returns null. null too when the gain would not change.
+ * One keyboard/wheel step from `current` (stepValue on "gain_db"), clamped to ±GRAPHIC_WINDOW_DB.
+ * null when the gain would not change.
  */
 export function stepBandGain(current: number, direction: 1 | -1, size: StepSize): number | null {
-  const inside = Math.abs(current) <= GRAPHIC_WINDOW_DB;
-  if (!inside && Math.sign(current) === direction) return null;
-  const next = stepValue("gain_db", current, direction, size);
-  const result = inside ? windowed(next) : next;
+  const result = windowed(stepValue("gain_db", current, direction, size));
   return result === current ? null : result;
 }
 
@@ -1106,9 +1101,9 @@ export function gainAtFraction(fraction: number): number {
   return windowed(Math.round(db * 10) / 10) + 0;
 }
 
-/** Slider position of a shown gain: −12 → 0, +12 → 1. */
-export function fractionOfGain(shown: number): number {
-  return (shown + GRAPHIC_WINDOW_DB) / (2 * GRAPHIC_WINDOW_DB);
+/** Slider position of a gain: −12 → 0, +12 → 1. */
+export function fractionOfGain(gain: number): number {
+  return (gain + GRAPHIC_WINDOW_DB) / (2 * GRAPHIC_WINDOW_DB);
 }
 
 /**

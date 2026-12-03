@@ -329,6 +329,28 @@ pub fn import(req: &EqImportRequest, positions: &[String]) -> EqImportResponse {
     }
 }
 
+/// What `POST /api/eq/convert` takes.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EqConvertRequest {
+    /// The preset to convert (`ParametricEq.md` §2 *Editing*).
+    pub preset: EqPreset,
+}
+
+/// What `POST /api/eq/convert` returns.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct EqConvertResponse {
+    /// The parametric preset with the same sound: a graphical preset's compensated gains, rounded to
+    /// 0.01 dB, with its band Qs.
+    pub preset: EqPreset,
+}
+
+pub fn convert(req: &EqConvertRequest) -> EqConvertResponse {
+    EqConvertResponse {
+        preset: req.preset.to_parametric(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use audigma_dsp::EqFilterType;

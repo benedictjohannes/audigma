@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 
 use audigma_dsp::{
     CompiledEq, EQ_DEFAULT_Q, EQ_FC_CLAMP_FRACTION, EQ_MAX_FILTERS_PER_PRESET, EqError, EqFilter,
-    EqFilterType, EqSlot, FilterProblem, GraphicLayout, PcmRateHz, PreampMode,
+    EqFilterType, EqSlot, FilterProblem, GRAPHIC_SLIDER_LIMIT_DB, GraphicLayout, PcmRateHz,
+    PreampMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -79,10 +80,23 @@ impl EqFilterConfig {
 }
 
 impl EqPreset {
-    /// The filters as library values, in file order, with an omitted `q` resolved: the band's Q
-    /// in a graphical preset (`EQ_DEFAULT_Q` for a frequency that is no band, which validation
-    /// reports), [`EQ_DEFAULT_Q`] otherwise.
+    /// The filters that run, as library values. A parametric preset: the file's filters in order,
+    /// an omitted `q` being [`EQ_DEFAULT_Q`]. A graphical preset: every band of the layout in
+    /// band order, at the section gains compensated from the file's sliders
+    /// ([`GraphicLayout::filters`]; an omitted band is a slider at 0). A graphical preset whose
+    /// filters do not map onto the layout (validation reports it) resolves to
+    /// [`EqPreset::file_filters`], so nothing is compensated from garbage.
     pub fn to_filters(&self) -> Vec<EqFilter> {
+        match self.graphic_sliders() {
+            Some((layout, sliders)) => layout.filters(&sliders),
+            None => self.file_filters(),
+        }
+    }
+
+    /// The filters as written, in file order, with an omitted `q` resolved: the band's Q in a
+    /// graphical preset (`EQ_DEFAULT_Q` for a frequency that is no band), [`EQ_DEFAULT_Q`]
+    /// otherwise. In a graphical preset these carry sliders, not section gains.
+    pub fn file_filters(&self) -> Vec<EqFilter> {
         self.filters
             .iter()
             .map(|f| {
@@ -97,11 +111,76 @@ impl EqPreset {
             .collect()
     }
 
+    /// The same sound as a parametric preset (*Convert to parametric*). A graphical preset that
+    /// maps onto its layout becomes the sections that run: the compensated, rounded gains with
+    /// the exact band `q`, flat sections left out. A broken one (which cannot be compiled)
+    /// keeps its filters as written, each gaining its band's `q` where omitted.
+    pub fn to_parametric(&self) -> EqPreset {
+        let filters = match self.graphic_sliders() {
+            Some((layout, sliders)) => layout
+                .filters(&sliders)
+                .into_iter()
+                .filter(|f| f.gain_db != Some(0.0))
+                .map(|f| EqFilterConfig {
+                    filter_type: f.filter_type,
+                    freq_hz: f.freq_hz,
+                    gain_db: f.gain_db,
+                    q: Some(f.q),
+                    channels: None,
+                })
+                .collect(),
+            None => self
+                .filters
+                .iter()
+                .map(|f| {
+                    let mut f = f.clone();
+                    if let (Some(layout), None) = (self.graphical, f.q)
+                        && let Some((_, band)) = layout.band_at(f.freq_hz)
+                    {
+                        f.q = Some(band.q);
+                    }
+                    f
+                })
+                .collect(),
+        };
+        EqPreset {
+            description: self.description.clone(),
+            graphical: None,
+            filters,
+        }
+    }
+
+    /// The layout and one slider per band when this is a graphical preset whose filters all map
+    /// onto it (see [`check_graphical`]) with sliders within the window; `None` otherwise.
+    fn graphic_sliders(&self) -> Option<(GraphicLayout, Vec<f64>)> {
+        let layout = self.graphical?;
+        let bands = layout.bands();
+        let mut sliders: Vec<Option<f64>> = vec![None; bands.len()];
+        for f in &self.filters {
+            let (index, band) = layout.band_at(f.freq_hz)?;
+            let gain = f.gain_db?;
+            let in_window = gain.abs() <= GRAPHIC_SLIDER_LIMIT_DB;
+            let valid = f.filter_type == band.filter_type
+                && f.q.is_none_or(|q| q == band.q)
+                && f.channels.is_none()
+                && in_window
+                && sliders[index].is_none();
+            if !valid {
+                return None;
+            }
+            sliders[index] = Some(gain);
+        }
+        Some((
+            layout,
+            sliders.into_iter().map(|g| g.unwrap_or(0.0)).collect(),
+        ))
+    }
+
     /// Equal once defaults are filled in (an explicit default `q` is no change).
     pub(crate) fn same_as(&self, other: &Self) -> bool {
         self.description == other.description
             && self.graphical == other.graphical
-            && self.to_filters() == other.to_filters()
+            && self.file_filters() == other.file_filters()
     }
 }
 
@@ -190,7 +269,7 @@ impl EqConfig {
                     ),
                 ));
             }
-            let resolved = preset.to_filters();
+            let resolved = preset.file_filters();
             let mut band_users: Vec<Option<usize>> =
                 vec![None; preset.graphical.map_or(0, |l| l.bands().len())];
             for (index, filter) in preset.filters.iter().enumerate() {
@@ -277,6 +356,16 @@ fn check_graphical(
             format!("{filter_at}.channels"),
             format!(
                 "a graphical preset (layout `{layout}`) applies to every channel; convert it to parametric to set channels"
+            ),
+        ));
+    }
+    if let Some(gain) = filter.gain_db
+        && gain.abs() > GRAPHIC_SLIDER_LIMIT_DB
+    {
+        errors.push(SettingsError::invalid(
+            format!("{filter_at}.gain_db"),
+            format!(
+                "a graphical slider is within ±{GRAPHIC_SLIDER_LIMIT_DB} dB, got {gain}; convert the preset to parametric for larger gains"
             ),
         ));
     }
@@ -504,12 +593,17 @@ impl Settings {
         let overlay = eq.slot(EqSlot::Overlay).filter(|_| chain.overlay_active());
         let mut clamped = Vec::new();
         for name in primary.into_iter().chain(overlay) {
-            for (index, filter) in eq.presets[name].to_filters().iter().enumerate() {
+            let preset = &eq.presets[name];
+            for (index, filter) in preset.to_filters().iter().enumerate() {
                 if filter.is_flat() || !filter.is_clamped_at(running_rate) {
                     continue;
                 }
                 clamped.push(FieldIssue {
-                    path: format!("eq.presets.{name}.filters[{index}].freq_hz"),
+                    // A graphical preset's sections are the layout's bands, not its file filters.
+                    path: match preset.graphical {
+                        Some(_) => format!("eq.presets.{name}.graphical"),
+                        None => format!("eq.presets.{name}.filters[{index}].freq_hz"),
+                    },
                     message: format!(
                         "{} Hz runs at {} Hz: at {} Hz the corner is clamped to {EQ_FC_CLAMP_FRACTION} × the running rate",
                         filter.freq_hz,
@@ -930,6 +1024,53 @@ channels = ["XX"]
     }
 
     #[test]
+    fn convert_to_parametric_keeps_the_sections_that_run() {
+        for (layout, extra) in [
+            (GraphicLayout::Iso31, 12),
+            (GraphicLayout::Bands6, 3),
+            (GraphicLayout::Spotify6, 2),
+        ] {
+            let mut text = format!(
+                "[eq.presets.g]\ngraphical = {}\n",
+                layout
+                    .number()
+                    .map_or(format!("\"{}\"", layout.name()), |n| n.to_string(),)
+            );
+            for index in 0..layout.bands().len().min(extra + 1) {
+                let gain = if index % 2 == 0 { -7.5 } else { 4.25 };
+                text.push_str(&band_filter(layout, index, gain, false));
+            }
+            let settings = parse(&text).unwrap();
+            let preset = &settings.eq_config().presets["g"];
+            let converted = preset.to_parametric();
+            assert_eq!(converted.graphical, None);
+            let run = |p: &EqPreset| -> Vec<EqFilter> {
+                p.to_filters()
+                    .into_iter()
+                    .filter(|f| !f.is_flat())
+                    .collect()
+            };
+            assert_eq!(run(&converted), run(preset), "{layout}");
+        }
+    }
+
+    #[test]
+    fn a_graphical_slider_beyond_12_db_is_refused_with_its_key_path() {
+        let band = |gain: f64| band_filter(GraphicLayout::Iso10, 4, gain, false);
+        let base = "[eq.presets.g]\ngraphical = 10\n";
+        assert!(parse(&format!("{base}{}", band(12.0))).is_ok());
+        assert!(parse(&format!("{base}{}", band(-12.0))).is_ok());
+        assert_eq!(
+            error_path(&format!("{base}{}", band(12.01))),
+            "eq.presets.g.filters[0].gain_db"
+        );
+        assert_eq!(
+            error_path(&format!("{base}{}", band(-12.01))),
+            "eq.presets.g.filters[0].gain_db"
+        );
+    }
+
+    #[test]
     fn a_graphical_filter_without_gain_is_refused() {
         let extra = "[eq.presets.g]\ngraphical = 5\n[[eq.presets.g.filters]]\ntype = \"low-shelf\"\nfreq_hz = 80.0\n";
         assert_eq!(error_path(extra), "eq.presets.g.filters[0].gain_db");
@@ -948,11 +1089,20 @@ channels = ["XX"]
         let implicit = parse(&implicit).unwrap();
         let explicit = parse(&explicit).unwrap();
         let filters = implicit.eq_config().presets["g"].to_filters();
-        assert_eq!(filters.len(), 3);
-        for (filter, index) in filters.iter().zip([7, 2, 4]) {
-            assert_eq!(filter.q, layout.bands()[index].q);
+        // Every band runs, in band order, at the compensated section gains of the sliders.
+        let mut sliders = vec![0.0; layout.bands().len()];
+        for index in [7, 2, 4] {
+            sliders[index] = 3.0;
+        }
+        assert_eq!(filters, layout.filters(&sliders));
+        for (filter, band) in filters.iter().zip(layout.bands()) {
+            assert_eq!(filter.q, band.q);
             assert_ne!(filter.q, EQ_DEFAULT_Q);
         }
+        assert!(
+            filters[2].gain_db.unwrap() > 3.0,
+            "compensation raised the section"
+        );
         assert!(implicit.eq_config().presets["g"].same_as(&explicit.eq_config().presets["g"]));
         // The graphical layout is part of the preset's identity.
         let mut parametric = implicit.eq_config().presets["g"].clone();

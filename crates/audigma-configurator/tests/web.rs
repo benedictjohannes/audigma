@@ -1404,6 +1404,36 @@ fn eq_import_reports_every_bad_line() {
 }
 
 #[test]
+fn eq_convert_writes_the_compensated_rounded_gains_with_exact_qs() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let preset = json!({
+        "graphical": 10,
+        "filters": [
+            { "type": "peaking", "freq_hz": 1000.0, "gain_db": -12.0 },
+            { "type": "peaking", "freq_hz": 2000.0, "gain_db": -12.0 },
+        ],
+    });
+    let r = t.post("/api/eq/convert", json!({ "preset": preset }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let out = r.json()["preset"].clone();
+    assert!(out.get("graphical").is_none_or(|g| g.is_null()), "{out}");
+    let filters = out["filters"].as_array().unwrap();
+    assert!(filters.len() >= 2);
+    let q = filters[0]["q"].as_f64().unwrap();
+    for f in filters {
+        assert_eq!(f["q"].as_f64().unwrap(), q);
+        let g = f["gain_db"].as_f64().unwrap();
+        assert_eq!((g * 100.0).round() / 100.0, g, "rounded to 0.01 dB: {g}");
+    }
+    // Compensation moves the section away from its slider.
+    let at_1k = filters.iter().find(|f| f["freq_hz"] == 1000.0).unwrap();
+    assert_ne!(at_1k["gain_db"].as_f64().unwrap(), -12.0);
+    assert_eq!(t.get("/api/eq/convert").status, 405);
+    assert_eq!(t.call("POST", "/api/eq/convert", "{").status, 400);
+}
+
+#[test]
 fn eq_import_refuses_other_methods_and_bad_json() {
     let (_dir, session) = eq_session(EQ_FILE);
     let t = T::new(session);

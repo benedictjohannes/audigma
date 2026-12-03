@@ -5,6 +5,9 @@
     "draft_edit": {
       "$ref": "#/$defs/DraftEdit"
     },
+    "eq_convert": {
+      "$ref": "#/$defs/EqConvertRequest"
+    },
     "eq_import": {
       "$ref": "#/$defs/EqImportRequest"
     },
@@ -31,7 +34,8 @@
     "load",
     "live_resolve",
     "live_auto",
-    "eq_import"
+    "eq_import",
+    "eq_convert"
   ],
   "$defs": {
     "AutoRequest": {
@@ -127,6 +131,70 @@
       },
       "additionalProperties": false
     },
+    "EqConvertRequest": {
+      "type": "object",
+      "properties": {
+        "preset": {
+          "$ref": "#/$defs/EqPreset"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "preset"
+      ]
+    },
+    "EqFilterConfig": {
+      "type": "object",
+      "properties": {
+        "channels": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "freq_hz": {
+          "type": "number",
+          "format": "double"
+        },
+        "gain_db": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "q": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "type": {
+          "$ref": "#/$defs/EqFilterType"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "freq_hz"
+      ]
+    },
+    "EqFilterType": {
+      "type": "string",
+      "enum": [
+        "peaking",
+        "low-shelf",
+        "high-shelf",
+        "low-pass",
+        "high-pass",
+        "notch",
+        "all-pass"
+      ]
+    },
     "EqImportRequest": {
       "type": "object",
       "properties": {
@@ -144,6 +212,65 @@
       "additionalProperties": false,
       "required": [
         "text"
+      ]
+    },
+    "EqPreset": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filters": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/EqFilterConfig"
+          }
+        },
+        "graphical": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GraphicLayout"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "GraphicLayout": {
+      "anyOf": [
+        {
+          "enum": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            10,
+            15,
+            31
+          ]
+        },
+        {
+          "enum": [
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "10",
+            "15",
+            "31",
+            "10_winamp",
+            "6_spotify"
+          ]
+        }
       ]
     },
     "GuidedAnswer": {

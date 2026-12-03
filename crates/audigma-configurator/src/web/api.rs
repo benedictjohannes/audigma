@@ -28,7 +28,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::eq::{
-    self, EqCurrentResponse, EqImportRequest, EqImportResponse, EqLayoutsResponse, EqPresetResponse,
+    self, EqConvertRequest, EqConvertResponse, EqCurrentResponse, EqImportRequest,
+    EqImportResponse, EqLayoutsResponse, EqPresetResponse,
 };
 use super::http::{Request, Response};
 use super::jobs::{self, Job, JobKind};
@@ -171,6 +172,7 @@ pub struct ApiRequests {
     pub live_resolve: ResolveRequest,
     pub live_auto: AutoRequest,
     pub eq_import: EqImportRequest,
+    pub eq_convert: EqConvertRequest,
 }
 
 /// Every response body the API gives, plus the benchmark event stream: the source of
@@ -194,6 +196,7 @@ pub struct ApiResponses {
     pub eq_current: EqCurrentResponse,
     pub eq_layouts: EqLayoutsResponse,
     pub eq_import: EqImportResponse,
+    pub eq_convert: EqConvertResponse,
     pub error: ApiError,
 }
 
@@ -286,6 +289,7 @@ fn route(sh: &Arc<Shared>, req: &Request) -> Response {
         ("GET", ["api", "eq", "layouts"]) => ok(&eq::layouts_response()),
         ("GET", ["api", "eq", "presets", name, "response"]) => eq_preset_response(sh, name),
         ("POST", ["api", "eq", "import"]) => eq_import(sh, req),
+        ("POST", ["api", "eq", "convert"]) => eq_convert(req),
         ("GET", ["api", "guided", "state"]) => ok(&sh.session().guided_state()),
         ("POST", ["api", "guided", "start"]) => guided_start(sh),
         ("POST", ["api", "guided", "answer"]) => guided_answer(sh, req),
@@ -341,6 +345,7 @@ fn is_known(path: &str) -> bool {
         || p == "/api/eq/current"
         || p == "/api/eq/layouts"
         || p == "/api/eq/import"
+        || p == "/api/eq/convert"
         || p.starts_with("/api/eq/presets/")
 }
 
@@ -368,6 +373,13 @@ fn eq_import(sh: &Shared, req: &Request) -> Response {
     };
     let positions = resolved_positions(sh.session().draft.settings());
     ok(&eq::import(&body, &positions))
+}
+
+fn eq_convert(req: &Request) -> Response {
+    match parse_required::<EqConvertRequest>(req) {
+        Ok(body) => ok(&eq::convert(&body)),
+        Err(r) => r,
+    }
 }
 
 fn eq_current(sh: &Shared) -> Response {

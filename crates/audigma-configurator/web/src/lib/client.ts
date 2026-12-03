@@ -3,6 +3,8 @@ import type {
   ApplyReportView,
   DraftEdit,
   DraftView,
+  EqConvertRequest,
+  EqConvertResponse,
   EqCurrentResponse,
   EqImportRequest,
   EqImportResponse,
@@ -65,6 +67,7 @@ export const api = {
   setUseCase: (use_case: UseCase | null) => call<DraftView>("PUT", "/api/draft", { use_case }),
   eqCurrent: () => call<EqCurrentResponse>("GET", "/api/eq/current"),
   eqLayouts: () => call<EqLayoutsResponse>("GET", "/api/eq/layouts"),
+  eqConvert: (r: EqConvertRequest) => call<EqConvertResponse>("POST", "/api/eq/convert", r),
   eqImport: (r: EqImportRequest) => call<EqImportResponse>("POST", "/api/eq/import", r),
   eqPresetResponse: (name: string) =>
     call<EqPresetResponse>("GET", `/api/eq/presets/${encodeURIComponent(name)}/response`),

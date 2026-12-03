@@ -35,7 +35,6 @@ import {
   freqLabel,
   freqLabelShown,
   freqOfX,
-  GRAPHIC_WINDOW_DB,
   gainAtFraction,
   graphicBands,
   HANDLE_CLICK_PX,
@@ -1661,9 +1660,9 @@ describe("graphicBands", () => {
       { type: "high-shelf", freq_hz: 10000, gain_db: 1, q: 0.7641 },
     ]);
     expect(graphicBands(p, SHELF3)).toEqual([
-      { type: "low-shelf", freq_hz: 80, q: 0.7823, gain_db: 2, shown: 2, outside: false },
-      { type: "peaking", freq_hz: 887, q: 0.5601, gain_db: -3.5, shown: -3.5, outside: false },
-      { type: "high-shelf", freq_hz: 10000, q: 0.7641, gain_db: 1, shown: 1, outside: false },
+      { type: "low-shelf", freq_hz: 80, q: 0.7823, gain_db: 2 },
+      { type: "peaking", freq_hz: 887, q: 0.5601, gain_db: -3.5 },
+      { type: "high-shelf", freq_hz: 10000, q: 0.7641, gain_db: 1 },
     ]);
   });
   test("omitted bands are 0 dB and an omitted q is the band's", () => {
@@ -1678,20 +1677,13 @@ describe("graphicBands", () => {
     ]);
     expect(graphicBands(p, TEN)?.map((b) => b.gain_db)).toEqual([4, 0, 0, 0, 0, 0, 0, 0, 0, -1]);
   });
-  test("a gain beyond the window is shown at its end, the window's ends are inside", () => {
-    const bands = graphicBands(
-      graphical(5, [
-        { type: "low-shelf", freq_hz: 80, gain_db: -20 },
-        { type: "peaking", freq_hz: 887, gain_db: 12 },
-        { type: "high-shelf", freq_hz: 10000, gain_db: 12.01 },
-      ]),
-      SHELF3,
-    );
-    expect(bands?.map((b) => [b.gain_db, b.shown, b.outside])).toEqual([
-      [-20, -GRAPHIC_WINDOW_DB, true],
-      [12, 12, false],
-      [12.01, 12, true],
-    ]);
+  test("the limit's ends are inside, a gain beyond them is broken", () => {
+    const at = (gain_db: number) =>
+      graphicBands(graphical(5, [{ type: "peaking", freq_hz: 887, gain_db }]), SHELF3);
+    expect(at(12)?.[1]?.gain_db).toBe(12);
+    expect(at(-12)?.[1]?.gain_db).toBe(-12);
+    expect(at(12.01)).toBeNull();
+    expect(at(-12.01)).toBeNull();
   });
   test("broken presets are null", () => {
     const broken: FilterValue[][] = [
@@ -1737,9 +1729,9 @@ describe("setBandGain", () => {
       { note: "keep", gain_db: -20, freq_hz: 10000, type: "high-shelf" },
     ]);
   });
-  test("clamps to the config limits", () => {
-    expect(setBandGain(sparse, SHELF3, 0, 50).filters[0]?.gain_db).toBe(20);
-    expect(setBandGain(sparse, SHELF3, 0, -50).filters[0]?.gain_db).toBe(-30);
+  test("clamps to the slider limits", () => {
+    expect(setBandGain(sparse, SHELF3, 0, 50).filters[0]?.gain_db).toBe(12);
+    expect(setBandGain(sparse, SHELF3, 0, -50).filters[0]?.gain_db).toBe(-12);
   });
   test("keeps a numbered graphical and the exact non-round q", () => {
     const next = setBandGain(graphical(10, []), TEN, 9, -1);
@@ -1761,18 +1753,6 @@ describe("stepBandGain", () => {
     expect(stepBandGain(11.95, 1, "coarse")).toBe(12);
     expect(stepBandGain(12, 1, "normal")).toBeNull();
     expect(stepBandGain(-12, -1, "fine")).toBeNull();
-  });
-  test("from outside the window, toward it moves the real value, away does nothing", () => {
-    expect(stepBandGain(-20, 1, "normal")).toBe(-19.9);
-    expect(stepBandGain(-20, -1, "normal")).toBeNull();
-    expect(stepBandGain(15, -1, "coarse")).toBe(14);
-    expect(stepBandGain(15, 1, "fine")).toBeNull();
-  });
-  test("values beyond the config limits step back within them", () => {
-    expect(stepBandGain(25, -1, "normal")).toBe(20);
-    expect(stepBandGain(25, 1, "normal")).toBeNull();
-    expect(stepBandGain(-35, 1, "normal")).toBe(-30);
-    expect(stepBandGain(-35, -1, "normal")).toBeNull();
   });
 });
 

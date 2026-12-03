@@ -5,6 +5,9 @@
     "draft": {
       "$ref": "#/$defs/DraftView"
     },
+    "eq_convert": {
+      "$ref": "#/$defs/EqConvertResponse"
+    },
     "eq_current": {
       "$ref": "#/$defs/EqCurrentResponse"
     },
@@ -75,6 +78,7 @@
     "eq_current",
     "eq_layouts",
     "eq_import",
+    "eq_convert",
     "error"
   ],
   "$defs": {
@@ -1050,6 +1054,17 @@
       "required": [
         "position",
         "magnitude_db"
+      ]
+    },
+    "EqConvertResponse": {
+      "type": "object",
+      "properties": {
+        "preset": {
+          "$ref": "#/$defs/EqPreset"
+        }
+      },
+      "required": [
+        "preset"
       ]
     },
     "EqCurrentResponse": {

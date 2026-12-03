@@ -126,7 +126,7 @@ fn graphical_key_is_written_between_description_and_filters() {
         &[
             (
                 "eq.presets.five",
-                json!({ "description": "d", "graphical": 5, "filters": band(887.0) }),
+                json!({ "description": "d", "graphical": 5, "filters": band(741.0) }),
             ),
             (
                 "eq.presets.winamp",

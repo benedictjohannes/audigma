@@ -39,7 +39,7 @@ const shelfPreset: PresetValue = {
   graphical: 4,
   filters: [
     { type: "low-shelf", freq_hz: 80, gain_db: 3, q: 0.7 },
-    { type: "peaking", freq_hz: 1530, gain_db: -20 },
+    { type: "peaking", freq_hz: 1530, gain_db: -12 },
   ],
 };
 
@@ -75,7 +75,7 @@ const tag = (html: string, attr: string) =>
 describe("gainText", () => {
   test("signed, real minus, 1 decimal, 2 when the hundredth is set", () => {
     expect(gainText(3)).toBe("+3.0");
-    expect(gainText(-20)).toBe(`${MINUS}20.0`);
+    expect(gainText(-12)).toBe(`${MINUS}12.0`);
     expect(gainText(0)).toBe("0.0");
     expect(gainText(-0)).toBe("0.0");
     expect(gainText(-0.05)).toBe(`${MINUS}0.05`);
@@ -99,10 +99,6 @@ describe("applySteps", () => {
   });
   test("a step that cannot move is skipped, later ones still apply", () => {
     expect(applySteps(12, [...steps(2, 1), ...steps(1, -1)])).toBe(11.9);
-  });
-  test("from outside the window only steps toward it move", () => {
-    expect(applySteps(-20, steps(2, -1))).toBeNull();
-    expect(applySteps(-20, steps(2, 1))).toBe(-19.8);
   });
 });
 
@@ -146,21 +142,19 @@ describe("GraphicalView", () => {
     expect(ten).toContain('aria-label="16 kHz band"');
   });
 
-  test("a band beyond the window pins the slider and shows the real value", () => {
+  test("a band at the limit pins the slider and shows its gain", () => {
     const slider = tag(render({}), 'aria-label="1.53 kHz band"');
     expect(slider).toContain('aria-valuenow="-12"');
-    expect(slider).toContain(`aria-valuetext="${MINUS}20.0 dB"`);
+    expect(slider).toContain(`aria-valuetext="${MINUS}12.0 dB"`);
     expect(slider).toContain('aria-valuemin="-12"');
     expect(slider).toContain('aria-valuemax="12"');
     expect(slider).toContain('aria-orientation="vertical"');
-    const html = render({});
-    expect(html).toContain(`title="${MINUS}20.0 dB: beyond the ±12 dB slider range"`);
   });
 
   test("readouts, shelf tags and labels", () => {
     const html = render({});
     expect(html).toContain(">+3.0<");
-    expect(html).toContain(`>${MINUS}20.0<`);
+    expect(html).toContain(`>${MINUS}12.0<`);
     expect(html).toContain(">0.0<");
     expect(html).toContain(">LS<");
     expect(html).toContain(">HS<");

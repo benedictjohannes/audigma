@@ -1,6 +1,7 @@
 import { RotateCcw } from "lucide-react";
 import { type KeyboardEvent, type PointerEvent, useEffect, useId, useRef, useState } from "react";
-import type { EqLayout, EqPresetResponse } from "../generated/types";
+import type { EqConvertRequest, EqLayout, EqPresetResponse } from "../generated/types";
+import { api } from "../lib/client";
 import {
   bandLabel,
   bandTag,
@@ -10,6 +11,7 @@ import {
   type GraphicBandView,
   gainAtFraction,
   graphicBands,
+  importedPreset,
   type PresetValue,
   preampText,
   presetCurves,
@@ -93,7 +95,7 @@ export interface QueuedStep {
 
 /**
  * `steps` applied in order to the real gain `gain` through `stepBandGain`, as if each ran on its
- * own: a step that would not move (at the window edge, away from it outside) is skipped. null
+ * own: a step that would not move (at the ±12 dB limit) is skipped. null
  * when the gain does not change.
  */
 export function applySteps(gain: number, steps: readonly QueuedStep[]): number | null {
@@ -133,6 +135,24 @@ export function GraphicalView(p: GraphicalViewProps) {
       const next = gain === undefined ? null : applySteps(gain, drained);
       return next === null ? null : setBandGain(x, layout, i, next);
     }, `eq.presets.${name}.band${i}.step`);
+  };
+
+  // A preset that maps onto its layout converts on the server (the compensated gains are computed
+  // there); a broken one keeps its filters as written.
+  const convert = async () => {
+    if (bands === null) {
+      void p.write((x) => convertToParametric(x, layout));
+      return;
+    }
+    const snapshot = p.preset;
+    try {
+      const r = await api.eqConvert({ preset: snapshot as unknown as EqConvertRequest["preset"] });
+      // The server writes unset keys as null, which a config file cannot hold.
+      const converted = importedPreset(r.preset, r.preset.description ?? "");
+      void p.write(() => converted);
+    } catch {
+      // The preset stays as it is; the draft's own error display reports nothing for this call.
+    }
   };
 
   const unknown = layout === null && loaded;
@@ -219,8 +239,9 @@ export function GraphicalView(p: GraphicalViewProps) {
       {confirming && (
         <Modal title="Convert to parametric" onClose={() => setConfirming(false)}>
           <p className="mb-4">
-            The filters stay exactly as they are, so the sound does not change. The preset will show
-            the parametric editor and cannot be turned back into sliders.
+            The preset becomes the filters that run now: the sections' gains, rounded to 0.01 dB, so
+            the sound does not change. It will show the parametric editor and cannot be turned back
+            into sliders.
           </p>
           <div className="flex justify-end gap-2">
             <Btn onClick={() => setConfirming(false)}>Cancel</Btn>
@@ -228,8 +249,8 @@ export function GraphicalView(p: GraphicalViewProps) {
               primary
               disabled={p.locked}
               onClick={() => {
-                void p.write((x) => convertToParametric(x, layout));
                 setConfirming(false);
+                void convert();
               }}
             >
               Convert
@@ -258,14 +279,7 @@ function BandColumn(p: BandColumnProps) {
   const readout = gainText(b.gain_db);
   return (
     <div className="flex w-8.5 shrink-0 flex-col items-center gap-1 px-0.5">
-      <span
-        title={
-          b.outside ? `${readout} dB: beyond the ±${GRAPHIC_WINDOW_DB} dB slider range` : undefined
-        }
-        className={`text-xs tabular-nums ${b.outside ? "font-semibold text-warning" : "text-muted"}`}
-      >
-        {readout}
-      </span>
+      <span className="text-xs tabular-nums text-muted">{readout}</span>
       <Slider {...p} name={name} />
       <span className="text-xs leading-4 tabular-nums">{bandLabel(b.freq_hz)}</span>
       {tag && <span className="text-[10px] leading-3 text-muted">{tag}</span>}
@@ -368,7 +382,7 @@ function Slider(p: BandColumnProps & { name: string }) {
     return () => node.removeEventListener("wheel", on);
   }, []);
 
-  const at = fractionOfGain(b.shown) * 100;
+  const at = fractionOfGain(b.gain_db) * 100;
   const zero = fractionOfGain(0) * 100;
   return (
     <div
@@ -379,7 +393,7 @@ function Slider(p: BandColumnProps & { name: string }) {
       aria-orientation="vertical"
       aria-valuemin={-GRAPHIC_WINDOW_DB}
       aria-valuemax={GRAPHIC_WINDOW_DB}
-      aria-valuenow={b.shown}
+      aria-valuenow={b.gain_db}
       aria-valuetext={`${gainText(b.gain_db)} dB`}
       aria-disabled={p.locked || undefined}
       onPointerDown={down}
@@ -406,9 +420,7 @@ function Slider(p: BandColumnProps & { name: string }) {
           style={{ bottom: `${Math.min(at, zero)}%`, height: `${Math.abs(at - zero)}%` }}
         />
         <div
-          className={`absolute left-1/2 h-3 w-5 -translate-x-1/2 translate-y-1/2 rounded-sm shadow group-focus-visible:ring-2 group-focus-visible:ring-primary group-focus-visible:ring-offset-1 group-focus-visible:ring-offset-card ${
-            b.outside ? "border-2 border-warning bg-card" : "bg-primary"
-          }`}
+          className="absolute left-1/2 h-3 w-5 -translate-x-1/2 translate-y-1/2 rounded-sm bg-primary shadow group-focus-visible:ring-2 group-focus-visible:ring-primary group-focus-visible:ring-offset-1 group-focus-visible:ring-offset-card"
           ref={thumb}
           style={{ bottom: `${at}%` }}
         />

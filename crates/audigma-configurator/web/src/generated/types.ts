@@ -241,6 +241,7 @@ export type CommentLevel = ("none" | "brief" | "full")
 
 export interface ApiRequests {
 draft_edit: DraftEdit
+eq_convert: EqConvertRequest
 eq_import: EqImportRequest
 guided_answer: GuidedAnswer
 live_auto: AutoRequest
@@ -254,6 +255,9 @@ set?: {
 }
 unset?: string[]
 use_case?: (UseCase | null)
+}
+export interface EqConvertRequest {
+preset: EqPreset
 }
 export interface EqImportRequest {
 file_name?: (string | null)
@@ -346,6 +350,7 @@ export type JobKind = ("validate" | "discover")
 
 export interface ApiResponses {
 draft: DraftView
+eq_convert: EqConvertResponse
 eq_current: EqCurrentResponse
 eq_import: EqImportResponse
 eq_layouts: EqLayoutsResponse
@@ -472,6 +477,9 @@ throughput: boolean
 }
 export interface ValueTree {
 [k: string]: ConfigValue | ValueTree
+}
+export interface EqConvertResponse {
+preset: EqPreset
 }
 export interface EqCurrentResponse {
 combined: (EqResponse | null)
