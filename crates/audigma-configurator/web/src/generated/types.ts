@@ -348,6 +348,7 @@ export interface ApiResponses {
 draft: DraftView
 eq_current: EqCurrentResponse
 eq_import: EqImportResponse
+eq_layouts: EqLayoutsResponse
 eq_preset_response: EqPresetResponse
 error: ApiError
 guided: GuidedResponse
@@ -513,6 +514,19 @@ export interface ApoPreamp {
 channels: (string[] | null)
 gain_db: number
 line: number
+}
+export interface EqLayoutsResponse {
+layouts: EqLayout[]
+}
+export interface EqLayout {
+bands: EqLayoutBand[]
+layout: GraphicLayout
+name: string
+}
+export interface EqLayoutBand {
+freq_hz: number
+q: number
+type: EqFilterType
 }
 export interface EqPresetResponse {
 freqs_hz: number[]

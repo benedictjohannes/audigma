@@ -6,6 +6,7 @@ import type {
   EqCurrentResponse,
   EqImportRequest,
   EqImportResponse,
+  EqLayoutsResponse,
   EqPresetResponse,
   GuidedResponse,
   GuidedState,
@@ -63,6 +64,7 @@ export const api = {
   edit: (e: DraftEdit) => call<DraftView>("PUT", "/api/draft", e),
   setUseCase: (use_case: UseCase | null) => call<DraftView>("PUT", "/api/draft", { use_case }),
   eqCurrent: () => call<EqCurrentResponse>("GET", "/api/eq/current"),
+  eqLayouts: () => call<EqLayoutsResponse>("GET", "/api/eq/layouts"),
   eqImport: (r: EqImportRequest) => call<EqImportResponse>("POST", "/api/eq/import", r),
   eqPresetResponse: (name: string) =>
     call<EqPresetResponse>("GET", `/api/eq/presets/${encodeURIComponent(name)}/response`),

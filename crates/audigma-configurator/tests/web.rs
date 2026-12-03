@@ -11,6 +11,7 @@ use audigma_configurator::assist::benchmark::{
     self, BenchmarkEvent, BenchmarkHandle, BenchmarkParams, BenchmarkRequest,
 };
 use audigma_configurator::web::{Backend, EndReason, ServeOptions, Server, Session, is_exposed};
+use audigma_dsp::GraphicLayout;
 use audigma_io::{AlsaProbeReport, PipeWireProbeReport, PipeWireSinkInfo};
 use audigma_settings::Settings;
 use serde_json::{Value, json};
@@ -571,6 +572,64 @@ fn a_config_with_presets_loads_edits_and_saves() {
         "{text}"
     );
     assert!(text.contains("channels = [\"FL\"]"), "{text}");
+}
+
+/// A graphical preset as the slider editor writes it (every band, exact `q`) saves with
+/// `graphical` before the filters and every band's `q` digits as the layout table holds them
+/// (`docs/processing/ParametricEq.md` §10).
+#[test]
+fn a_graphical_preset_saves_every_band_with_its_exact_q() {
+    // JSON numbers as the browser sends them: integral values without a fraction.
+    let num = |v: f64| {
+        if v.fract() == 0.0 {
+            json!(v as i64)
+        } else {
+            json!(v)
+        }
+    };
+    // TOML writes a float with at least one fractional digit.
+    let toml_float = |v: f64| {
+        let s = v.to_string();
+        if s.contains('.') { s } else { format!("{s}.0") }
+    };
+    let bands = GraphicLayout::Iso10.bands();
+    let filters: Vec<Value> = bands
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            json!({
+                "type": b.filter_type,
+                "freq_hz": num(b.freq_hz),
+                "gain_db": if i == 3 { -12 } else { 0 },
+                "q": b.q,
+            })
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, PRESETS_FILE).unwrap();
+    let t = T::new(Session::open(&path).unwrap());
+    let preset = json!({ "description": "Sliders", "graphical": 10, "filters": filters });
+    let r = t.put_draft(json!({ "set": { "eq.presets.sliders": preset } }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["issues"], json!([]), "{}", r.body);
+    let saved = t.post("/api/save", json!({}));
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let text = std::fs::read_to_string(&path).unwrap();
+
+    let mut want =
+        String::from("[eq.presets.sliders]\ndescription = \"Sliders\"\ngraphical = 10\n");
+    for (i, b) in bands.iter().enumerate() {
+        let kind = serde_json::to_value(b.filter_type).unwrap();
+        want.push_str(&format!(
+            "\n[[eq.presets.sliders.filters]]\ntype = \"{}\"\nfreq_hz = {}\ngain_db = {}\nq = {}\n",
+            kind.as_str().unwrap(),
+            toml_float(b.freq_hz),
+            if i == 3 { "-12.0" } else { "0.0" },
+            b.q,
+        ));
+    }
+    assert!(text.contains(&want), "want:\n{want}\ngot:\n{text}");
 }
 
 #[test]
@@ -1144,6 +1203,53 @@ fn eq_endpoints_refuse_unknown_presets_and_wrong_methods() {
     );
     assert_eq!(t.post("/api/eq/current", json!({})).status, 405);
     assert_eq!(t.post("/api/eq/presets/a/response", json!({})).status, 405);
+}
+
+#[test]
+fn eq_layouts_lists_every_graphic_layout_exactly() {
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let r = t.get("/api/eq/layouts");
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    let layouts = v["layouts"].as_array().unwrap();
+    assert_eq!(layouts.len(), GraphicLayout::ALL.len());
+    for (got, layout) in layouts.iter().zip(GraphicLayout::ALL) {
+        assert_eq!(got["layout"], serde_json::to_value(layout).unwrap());
+        assert_eq!(got["name"], layout.name());
+        let bands = got["bands"].as_array().unwrap();
+        assert_eq!(bands.len(), layout.bands().len(), "{layout}");
+        for (b, want) in bands.iter().zip(layout.bands()) {
+            assert_eq!(b["type"], serde_json::to_value(want.filter_type).unwrap());
+            assert_eq!(b["freq_hz"].as_f64().unwrap(), want.freq_hz, "{layout}");
+            assert_eq!(b["q"].as_f64().unwrap(), want.q, "{layout}");
+        }
+    }
+    assert_eq!(layouts[1]["layout"], json!(5));
+    assert_eq!(layouts[8]["layout"], json!("10_winamp"));
+    assert_eq!(t.post("/api/eq/layouts", json!({})).status, 405);
+}
+
+#[test]
+fn every_layout_sent_back_with_its_exact_q_validates() {
+    // The web writes each band's `q` as the layouts endpoint gave it; the draft must parse it to
+    // the same bits, or the exact-`q` rule of graphical presets would refuse it (layout 7 has a
+    // value that a non-roundtrip float parser reads 1 ulp off).
+    let (_dir, session) = eq_session(EQ_FILE);
+    let t = T::new(session);
+    let v = t.get("/api/eq/layouts").json();
+    for l in v["layouts"].as_array().unwrap() {
+        let filters: Vec<Value> = l["bands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| json!({"type": b["type"], "freq_hz": b["freq_hz"], "gain_db": 1.0, "q": b["q"]}))
+            .collect();
+        let preset = json!({"graphical": l["layout"], "filters": filters});
+        let r = t.put_draft(json!({"set": {"eq.presets.g": preset}}));
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.json()["issues"], json!([]), "layout {}", l["name"]);
+    }
 }
 
 #[test]

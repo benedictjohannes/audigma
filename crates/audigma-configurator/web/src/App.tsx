@@ -460,7 +460,8 @@ export function App() {
     live,
     onApplyPage: page === "apply",
   });
-  const width = page === "guided" ? "max-w-3xl" : "max-w-4xl";
+  // The EQ page is as wide as the navbar: a 31-band slider bank and the plots need the room.
+  const width = page === "guided" ? "max-w-3xl" : page === "eq" ? "max-w-6xl" : "max-w-4xl";
   return (
     <div className="min-h-screen">
       <div className="sticky top-0 z-10">

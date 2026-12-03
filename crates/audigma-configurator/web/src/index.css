@@ -86,3 +86,7 @@ body {
   outline: 2px solid var(--c-primary);
   outline-offset: 2px;
 }
+/* A graphical EQ slider shows its focus on the thumb (EqSliders.tsx), not around the column. */
+[role="slider"]:focus-visible {
+  outline: none;
+}

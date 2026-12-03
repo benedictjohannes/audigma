@@ -27,7 +27,9 @@ use audigma_settings::Settings;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::eq::{self, EqCurrentResponse, EqImportRequest, EqImportResponse, EqPresetResponse};
+use super::eq::{
+    self, EqCurrentResponse, EqImportRequest, EqImportResponse, EqLayoutsResponse, EqPresetResponse,
+};
 use super::http::{Request, Response};
 use super::jobs::{self, Job, JobKind};
 use super::live::{
@@ -190,6 +192,7 @@ pub struct ApiResponses {
     pub live_applied: LiveApplied,
     pub eq_preset_response: EqPresetResponse,
     pub eq_current: EqCurrentResponse,
+    pub eq_layouts: EqLayoutsResponse,
     pub eq_import: EqImportResponse,
     pub error: ApiError,
 }
@@ -280,6 +283,7 @@ fn route(sh: &Arc<Shared>, req: &Request) -> Response {
             Response::empty(202)
         }),
         ("GET", ["api", "eq", "current"]) => eq_current(sh),
+        ("GET", ["api", "eq", "layouts"]) => ok(&eq::layouts_response()),
         ("GET", ["api", "eq", "presets", name, "response"]) => eq_preset_response(sh, name),
         ("POST", ["api", "eq", "import"]) => eq_import(sh, req),
         ("GET", ["api", "guided", "state"]) => ok(&sh.session().guided_state()),
@@ -335,6 +339,7 @@ fn is_known(path: &str) -> bool {
     ) || p.starts_with("/api/probe/")
         || p.starts_with("/api/benchmark/")
         || p == "/api/eq/current"
+        || p == "/api/eq/layouts"
         || p == "/api/eq/import"
         || p.starts_with("/api/eq/presets/")
 }

@@ -11,6 +11,9 @@
     "eq_import": {
       "$ref": "#/$defs/EqImportResponse"
     },
+    "eq_layouts": {
+      "$ref": "#/$defs/EqLayoutsResponse"
+    },
     "eq_preset_response": {
       "$ref": "#/$defs/EqPresetResponse"
     },
@@ -70,6 +73,7 @@
     "live_applied",
     "eq_preset_response",
     "eq_current",
+    "eq_layouts",
     "eq_import",
     "error"
   ],
@@ -1205,6 +1209,63 @@
         "preamps",
         "notes",
         "errors"
+      ]
+    },
+    "EqLayout": {
+      "type": "object",
+      "properties": {
+        "bands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EqLayoutBand"
+          }
+        },
+        "layout": {
+          "$ref": "#/$defs/GraphicLayout"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "layout",
+        "name",
+        "bands"
+      ]
+    },
+    "EqLayoutBand": {
+      "type": "object",
+      "properties": {
+        "freq_hz": {
+          "type": "number",
+          "format": "double"
+        },
+        "q": {
+          "type": "number",
+          "format": "double"
+        },
+        "type": {
+          "$ref": "#/$defs/EqFilterType"
+        }
+      },
+      "required": [
+        "type",
+        "freq_hz",
+        "q"
+      ]
+    },
+    "EqLayoutsResponse": {
+      "type": "object",
+      "properties": {
+        "layouts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EqLayout"
+          }
+        }
+      },
+      "required": [
+        "layouts"
       ]
     },
     "EqPreset": {

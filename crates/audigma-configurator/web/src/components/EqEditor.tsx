@@ -1,6 +1,6 @@
 import { Check, FileUp, Pencil, Plus, X } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import type { Issue } from "../generated/types";
+import type { EqLayout, Issue } from "../generated/types";
 import type { Values } from "../lib/catalog";
 import { api } from "../lib/client";
 import {
@@ -20,6 +20,7 @@ import {
   hasGain,
   isTypingTarget,
   type LegendEntry,
+  layoutOf,
   type NumberField,
   nudge,
   type PresetValue,
@@ -46,8 +47,10 @@ import {
 } from "../lib/eq";
 import { BandHandles, drawn, useBandEdits } from "./EqHandles";
 import { ImportDialog } from "./EqImport";
+import { NewPresetDialog } from "./EqNewPreset";
 import { ChannelViewToggle, EqPlot, Legend, useLatest } from "./EqPlot";
 import { BandPopover } from "./EqPopover";
+import { GraphicalView } from "./EqSliders";
 import { ChannelToggles, StepperInput } from "./EqWidgets";
 import { control } from "./Form";
 import { Btn } from "./Navbar";
@@ -62,6 +65,8 @@ export interface EditorProps {
   select: (name: string) => void;
   /** The page is locked: plot handles do not react. */
   locked: boolean;
+  /** The graphical band layouts; null until loaded. */
+  layouts: EqLayout[] | null;
 }
 
 const FILTER_ROW = /\.filters\[\d+\]/;
@@ -94,42 +99,41 @@ function Chip(p: {
   );
 }
 
-/** The "Presets" heading with the actions that make a preset: add an empty one, import a file. */
+/** The "Presets" heading with the actions that make a preset: the new preset dialog, import a file. */
 export function PresetsHeader(p: EditorProps) {
-  const [importing, setImporting] = useState(false);
-  const add = () => {
-    let made = "";
-    void p.queue
-      .run((base) => {
-        made = uniqueName("preset", presetNames(base));
-        return {
-          set: { [`eq.presets.${made}`]: presetTable({ description: null, filters: [] }) },
-          unset: [],
-        };
-      })
-      .then((ok) => ok && p.select(made));
-  };
+  const [dialog, setDialog] = useState<"new" | "import" | null>(null);
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
       <h3 className="px-1 text-sm font-semibold">Presets</h3>
       <div className="flex flex-wrap items-center gap-2">
-        <Btn onClick={add}>
-          <Plus size={14} aria-hidden /> Add
+        <Btn disabled={p.locked} onClick={() => setDialog("new")}>
+          <Plus size={14} aria-hidden /> Add…
         </Btn>
         <Btn
           disabled={p.locked}
           title="Import an Equalizer APO / AutoEQ file"
-          onClick={() => setImporting(true)}
+          onClick={() => setDialog("import")}
         >
           <FileUp size={14} aria-hidden /> Import…
         </Btn>
       </div>
-      {importing && (
+      {dialog === "new" && (
+        <NewPresetDialog
+          set={p.set}
+          queue={p.queue}
+          layouts={p.layouts}
+          locked={p.locked}
+          select={p.select}
+          onClose={() => setDialog(null)}
+          onImport={() => setDialog("import")}
+        />
+      )}
+      {dialog === "import" && (
         <ImportDialog
           set={p.set}
           queue={p.queue}
           select={p.select}
-          onClose={() => setImporting(false)}
+          onClose={() => setDialog(null)}
         />
       )}
     </div>
@@ -299,6 +303,7 @@ export function PresetEditor(p: EditorProps & { name: string }) {
     return () => document.removeEventListener("pointerdown", on);
   }, []);
 
+  const graphical = preset.graphical !== undefined;
   return (
     <div ref={card} className="min-w-0 space-y-3 rounded-ant border border-line-soft bg-card p-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -366,128 +371,150 @@ export function PresetEditor(p: EditorProps & { name: string }) {
           {m}
         </Alert>
       ))}
-      <div className="space-y-1">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <ChannelViewToggle positions={response.positions} view={shown} onChange={setView} />
-          {response.full && (
-            <span className="text-sm text-muted">
-              {preampText(response.full.response.preamp_db, response.full.preamp_rate_hz)}
-            </span>
-          )}
-          {response.skipped.length > 0 && (
-            <span className="text-sm text-muted">
-              {response.skipped.length} filter{response.skipped.length === 1 ? "" : "s"} left out of
-              the curve
-            </span>
-          )}
-        </div>
-        <EqPlot
-          freqs={response.full?.freqs_hz ?? []}
-          curves={curves}
-          height={260}
-          range={drag.frozen ?? undefined}
-          ariaLabel={`Frequency response of preset ${name}`}
-          svgOverlay={(s) => (
-            <BandHandles
-              handles={bandHandles(
-                preset,
-                shown,
-                response.positions,
-                skippedIndexes(response.skipped, name),
-              )}
-              filters={preset.filters}
-              scales={s}
-              selected={band}
-              override={drag.override}
-              dragging={drag.active}
-              disabled={p.locked}
-              addRefusal={refused}
-              onSelect={(i) => select(i, "plot")}
-              onOpen={() => setPopover(true)}
-              onClear={() => setSelection(null)}
-              onAdd={(freq, db) => {
-                let index = -1;
-                void writePreset(queue, name, (x) => {
-                  const r = addFilterAt(x, freq, db, shown);
-                  if ("refused" in r) return null;
-                  index = r.index;
-                  return r.next;
-                }).then((ok) => {
-                  if (!ok) return;
-                  select(index, "plot");
-                  setPopover(true);
-                });
-              }}
-              onStepQ={drag.stepQ}
-              onDragStart={(i, freeze) => {
-                if (i !== band) setPopover(false);
-                drag.onDragStart(i, freeze);
-              }}
-              onDrag={drag.onDrag}
-              onDragEnd={drag.onDragEnd}
-            />
-          )}
-          htmlOverlay={(s) => {
-            if (!open || band === null) return null;
-            const h = bandHandles(
-              preset,
-              shown,
-              response.positions,
-              skippedIndexes(response.skipped, name),
-            ).find((x) => x.index === band);
-            if (h === undefined) return null;
-            const row = `${prefix}.filters[${band}]`;
-            return (
-              <BandPopover
-                ref={popoverBox}
-                band={band}
-                filter={drag.startFilter(band)}
-                preset={preset}
-                positions={response.positions}
-                anchor={handlePoint(drawn(h, drag.override), s)}
-                box={{ w: s.width, h: s.height }}
-                invalid={(field) => p.issues.some((x) => x.path === `${row}.${field}`)}
-                onType={(t) => void writePreset(queue, name, (x) => setFilterType(x, band, t))}
-                onStep={(field, v) => drag.write(band, { [field]: v })}
-                onCommit={(field, v) =>
-                  writePreset(queue, name, (x) => setFilterNumber(x, band, field, v))
-                }
-                onChange={(f) => void writePreset(queue, name, f)}
-                onRemove={() => {
-                  setSelection(null);
-                  setPopover(false);
-                  void writePreset(queue, name, (x) => removeFilter(x, band));
-                }}
-                onClose={() => closePopover(true)}
-              />
-            );
-          }}
+      {graphical ? (
+        <GraphicalView
+          name={name}
+          preset={preset}
+          layout={p.layouts === null ? null : layoutOf(p.layouts, preset.graphical)}
+          layoutsLoaded={p.layouts !== null}
+          full={response.full}
+          errors={[
+            ...under(p.issues, prefix)
+              .filter((i) => FILTER_ROW.test(i.path ?? ""))
+              .map((i) => i.message),
+            ...errorsUnder(p.fieldErrors, prefix)
+              .filter(([path]) => FILTER_ROW.test(path))
+              .map(([, m]) => m),
+          ]}
+          locked={p.locked}
+          write={(f, coalesce) => writePreset(queue, name, f, coalesce)}
         />
-        <Legend entries={legend} />
-      </div>
-      <FilterTable
-        {...p}
-        preset={preset}
-        positions={response.positions}
-        skipped={response.skipped}
-        band={band}
-        from={selection?.from ?? "table"}
-        onSelect={select}
-        onRemoved={() => setSelection(null)}
-      />
-      <Btn
-        disabled={refused !== null}
-        title={refused ?? undefined}
-        onClick={() =>
-          void writePreset(queue, name, (x) => {
-            const r = addFilter(x);
-            return "next" in r ? r.next : x;
-          })
-        }
-      >
-        <Plus size={14} aria-hidden /> Add filter
-      </Btn>
-      {refused && <span className="ml-2 text-sm text-muted">{refused}</span>}
+      ) : (
+        <>
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <ChannelViewToggle positions={response.positions} view={shown} onChange={setView} />
+              {response.full && (
+                <span className="text-sm text-muted">
+                  {preampText(response.full.response.preamp_db, response.full.preamp_rate_hz)}
+                </span>
+              )}
+              {response.skipped.length > 0 && (
+                <span className="text-sm text-muted">
+                  {response.skipped.length} filter{response.skipped.length === 1 ? "" : "s"} left
+                  out of the curve
+                </span>
+              )}
+            </div>
+            <EqPlot
+              freqs={response.full?.freqs_hz ?? []}
+              curves={curves}
+              height={260}
+              range={drag.frozen ?? undefined}
+              ariaLabel={`Frequency response of preset ${name}`}
+              svgOverlay={(s) => (
+                <BandHandles
+                  handles={bandHandles(
+                    preset,
+                    shown,
+                    response.positions,
+                    skippedIndexes(response.skipped, name),
+                  )}
+                  filters={preset.filters}
+                  scales={s}
+                  selected={band}
+                  override={drag.override}
+                  dragging={drag.active}
+                  disabled={p.locked}
+                  addRefusal={refused}
+                  onSelect={(i) => select(i, "plot")}
+                  onOpen={() => setPopover(true)}
+                  onClear={() => setSelection(null)}
+                  onAdd={(freq, db) => {
+                    let index = -1;
+                    void writePreset(queue, name, (x) => {
+                      const r = addFilterAt(x, freq, db, shown);
+                      if ("refused" in r) return null;
+                      index = r.index;
+                      return r.next;
+                    }).then((ok) => {
+                      if (!ok) return;
+                      select(index, "plot");
+                      setPopover(true);
+                    });
+                  }}
+                  onStepQ={drag.stepQ}
+                  onDragStart={(i, freeze) => {
+                    if (i !== band) setPopover(false);
+                    drag.onDragStart(i, freeze);
+                  }}
+                  onDrag={drag.onDrag}
+                  onDragEnd={drag.onDragEnd}
+                />
+              )}
+              htmlOverlay={(s) => {
+                if (!open || band === null) return null;
+                const h = bandHandles(
+                  preset,
+                  shown,
+                  response.positions,
+                  skippedIndexes(response.skipped, name),
+                ).find((x) => x.index === band);
+                if (h === undefined) return null;
+                const row = `${prefix}.filters[${band}]`;
+                return (
+                  <BandPopover
+                    ref={popoverBox}
+                    band={band}
+                    filter={drag.startFilter(band)}
+                    preset={preset}
+                    positions={response.positions}
+                    anchor={handlePoint(drawn(h, drag.override), s)}
+                    box={{ w: s.width, h: s.height }}
+                    invalid={(field) => p.issues.some((x) => x.path === `${row}.${field}`)}
+                    onType={(t) => void writePreset(queue, name, (x) => setFilterType(x, band, t))}
+                    onStep={(field, v) => drag.write(band, { [field]: v })}
+                    onCommit={(field, v) =>
+                      writePreset(queue, name, (x) => setFilterNumber(x, band, field, v))
+                    }
+                    onChange={(f) => void writePreset(queue, name, f)}
+                    onRemove={() => {
+                      setSelection(null);
+                      setPopover(false);
+                      void writePreset(queue, name, (x) => removeFilter(x, band));
+                    }}
+                    onClose={() => closePopover(true)}
+                  />
+                );
+              }}
+            />
+            <Legend entries={legend} />
+          </div>
+          <FilterTable
+            {...p}
+            preset={preset}
+            positions={response.positions}
+            skipped={response.skipped}
+            band={band}
+            from={selection?.from ?? "table"}
+            onSelect={select}
+            onRemoved={() => setSelection(null)}
+          />
+          <Btn
+            disabled={refused !== null}
+            title={refused ?? undefined}
+            onClick={() =>
+              void writePreset(queue, name, (x) => {
+                const r = addFilter(x);
+                return "next" in r ? r.next : x;
+              })
+            }
+          >
+            <Plus size={14} aria-hidden /> Add filter
+          </Btn>
+          {refused && <span className="ml-2 text-sm text-muted">{refused}</span>}
+        </>
+      )}
     </div>
   );
 }

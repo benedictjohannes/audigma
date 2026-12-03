@@ -2,6 +2,9 @@ import type {
   ApoPreamp,
   ConfigValue,
   EqCurrentResponse,
+  EqFilterType,
+  EqLayout,
+  EqLayoutBand,
   EqPreset,
   EqResponse,
 } from "../generated/types";
@@ -988,4 +991,144 @@ export function handleLabel(f: FilterValue, index: number): string {
   }
   if (isFiniteNumber(f.q)) parts.push(`Q ${f.q}`);
   return `Band ${index + 1}: ${parts.join(", ")}`;
+}
+
+// ---- graphical presets (docs/processing/ParametricEq.md §10) -------------------------------
+
+/** Slider window in dB either side of 0; the config limit stays −30..+20 dB. */
+export const GRAPHIC_WINDOW_DB = 12;
+
+/** Clamps to ±GRAPHIC_WINDOW_DB. */
+function windowed(db: number): number {
+  return Math.min(GRAPHIC_WINDOW_DB, Math.max(-GRAPHIC_WINDOW_DB, db));
+}
+
+/** Whether filter `f` names band `b`: type and freq_hz exactly the band's. */
+function onBand(f: FilterValue, b: EqLayoutBand): boolean {
+  return f.type === b.type && f.freq_hz === b.freq_hz;
+}
+
+/** The layout of `graphical` (`5`, `"5"`, `"10_winamp"`): name === String(graphical); null if none or unknown. */
+export function layoutOf(
+  layouts: readonly EqLayout[],
+  graphical: number | string | undefined,
+): EqLayout | null {
+  if (graphical === undefined) return null;
+  return layouts.find((l) => l.name === String(graphical)) ?? null;
+}
+
+/**
+ * Slider label: below 1000 Hz up to 3 significant digits ("20", "31.5", "887"); from 1000 Hz `k`
+ * with up to 3 significant digits, trailing zeros dropped ("1k", "1.25k", "4.61k", "12.5k").
+ */
+export function bandLabel(freqHz: number): string {
+  if (freqHz < 1000) return String(Number(freqHz.toPrecision(3)));
+  return `${Number((freqHz / 1000).toPrecision(3))}k`;
+}
+
+/** "LS" / "HS" for shelves (FILTER_TYPE_SHORT), null for peaking. */
+export function bandTag(type: string): string | null {
+  return type === "low-shelf" || type === "high-shelf" ? FILTER_TYPE_SHORT[type] : null;
+}
+
+/** One slider of the bank. */
+export interface GraphicBandView {
+  /** From the layout. */
+  type: EqFilterType;
+  freq_hz: number;
+  q: number;
+  /** The real value; 0 when the band has no filter. */
+  gain_db: number;
+  /** `gain_db` clamped to ±GRAPHIC_WINDOW_DB (the slider position). */
+  shown: number;
+  /** `gain_db` beyond the window. */
+  outside: boolean;
+}
+
+/**
+ * Matches each filter to a band. null (broken) when any filter: is not a table with a numeric
+ * gain_db; has a type or freq_hz that is not exactly a band's; has a q that is not exactly that
+ * band's q; has `channels`; or hits a band already taken. Bands without a filter are 0 dB.
+ */
+export function graphicBands(p: PresetValue, layout: EqLayout): GraphicBandView[] | null {
+  const gains: (number | null)[] = layout.bands.map(() => null);
+  for (const f of p.filters) {
+    if (!isTable(f) || !isFiniteNumber(f.gain_db) || f.channels !== undefined) return null;
+    const i = layout.bands.findIndex((b) => onBand(f, b));
+    if (i < 0 || gains[i] !== null) return null;
+    if (f.q !== undefined && f.q !== layout.bands[i]?.q) return null;
+    gains[i] = f.gain_db;
+  }
+  return layout.bands.map((b, i) => {
+    const gain_db = gains[i] ?? 0;
+    const shown = windowed(gain_db);
+    return { type: b.type, freq_hz: b.freq_hz, q: b.q, gain_db, shown, outside: shown !== gain_db };
+  });
+}
+
+/**
+ * The complete form with band `index` at `gain` (rounded to 0.01 dB, clamped to the config
+ * limits): every band in layout order with type, freq_hz, gain_db and the exact q; other gains
+ * and unknown keys kept. Precondition: graphicBands(p, layout) !== null. Keeps description and
+ * graphical as written.
+ */
+export function setBandGain(
+  p: PresetValue,
+  layout: EqLayout,
+  index: number,
+  gain: number,
+): PresetValue {
+  const filters = layout.bands.map((b, i): FilterValue => {
+    const f = p.filters.find((x) => onBand(x, b));
+    const out: FilterValue = { type: b.type, freq_hz: b.freq_hz, gain_db: 0, q: b.q, ...f };
+    if (i === index) out.gain_db = clampValue("gain_db", roundValue("gain_db", gain));
+    return out;
+  });
+  return { ...p, filters };
+}
+
+/**
+ * One keyboard/wheel step from the real gain `current` (stepValue on "gain_db"). Inside the
+ * window the result is clamped to the window; from outside it a step toward the window moves the
+ * real value (−20 → −19.9) and a step away returns null. null too when the gain would not change.
+ */
+export function stepBandGain(current: number, direction: 1 | -1, size: StepSize): number | null {
+  const inside = Math.abs(current) <= GRAPHIC_WINDOW_DB;
+  if (!inside && Math.sign(current) === direction) return null;
+  const next = stepValue("gain_db", current, direction, size);
+  const result = inside ? windowed(next) : next;
+  return result === current ? null : result;
+}
+
+/** Pointer position → gain: 0 = bottom (−12) … 1 = top (+12), rounded to 0.1 dB, clamped to the window. */
+export function gainAtFraction(fraction: number): number {
+  const db = (2 * fraction - 1) * GRAPHIC_WINDOW_DB;
+  return windowed(Math.round(db * 10) / 10) + 0;
+}
+
+/** Slider position of a shown gain: −12 → 0, +12 → 1. */
+export function fractionOfGain(shown: number): number {
+  return (shown + GRAPHIC_WINDOW_DB) / (2 * GRAPHIC_WINDOW_DB);
+}
+
+/**
+ * Drops `graphical`; a filter that resolves to a band of `layout` (type and freq_hz exact, no
+ * channels) and has no q gets the band's q, so the sound does not change. Everything else is
+ * untouched. `layout` null only drops graphical.
+ */
+export function convertToParametric(p: PresetValue, layout: EqLayout | null): PresetValue {
+  const filters = p.filters.map((f) => {
+    if (layout === null || f.q !== undefined || f.channels !== undefined) return f;
+    const band = layout.bands.find((b) => onBand(f, b));
+    return band === undefined ? f : { ...f, q: band.q };
+  });
+  return { description: p.description, filters };
+}
+
+/** A new graphical preset: graphical = layout.layout, every band at 0 dB with type, freq_hz, gain_db, q. */
+export function newGraphicalPreset(layout: EqLayout, description: string | null): PresetValue {
+  const filters = layout.bands.map(
+    (b): FilterValue => ({ type: b.type, freq_hz: b.freq_hz, gain_db: 0, q: b.q }),
+  );
+  return { description, graphical: layout.layout, filters };
 }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { EqCurrentResponse, EqResponse } from "../generated/types";
+import type { EqCurrentResponse, EqLayout, EqResponse } from "../generated/types";
 import type { Values } from "./catalog";
 import {
   addFilter,
@@ -7,10 +7,13 @@ import {
   addFilterRefusal,
   applyDraftEdit,
   bandHandles,
+  bandLabel,
+  bandTag,
   type Curve,
   channelColor,
   channelsView,
   clampValue,
+  convertToParametric,
   createEditQueue,
   curvePath,
   type DraftEdit,
@@ -28,9 +31,13 @@ import {
   type FilterValue,
   FREQ_TICKS,
   fallbackView,
+  fractionOfGain,
   freqLabel,
   freqLabelShown,
   freqOfX,
+  GRAPHIC_WINDOW_DB,
+  gainAtFraction,
+  graphicBands,
   HANDLE_CLICK_PX,
   handleLabel,
   handlePoint,
@@ -39,7 +46,9 @@ import {
   importTarget,
   isClick,
   isTypingTarget,
+  layoutOf,
   lineText,
+  newGraphicalPreset,
   nudge,
   type PresetValue,
   parseNumberText,
@@ -62,6 +71,7 @@ import {
   renameEdit,
   roundValue,
   setAsButtons,
+  setBandGain,
   setDescription,
   setFilterChannels,
   setFilterNumber,
@@ -70,6 +80,7 @@ import {
   skippedIndexes,
   slotChips,
   slotPreset,
+  stepBandGain,
   stepSize,
   stepValue,
   under,
@@ -1566,5 +1577,269 @@ describe("import helpers", () => {
     expect(lineText({ line: 3, message: '"Include" is not supported' })).toBe(
       'Line 3: "Include" is not supported',
     );
+  });
+});
+
+// ---- graphical presets ----------------------------------------------------------------------
+
+const SHELF3: EqLayout = {
+  layout: 5,
+  name: "5",
+  bands: [
+    { type: "low-shelf", freq_hz: 80, q: 0.7823 },
+    { type: "peaking", freq_hz: 887, q: 0.5601 },
+    { type: "high-shelf", freq_hz: 10000, q: 0.7641 },
+  ],
+};
+const TEN_Q = 1.9012345678901;
+const TEN_FREQS = [31.5, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+const TEN: EqLayout = {
+  layout: 10,
+  name: "10",
+  bands: TEN_FREQS.map((freq_hz) => ({ type: "peaking", freq_hz, q: TEN_Q })),
+};
+const WINAMP: EqLayout = {
+  layout: "10_winamp",
+  name: "10_winamp",
+  bands: [
+    { type: "peaking", freq_hz: 70, q: 1.63 },
+    { type: "peaking", freq_hz: 180, q: 1.322 },
+  ],
+};
+const LAYOUTS = [SHELF3, TEN, WINAMP];
+
+const graphical = (g: number | string, filters: FilterValue[]): PresetValue => ({
+  description: null,
+  graphical: g,
+  filters,
+});
+
+describe("layoutOf", () => {
+  test("matches by name, numbers and their strings alike", () => {
+    expect(layoutOf(LAYOUTS, 5)).toBe(SHELF3);
+    expect(layoutOf(LAYOUTS, "5")).toBe(SHELF3);
+    expect(layoutOf(LAYOUTS, 10)).toBe(TEN);
+    expect(layoutOf(LAYOUTS, "10_winamp")).toBe(WINAMP);
+  });
+  test("null for an unknown layout or none", () => {
+    expect(layoutOf(LAYOUTS, 9)).toBeNull();
+    expect(layoutOf(LAYOUTS, undefined)).toBeNull();
+  });
+});
+
+describe("bandLabel / bandTag", () => {
+  test("below 1 kHz up to 3 significant digits", () => {
+    expect(bandLabel(20)).toBe("20");
+    expect(bandLabel(25)).toBe("25");
+    expect(bandLabel(31.5)).toBe("31.5");
+    expect(bandLabel(100)).toBe("100");
+    expect(bandLabel(887)).toBe("887");
+  });
+  test("from 1 kHz in k with up to 3 significant digits", () => {
+    expect(bandLabel(1000)).toBe("1k");
+    expect(bandLabel(1250)).toBe("1.25k");
+    expect(bandLabel(1530)).toBe("1.53k");
+    expect(bandLabel(2656)).toBe("2.66k");
+    expect(bandLabel(4607)).toBe("4.61k");
+    expect(bandLabel(10000)).toBe("10k");
+    expect(bandLabel(12500)).toBe("12.5k");
+    expect(bandLabel(16000)).toBe("16k");
+    expect(bandLabel(20000)).toBe("20k");
+  });
+  test("tags shelves only", () => {
+    expect(bandTag("low-shelf")).toBe("LS");
+    expect(bandTag("high-shelf")).toBe("HS");
+    expect(bandTag("peaking")).toBeNull();
+  });
+});
+
+describe("graphicBands", () => {
+  test("a complete preset", () => {
+    const p = graphical(5, [
+      { type: "low-shelf", freq_hz: 80, gain_db: 2, q: 0.7823 },
+      { type: "peaking", freq_hz: 887, gain_db: -3.5, q: 0.5601 },
+      { type: "high-shelf", freq_hz: 10000, gain_db: 1, q: 0.7641 },
+    ]);
+    expect(graphicBands(p, SHELF3)).toEqual([
+      { type: "low-shelf", freq_hz: 80, q: 0.7823, gain_db: 2, shown: 2, outside: false },
+      { type: "peaking", freq_hz: 887, q: 0.5601, gain_db: -3.5, shown: -3.5, outside: false },
+      { type: "high-shelf", freq_hz: 10000, q: 0.7641, gain_db: 1, shown: 1, outside: false },
+    ]);
+  });
+  test("omitted bands are 0 dB and an omitted q is the band's", () => {
+    const p = graphical(5, [{ type: "peaking", freq_hz: 887, gain_db: 3 }]);
+    expect(graphicBands(p, SHELF3)?.map((b) => b.gain_db)).toEqual([0, 3, 0]);
+    expect(graphicBands(p, SHELF3)?.[1]?.q).toBe(0.5601);
+  });
+  test("the order of the filters does not matter", () => {
+    const p = graphical(10, [
+      { type: "peaking", freq_hz: 16000, gain_db: -1 },
+      { type: "peaking", freq_hz: 31.5, gain_db: 4, q: TEN_Q },
+    ]);
+    expect(graphicBands(p, TEN)?.map((b) => b.gain_db)).toEqual([4, 0, 0, 0, 0, 0, 0, 0, 0, -1]);
+  });
+  test("a gain beyond the window is shown at its end, the window's ends are inside", () => {
+    const bands = graphicBands(
+      graphical(5, [
+        { type: "low-shelf", freq_hz: 80, gain_db: -20 },
+        { type: "peaking", freq_hz: 887, gain_db: 12 },
+        { type: "high-shelf", freq_hz: 10000, gain_db: 12.01 },
+      ]),
+      SHELF3,
+    );
+    expect(bands?.map((b) => [b.gain_db, b.shown, b.outside])).toEqual([
+      [-20, -GRAPHIC_WINDOW_DB, true],
+      [12, 12, false],
+      [12.01, 12, true],
+    ]);
+  });
+  test("broken presets are null", () => {
+    const broken: FilterValue[][] = [
+      [{ type: "high-shelf", freq_hz: 1000, gain_db: 1 }],
+      [{ type: "peaking", freq_hz: 1000.0001, gain_db: 1 }],
+      [{ type: "peaking", freq_hz: 1000, gain_db: 1, q: TEN_Q + 1e-5 }],
+      [{ type: "peaking", freq_hz: 1000, gain_db: 1, channels: ["FL"] }],
+      [
+        { type: "peaking", freq_hz: 1000, gain_db: 1 },
+        { type: "peaking", freq_hz: 1000, gain_db: 2, q: TEN_Q },
+      ],
+      [{ type: "peaking", freq_hz: 1000 }],
+      [{ type: "peaking", freq_hz: 1000, gain_db: "1" }],
+      [5 as unknown as FilterValue],
+    ];
+    for (const filters of broken) expect(graphicBands(graphical(10, filters), TEN)).toBeNull();
+  });
+});
+
+describe("setBandGain", () => {
+  const sparse: PresetValue = {
+    description: "tone",
+    graphical: "5",
+    filters: [{ note: "keep", gain_db: -20, freq_hz: 10000, type: "high-shelf" }],
+  };
+  test("writes every band in layout order with the exact q, keeping the other gains", () => {
+    const next = setBandGain(sparse, SHELF3, 1, 3.456);
+    expect(next).toEqual({
+      description: "tone",
+      graphical: "5",
+      filters: [
+        { type: "low-shelf", freq_hz: 80, gain_db: 0, q: 0.7823 },
+        { type: "peaking", freq_hz: 887, gain_db: 3.46, q: 0.5601 },
+        { type: "high-shelf", freq_hz: 10000, gain_db: -20, q: 0.7641, note: "keep" },
+      ],
+    });
+    expect(next.filters.map((f) => Object.keys(f))).toEqual([
+      ["type", "freq_hz", "gain_db", "q"],
+      ["type", "freq_hz", "gain_db", "q"],
+      ["type", "freq_hz", "gain_db", "q", "note"],
+    ]);
+    expect(sparse.filters).toEqual([
+      { note: "keep", gain_db: -20, freq_hz: 10000, type: "high-shelf" },
+    ]);
+  });
+  test("clamps to the config limits", () => {
+    expect(setBandGain(sparse, SHELF3, 0, 50).filters[0]?.gain_db).toBe(20);
+    expect(setBandGain(sparse, SHELF3, 0, -50).filters[0]?.gain_db).toBe(-30);
+  });
+  test("keeps a numbered graphical and the exact non-round q", () => {
+    const next = setBandGain(graphical(10, []), TEN, 9, -1);
+    expect(next.graphical).toBe(10);
+    expect(next.filters.map((f) => f.q)).toEqual(TEN_FREQS.map(() => TEN_Q));
+    expect(next.filters.map((f) => f.freq_hz)).toEqual(TEN_FREQS);
+    expect(next.filters.map((f) => f.gain_db)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, -1]);
+  });
+});
+
+describe("stepBandGain", () => {
+  test("steps 0.01, 0.1, 1 dB inside the window", () => {
+    expect(stepBandGain(0, 1, "normal")).toBe(0.1);
+    expect(stepBandGain(0, -1, "normal")).toBe(-0.1);
+    expect(stepBandGain(0, 1, "fine")).toBe(0.01);
+    expect(stepBandGain(0, 1, "coarse")).toBe(1);
+  });
+  test("stops at the window's ends", () => {
+    expect(stepBandGain(11.95, 1, "coarse")).toBe(12);
+    expect(stepBandGain(12, 1, "normal")).toBeNull();
+    expect(stepBandGain(-12, -1, "fine")).toBeNull();
+  });
+  test("from outside the window, toward it moves the real value, away does nothing", () => {
+    expect(stepBandGain(-20, 1, "normal")).toBe(-19.9);
+    expect(stepBandGain(-20, -1, "normal")).toBeNull();
+    expect(stepBandGain(15, -1, "coarse")).toBe(14);
+    expect(stepBandGain(15, 1, "fine")).toBeNull();
+  });
+  test("values beyond the config limits step back within them", () => {
+    expect(stepBandGain(25, -1, "normal")).toBe(20);
+    expect(stepBandGain(25, 1, "normal")).toBeNull();
+    expect(stepBandGain(-35, 1, "normal")).toBe(-30);
+    expect(stepBandGain(-35, -1, "normal")).toBeNull();
+  });
+});
+
+describe("gainAtFraction / fractionOfGain", () => {
+  test("maps the ends and the middle", () => {
+    expect(gainAtFraction(0)).toBe(-12);
+    expect(gainAtFraction(1)).toBe(12);
+    expect(gainAtFraction(0.5)).toBe(0);
+    expect(fractionOfGain(-12)).toBe(0);
+    expect(fractionOfGain(12)).toBe(1);
+    expect(fractionOfGain(0)).toBe(0.5);
+    expect(fractionOfGain(6)).toBe(0.75);
+  });
+  test("rounds to 0.1 dB", () => {
+    expect(gainAtFraction(0.52)).toBe(0.5);
+    expect(gainAtFraction(0.123)).toBe(-9);
+    expect(gainAtFraction(0.9)).toBe(9.6);
+  });
+  test("clamps fractions outside 0..1", () => {
+    expect(gainAtFraction(-0.5)).toBe(-12);
+    expect(gainAtFraction(1.5)).toBe(12);
+  });
+});
+
+describe("convertToParametric", () => {
+  const p: PresetValue = {
+    description: "tone",
+    graphical: 10,
+    filters: [
+      { type: "peaking", freq_hz: 1000, gain_db: 3 },
+      { type: "peaking", freq_hz: 63, gain_db: -2, q: TEN_Q, note: "x" },
+      { type: "peaking", freq_hz: 1234, gain_db: 1 },
+      { type: "peaking", freq_hz: 2000, gain_db: 1, channels: ["FL"] },
+    ],
+  };
+  test("drops graphical and fills a band's missing q exactly", () => {
+    const next = convertToParametric(p, TEN);
+    expect("graphical" in next).toBe(false);
+    expect(next.description).toBe("tone");
+    expect(next.filters).toEqual([
+      { type: "peaking", freq_hz: 1000, gain_db: 3, q: TEN_Q },
+      { type: "peaking", freq_hz: 63, gain_db: -2, q: TEN_Q, note: "x" },
+      { type: "peaking", freq_hz: 1234, gain_db: 1 },
+      { type: "peaking", freq_hz: 2000, gain_db: 1, channels: ["FL"] },
+    ]);
+  });
+  test("without a layout only drops graphical", () => {
+    const next = convertToParametric(p, null);
+    expect("graphical" in next).toBe(false);
+    expect(next.filters).toEqual(p.filters);
+  });
+});
+
+describe("newGraphicalPreset", () => {
+  test("every band at 0 dB in layout order with the exact q", () => {
+    const p = newGraphicalPreset(TEN, null);
+    expect(p.graphical).toBe(10);
+    expect(p.description).toBeNull();
+    expect(p.filters).toEqual(
+      TEN_FREQS.map((freq_hz) => ({ type: "peaking", freq_hz, gain_db: 0, q: TEN_Q })),
+    );
+    expect(Object.keys(p.filters[0] ?? {})).toEqual(["type", "freq_hz", "gain_db", "q"]);
+  });
+  test("a vendor layout is written as its string; the description is kept", () => {
+    const p = newGraphicalPreset(WINAMP, "tone");
+    expect(p.graphical).toBe("10_winamp");
+    expect(p.description).toBe("tone");
+    expect(p.filters).toHaveLength(2);
   });
 });

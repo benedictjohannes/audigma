@@ -21,7 +21,9 @@ audigma-io = { path = "../audigma-io", features = ["schema"] }
 schemars = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
-serde_json = { workspace = true }
+# Exact float parsing: graphical presets require `q` to equal the table value to the last bit
+# (`docs/processing/ParametricEq.md §10`), and the web sends it back through JSON.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 toml = { workspace = true }
 toml_edit = { workspace = true }
 tempfile = { workspace = true }

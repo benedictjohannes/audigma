@@ -7,8 +7,8 @@
 //! the curves and listed in `skipped`, so a draft with a half-typed filter still plots.
 
 use audigma_dsp::{
-    CompiledEq, EQ_MAX_FILTERS_PER_PRESET, EqFilter, EqSlot, PcmRateHz, PreampMode,
-    prototype_magnitude,
+    CompiledEq, EQ_MAX_FILTERS_PER_PRESET, EqFilter, EqFilterType, EqSlot, GraphicLayout,
+    PcmRateHz, PreampMode, prototype_magnitude,
 };
 use audigma_settings::{EqConfig, EqPreset};
 use schemars::JsonSchema;
@@ -85,6 +85,55 @@ pub struct EqCurrentResponse {
     pub overlay: Option<EqSlotPart>,
     /// Primary and overlay as one chain; `null` when both parts are `null`. With only one part it equals that part.
     pub combined: Option<EqResponse>,
+}
+
+/// What `GET /api/eq/layouts` returns: every graphic band layout
+/// (`docs/processing/ParametricEq.md §10`), in canonical order.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct EqLayoutsResponse {
+    pub layouts: Vec<EqLayout>,
+}
+
+/// One graphic band layout.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct EqLayout {
+    /// The value written as `graphical`: a bare integer for numbered layouts, a string otherwise.
+    pub layout: GraphicLayout,
+    /// The layout's name: `"4"`, ..., `"31"`, `"10_winamp"`, `"6_spotify"`.
+    pub name: String,
+    /// The bands in ascending frequency.
+    pub bands: Vec<EqLayoutBand>,
+}
+
+/// One band of a graphic layout; the gain is the preset's.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct EqLayoutBand {
+    #[serde(rename = "type")]
+    pub filter_type: EqFilterType,
+    pub freq_hz: f64,
+    pub q: f64,
+}
+
+/// Every graphic layout with its bands, for `GET /api/eq/layouts`.
+pub fn layouts_response() -> EqLayoutsResponse {
+    EqLayoutsResponse {
+        layouts: GraphicLayout::ALL
+            .iter()
+            .map(|&layout| EqLayout {
+                layout,
+                name: layout.name().to_string(),
+                bands: layout
+                    .bands()
+                    .iter()
+                    .map(|b| EqLayoutBand {
+                        filter_type: b.filter_type,
+                        freq_hz: b.freq_hz,
+                        q: b.q,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
 }
 
 /// The shared plot grid: `EQ_GRID_POINTS` frequencies, log-spaced, endpoints exact.

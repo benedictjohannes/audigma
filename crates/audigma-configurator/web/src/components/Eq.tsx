@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { EqLayout } from "../generated/types";
 import { api } from "../lib/client";
 import {
   type ChannelView,
@@ -44,6 +45,18 @@ export function EqPage(fp: EqPageProps) {
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new draft means the render holds the accepted edits
   useEffect(() => queue.rendered(), [queue, fp.set]);
+  // The graphical band layouts are static: fetched once, null until they arrive.
+  const [layouts, setLayouts] = useState<EqLayout[] | null>(null);
+  useEffect(() => {
+    let live = true;
+    api.eqLayouts().then(
+      (r) => live && setLayouts(r.layouts),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
   const ep = {
     set: fp.set,
     issues: fp.issues,
@@ -52,6 +65,7 @@ export function EqPage(fp: EqPageProps) {
     selected,
     select: setChosen,
     locked: fp.locked !== null,
+    layouts,
   };
   const fields = PATHS.flatMap((p) => catalog.field(p) ?? []);
   return (
