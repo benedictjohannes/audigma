@@ -546,32 +546,61 @@ fn a_refused_auto_apply_changes_nothing_and_is_retried_on_the_next_edit() {
 }
 
 #[test]
-fn a_stale_auto_apply_keeps_the_conflict_for_the_user() {
+fn a_change_by_someone_else_meets_held_edits_as_a_conflict_the_page_can_resolve() {
     let page = Page::open();
-    page.daemon
-        .others_apply("\n[gain]\npreamp_db = -1.0\n\n[logging]\nlevel = \"debug\"\n");
+    // A `session`-tier edit is held for an explicit Apply, so the draft stays different.
     let edit = page.call(
         "PUT",
         "/api/draft",
-        json!({"set": {"gain.preamp_db": -3.0, "output.buffer_ms": 40}}),
+        json!({"set": {"output.buffer_ms": 40}}),
     );
     assert_eq!(edit.status, 200, "{:?}", edit.body);
-    assert_eq!(edit.body["live"]["conflict"]["revision"], 2);
+    assert_eq!(edit.body["live"]["unapplied"], true);
+
+    page.daemon
+        .others_apply("\n[gain]\npreamp_db = -1.0\n\n[logging]\nlevel = \"debug\"\n");
+    // The page's server follows the daemon, so the conflict is there before anything is applied.
+    let due = Instant::now() + Duration::from_secs(5);
+    let conflict = loop {
+        let draft = page.call("GET", "/api/draft", json!({}));
+        if !draft.body["live"]["conflict"].is_null() {
+            break draft.body["live"]["conflict"].clone();
+        }
+        assert!(Instant::now() < due, "no conflict was raised");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(conflict["revision"], 2);
     assert_eq!(preamp(&page.daemon.running().0), -1.0, "nothing was merged");
 
     let merged = page.call("POST", "/api/live/resolve", json!({"action": "merge"}));
     assert_eq!(merged.status, 200, "{:?}", merged.body);
-    assert_eq!(preamp(&page.daemon.running().0), -3.0);
-    // Resolving applies the whole draft, held keys included.
-    assert_eq!(
-        page.daemon
-            .running()
-            .0
-            .output
-            .as_ref()
-            .and_then(|o| o.buffer_ms),
-        Some(40)
+    // Resolving applies the whole draft, held keys included, on top of what the others did.
+    let running = page.daemon.running().0;
+    assert_eq!(preamp(&running), -1.0);
+    assert_eq!(running.output.as_ref().and_then(|o| o.buffer_ms), Some(40));
+}
+
+#[test]
+fn a_page_without_edits_shows_a_change_by_someone_else_and_applies_cleanly_after() {
+    let page = Page::open();
+    page.daemon.others_apply("\n[gain]\npreamp_db = -1.0\n");
+    let due = Instant::now() + Duration::from_secs(5);
+    while page.call("GET", "/api/draft", json!({})).body["live"]["revision"] != 2 {
+        assert!(Instant::now() < due, "the page never saw revision 2");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let edit = page.call(
+        "PUT",
+        "/api/draft",
+        json!({"set": {"gain.preamp_db": -3.0}}),
     );
+    assert_eq!(
+        edit.body["live"]["auto"]["last"]["state"], "applied",
+        "{:?}",
+        edit.body
+    );
+    assert!(edit.body["live"]["conflict"].is_null());
+    assert_eq!(preamp(&page.daemon.running().0), -3.0);
 }
 
 /// A live server on a fake daemon whose `get` fails `unreachable` times, checked every 30 ms.
@@ -820,4 +849,86 @@ fn an_explicit_apply_cancels_the_waiting_page_apply() {
     assert_eq!(page.daemon.running().1, 2);
     std::thread::sleep(Duration::from_millis(700));
     assert_eq!(page.daemon.running().1, 2, "no second apply");
+}
+
+// ---- changes made by someone else ---------------------------------------------------------
+
+use audigma_configurator::live::{DaemonChange, LiveLink};
+
+#[test]
+fn a_daemon_change_replaces_a_draft_without_edits_and_the_next_apply_is_clean() {
+    let daemon = FakeDaemon::new();
+    let (mut editor, mut draft) = LiveEditor::connect(daemon.clone()).unwrap();
+    daemon.others_apply("\n[gain]\npreamp_db = -1.0\n");
+
+    let change = editor.daemon_changed(&mut draft, daemon.get().unwrap());
+    let DaemonChange::Reloaded { changes } = change else {
+        panic!("expected a reload, got {change:?}");
+    };
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].key, "gain.preamp_db");
+    assert_eq!(preamp(draft.settings()), -1.0);
+    assert_eq!(editor.info().revision, 2);
+
+    // Based on the new revision, so an edit applies instead of conflicting.
+    set(&mut draft, "gain.preamp_db", json!(-4.0));
+    editor.apply(&draft, false).unwrap();
+    assert_eq!(preamp(&daemon.running().0), -4.0);
+}
+
+#[test]
+fn a_daemon_change_against_my_edits_is_the_conflict_an_apply_would_find() {
+    let (daemon, mut editor, mut draft) = conflicted();
+    let change = editor.daemon_changed(&mut draft, daemon.get().unwrap());
+    let DaemonChange::Conflict(c) = change else {
+        panic!("expected a conflict, got {change:?}");
+    };
+    assert_eq!(c.revision, 2);
+    assert_eq!(c.rows.len(), 3);
+    // My edits are untouched and the editor still works from its old base.
+    assert_eq!(preamp(draft.settings()), -3.0);
+    assert_eq!(editor.info().revision, 1);
+}
+
+#[test]
+fn an_edit_that_equals_the_daemons_new_value_is_not_a_conflict() {
+    let daemon = FakeDaemon::new();
+    let (mut editor, mut draft) = LiveEditor::connect(daemon.clone()).unwrap();
+    set(&mut draft, "gain.preamp_db", json!(-1.0));
+    daemon.others_apply("\n[gain]\npreamp_db = -1.0\n");
+    let change = editor.daemon_changed(&mut draft, daemon.get().unwrap());
+    assert!(
+        matches!(change, DaemonChange::Reloaded { .. }),
+        "{change:?}"
+    );
+    assert_eq!(editor.info().revision, 2);
+    assert!(!editor.unapplied(&draft));
+}
+
+#[test]
+fn the_document_of_my_own_apply_is_not_a_change() {
+    let daemon = FakeDaemon::new();
+    let (mut editor, mut draft) = LiveEditor::connect(daemon.clone()).unwrap();
+    set(&mut draft, "gain.preamp_db", json!(-2.0));
+    editor.apply(&draft, false).unwrap();
+    let change = editor.daemon_changed(&mut draft, daemon.get().unwrap());
+    assert!(matches!(change, DaemonChange::Unchanged), "{change:?}");
+    assert_eq!(preamp(draft.settings()), -2.0);
+}
+
+#[test]
+fn a_live_page_follows_the_daemon_without_being_asked() {
+    let (daemon, server) = watched(0);
+    daemon.others_apply("\n[gain]\npreamp_db = -1.0\n");
+    let due = Instant::now() + Duration::from_secs(5);
+    loop {
+        let draft = call(server.addr, &server.token, "GET", "/api/draft", json!({}));
+        if draft.body["live"]["revision"] == 2 {
+            break;
+        }
+        assert!(Instant::now() < due, "the page never saw revision 2");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    server.stop();
+    server.wait();
 }

@@ -149,6 +149,15 @@ impl From<SettingsError> for ConfigError {
 pub trait LiveLink: Send + Sync + 'static {
     /// The desired configuration.
     fn get(&self) -> Result<ConfigDocument, ConfigError>;
+    /// Blocks until the desired configuration's revision differs from `since_revision`, and
+    /// returns the document; `None` when `timeout` passed first. A transport must also fail
+    /// (with [`ConfigError::Unreachable`]) soon after the daemon is gone or stops answering,
+    /// so this doubles as a liveness probe that costs nothing between changes.
+    fn wait(
+        &self,
+        since_revision: u64,
+        timeout: Duration,
+    ) -> Result<Option<ConfigDocument>, ConfigError>;
     /// Validates `toml` and, unless `dry_run`, applies it. Refused with
     /// [`ConfigError::Conflict`] when `base_revision` is not current.
     fn apply(
@@ -227,6 +236,18 @@ pub enum ApplyFailure {
     Refused(ConfigError),
     /// The configuration was applied, but writing the file failed.
     NotSaved(ConfigError),
+}
+
+/// What a change made by someone else did to an open editor ([`LiveEditor::daemon_changed`]).
+#[derive(Debug, Clone)]
+pub enum DaemonChange {
+    /// Nothing to do: the editor already has that document.
+    Unchanged,
+    /// The editor's draft is now the daemon's document; `changes` are the keys that differ from
+    /// what the editor had before.
+    Reloaded { changes: Vec<Change> },
+    /// The draft has edits of its own that the daemon's change contradicts.
+    Conflict(Box<Conflict>),
 }
 
 /// The highest tier auto-apply applies without asking: a `rebuild` costs a short gap, a
@@ -487,6 +508,40 @@ impl LiveEditor {
         {
             self.info = doc;
         }
+    }
+
+    /// Takes in a document the daemon reports on its own initiative ([`LiveLink::wait`]): its
+    /// configuration was changed by someone else (the tray, `audigma set`, another editor).
+    ///
+    /// - The document is the one the editor has (its own apply, already recorded): nothing to do.
+    /// - The draft holds no edits of its own: it becomes the daemon's document, and the editor
+    ///   rebases on it. This is what a stale form would otherwise turn into at the next apply,
+    ///   as a conflict about changes the user never made.
+    /// - The draft has edits: the conflict an apply would have found, ready for the user. The
+    ///   editor keeps its old base, so the conflict stays what [`LiveEditor::resolve`] expects.
+    pub fn daemon_changed(&mut self, draft: &mut Draft, doc: ConfigDocument) -> DaemonChange {
+        if doc.revision == self.info.revision {
+            return DaemonChange::Unchanged;
+        }
+        let Ok(theirs) = Settings::from_toml_str(&doc.desired_toml) else {
+            return DaemonChange::Unchanged;
+        };
+        let own_edits = !self.base.diff(draft.settings()).is_empty();
+        if own_edits && !draft.settings().diff(&theirs).is_empty() {
+            return match self.analyze(draft, doc.revision, &doc.desired_toml) {
+                Ok(conflict) => DaemonChange::Conflict(Box::new(conflict)),
+                Err(_) => DaemonChange::Unchanged,
+            };
+        }
+        let changes = self.base.diff(&theirs);
+        // An edit that equals the daemon's new value is not a conflict; the draft stays as it is.
+        if !own_edits {
+            *draft = Draft::new(theirs.clone());
+        }
+        self.base = theirs;
+        self.info = doc;
+        self.pending = None;
+        DaemonChange::Reloaded { changes }
     }
 
     fn refusal(&self, draft: &Draft, e: ConfigError) -> ApplyFailure {

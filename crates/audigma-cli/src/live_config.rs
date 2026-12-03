@@ -13,8 +13,8 @@
 //! thread reads the effective settings while an apply waits for it.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, mpsc};
+use std::time::{Duration, Instant};
 
 use audigma_configurator::draft::Draft;
 use audigma_configurator::live::{
@@ -33,6 +33,9 @@ use crate::ipc::Instance;
 /// How long an apply waits for the supervisor or the loop thread to take a rebuild or session
 /// restart (they normally take it within one drain).
 const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How often a [`DaemonConfig::wait_document`] looks at its stop condition between wake-ups.
+const WAIT_SLICE: Duration = Duration::from_millis(200);
 
 /// What to apply.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +84,8 @@ pub struct DaemonConfig {
     instance: Instance,
     control: DaemonControlHandle,
     state: Mutex<State>,
+    /// Notified whenever `state.revision` grows, for [`Self::wait_document`].
+    changed: Condvar,
     apply_lock: Mutex<()>,
     /// The apply waiting for a rebuild or session restart to be taken.
     waiter: Mutex<Option<mpsc::Sender<Result<(), String>>>>,
@@ -195,6 +200,7 @@ impl DaemonConfig {
                 revision: 1,
                 file_text: Some(text),
             }),
+            changed: Condvar::new(),
             apply_lock: Mutex::new(()),
             waiter: Mutex::new(None),
             eq_published,
@@ -323,6 +329,33 @@ impl DaemonConfig {
             pending_restart: self.pending_restart(&state),
             build_id: build_id().to_string(),
         })
+    }
+
+    /// The desired settings once their revision differs from `since`, or `None` after `timeout`
+    /// with no change. Returns at once when the revision already differs. `stop` is polled
+    /// every [`WAIT_SLICE`], so a daemon that stops never waits for a client's timeout: the
+    /// answer is `None` and the client's next request finds the socket closed.
+    pub fn wait_document(
+        &self,
+        since: u64,
+        timeout: Duration,
+        stop: impl Fn() -> bool,
+    ) -> Result<Option<ConfigDocument>, ConfigError> {
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(&self.state);
+        while state.revision == since {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || stop() {
+                return Ok(None);
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left.min(WAIT_SLICE))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(state);
+        self.document().map(Some)
     }
 
     /// Applies the desired configuration with `eq.<slot>` set to `preset` (`None` writes `"off"`),
@@ -454,6 +487,7 @@ impl DaemonConfig {
             }
             report.revision = state.revision;
         }
+        self.changed.notify_all();
         self.publish_status();
         tracing::info!(
             target: "audigma::daemon",

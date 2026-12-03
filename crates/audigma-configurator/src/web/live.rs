@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use super::session::{ApiError, DraftView, Session};
 use crate::live::{
-    Applied, ApplyFailure, ApplyReport, AutoOutcome, ConfigError, Conflict, LiveEditor, LiveLink,
-    Resolution, SaveOutcome, Side,
+    Applied, ApplyFailure, ApplyReport, AutoOutcome, ConfigDocument, ConfigError, Conflict,
+    DaemonChange, LiveEditor, LiveLink, Resolution, SaveOutcome, Side,
 };
 
 /// What a live session adds to `GET /api/draft`.
@@ -282,6 +282,26 @@ impl Session {
     pub fn live_sync(&mut self) {
         if let Some(editor) = self.live.as_mut() {
             editor.refresh();
+        }
+    }
+
+    /// Takes in the daemon's document after someone else changed its configuration (the tray,
+    /// `audigma set`, another editor), see [`LiveEditor::daemon_changed`]. The page sees the
+    /// result the next time it fetches the draft.
+    pub fn live_daemon_changed(&mut self, doc: ConfigDocument) {
+        let Some(editor) = self.live.as_mut() else {
+            return;
+        };
+        match editor.daemon_changed(&mut self.draft, doc) {
+            DaemonChange::Unchanged => {}
+            DaemonChange::Reloaded { .. } => {
+                self.conflict = None;
+                self.auto_last = None;
+            }
+            DaemonChange::Conflict(c) => {
+                self.auto_last = None;
+                self.conflict = Some(*c);
+            }
         }
     }
 

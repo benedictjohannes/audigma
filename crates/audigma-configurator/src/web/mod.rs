@@ -279,31 +279,42 @@ fn auto_apply_due(sh: &Arc<Shared>) {
     }
 }
 
-/// Consecutive unanswered checks after which a live session's daemon counts as gone.
+/// Consecutive failed waits after which a live session's daemon counts as gone.
 const DAEMON_MISSES: u32 = 3;
 
-/// Asks the daemon behind a live session for its configuration every `every` and ends the
-/// server once it has not answered [`DAEMON_MISSES`] times in a row. An editor that outlives
-/// its daemon could only show errors, and with no idle timeout nothing else would end it.
+/// Follows the daemon behind a live session with [`LiveLink::wait`] and ends the server once it
+/// has failed [`DAEMON_MISSES`] times in a row. An editor that outlives its daemon could only
+/// show errors, and with no idle timeout nothing else would end it.
+///
+/// A wait returns when the daemon's revision changes, after `every` with no change, or at once
+/// when the connection breaks, so a daemon that dies is noticed without waiting out `every`. A
+/// failed wait is retried after `every`, which is also the time a daemon that restarts gets.
 /// Answers of any other kind (a refused request) prove the daemon is there.
 fn watch_daemon(link: &Arc<dyn LiveLink>, sh: &Arc<Shared>, every: Duration) {
     let mut misses = 0;
-    loop {
-        let due = Instant::now() + every;
-        while Instant::now() < due && !sh.shutdown.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if sh.shutdown.load(Ordering::Relaxed) {
-            return;
-        }
-        match link.get() {
-            Err(ConfigError::Unreachable(_) | ConfigError::BuildMismatch) => misses += 1,
-            _ => misses = 0,
-        }
-        if misses >= DAEMON_MISSES {
-            sh.finish(EndReason::DaemonGone);
-            sh.shutdown.store(true, Ordering::Relaxed);
-            return;
+    // Revisions start at 1, so the first wait answers at once with the current one.
+    let mut seen = 0;
+    while !sh.shutdown.load(Ordering::Relaxed) {
+        match link.wait(seen, every) {
+            Ok(Some(doc)) => {
+                seen = doc.revision;
+                misses = 0;
+                sh.session().live_daemon_changed(doc);
+            }
+            Ok(None) => misses = 0,
+            Err(ConfigError::Unreachable(_) | ConfigError::BuildMismatch) => {
+                misses += 1;
+                if misses >= DAEMON_MISSES {
+                    sh.finish(EndReason::DaemonGone);
+                    sh.shutdown.store(true, Ordering::Relaxed);
+                    return;
+                }
+                let due = Instant::now() + every;
+                while Instant::now() < due && !sh.shutdown.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            Err(_) => misses = 0,
         }
     }
 }

@@ -12,8 +12,8 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use super::{App, Screen};
 use crate::live::{
-    ApplyFailure, ApplyReport, AutoOutcome, ConfigDocument, ConfigError, Conflict, LiveEditor,
-    LiveLink, Resolution, SaveOutcome,
+    ApplyFailure, ApplyReport, AutoOutcome, ConfigDocument, ConfigError, Conflict, DaemonChange,
+    LiveEditor, LiveLink, Resolution, SaveOutcome,
 };
 
 /// What the last automatic or explicit apply left to say.
@@ -136,6 +136,49 @@ impl App {
     pub(super) fn live_sync(&mut self) {
         if let Some(live) = self.live.as_mut() {
             live.editor.refresh();
+        }
+    }
+
+    /// The transport of a live session, for the event loop's watcher thread.
+    pub fn live_link(&self) -> Option<Arc<dyn LiveLink>> {
+        self.live.as_ref().map(|l| l.editor.link())
+    }
+
+    /// Takes in the daemon's document after someone else changed its configuration (the tray,
+    /// `audigma set`, another editor), see [`LiveEditor::daemon_changed`]. The event loop calls
+    /// it for every document its watcher reports.
+    pub fn on_daemon_change(&mut self, doc: ConfigDocument) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        match live.editor.daemon_changed(&mut self.draft, doc) {
+            DaemonChange::Unchanged => {}
+            DaemonChange::Reloaded { changes } => {
+                live.conflict = None;
+                live.last = None;
+                let keys: Vec<&str> = changes.iter().map(|c| c.key.as_str()).collect();
+                self.notice = Some(format!(
+                    "The daemon's configuration changed ({}); the form shows it.",
+                    key_list(&keys)
+                ));
+                // The draft was replaced.
+                self.refresh();
+                self.clamp();
+                if self.screen == Screen::Apply {
+                    self.live_preview();
+                }
+            }
+            DaemonChange::Conflict(c) => {
+                live.last = None;
+                live.conflict = Some(*c);
+                self.notice = Some(
+                    "The daemon's configuration changed and conflicts with your edits: press c."
+                        .into(),
+                );
+                if self.screen == Screen::Apply {
+                    self.open_conflict();
+                }
+            }
         }
     }
 

@@ -65,6 +65,25 @@ impl FakeDaemon {
 }
 
 impl LiveLink for FakeDaemon {
+    fn wait(
+        &self,
+        since_revision: u64,
+        timeout: std::time::Duration,
+    ) -> Result<Option<ConfigDocument>, ConfigError> {
+        let due = std::time::Instant::now() + timeout;
+        loop {
+            // A wait fails like a `get`: the unreachable counter is spent by either.
+            let doc = self.get()?;
+            if doc.revision != since_revision {
+                return Ok(Some(doc));
+            }
+            if std::time::Instant::now() >= due {
+                return Ok(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn get(&self) -> Result<ConfigDocument, ConfigError> {
         let silent = self
             .unreachable_gets

@@ -10,8 +10,12 @@
 //! - `ConfigGet` -> `ConfigDocument`; `ConfigApply` -> `ConfigApplied`; `ConfigSave` ->
 //!   `ConfigSaved`; any of them may answer `ConfigError`
 //! - `SetEq` -> `ConfigApplied` (or `ConfigError`)
+//! - `ConfigWait` -> `ConfigDocument` once the revision differs from the one given, else
+//!   `ConfigUnchanged` after the (capped) timeout
 //!
-//! The server runs on an independent I/O thread and talks to audio threads via atomics and mutexes.
+//! Every connection is served on its own thread, so a request that blocks (`ConfigWait`, `Pause`,
+//! an apply waiting for a rebuild) never delays another client. The threads talk to audio
+//! threads via atomics and mutexes.
 
 use crate::live_config::{ApplySource, DaemonConfig};
 use audigma_configurator::live::{ApplyReport, ConfigDocument, ConfigError, SaveOutcome};
@@ -40,6 +44,9 @@ pub const DEFAULT_INSTANCE: &str = "default";
 /// How long a `pause`/`resume` request blocks for the supervisor before reporting a timeout.
 const PAUSE_RESUME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Longest a `ConfigWait` blocks, whatever the client asks for.
+pub const MAX_CONFIG_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// IPC request commands sent over the Unix control socket.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "command", content = "payload")]
@@ -61,6 +68,12 @@ pub enum IpcRequest {
     Stop,
     /// The desired configuration, for an editor to load.
     ConfigGet,
+    /// Blocks until the desired configuration's revision differs from `since_revision`, up to
+    /// `timeout_ms` (capped at [`MAX_CONFIG_WAIT`]). An editor's change feed and liveness probe.
+    ConfigWait {
+        since_revision: u64,
+        timeout_ms: u64,
+    },
     /// Validate and apply a configuration (`dry_run`: report only).
     ConfigApply {
         source: ApplySource,
@@ -88,6 +101,8 @@ pub enum IpcResponse {
     Telemetry(Box<audigma_engine::DaemonTelemetry>),
     Error(String),
     ConfigDocument(Box<ConfigDocument>),
+    /// A [`IpcRequest::ConfigWait`] that timed out with the revision unchanged.
+    ConfigUnchanged,
     ConfigApplied(Box<ApplyReport>),
     ConfigSaved(SaveOutcome),
     ConfigError(ConfigError),
@@ -200,18 +215,42 @@ impl ControlServer {
         let listener_thread = std::thread::Builder::new()
             .name("audigma-ipc".to_string())
             .spawn(move || {
+                // One thread per connection: a client may block for long (`ConfigWait`, `Pause`),
+                // and the control handle and config are built for concurrent use (the tray and
+                // the apply engine already share them). `control` is a bundle of `Arc`s, so
+                // cloning it is a handful of refcount bumps, not a copy of the state.
+                let mut clients: Vec<JoinHandle<()>> = Vec::new();
                 while control.is_running() && !shutdown_thread.load(Ordering::Acquire) {
                     match platform::accept(&listener) {
                         Ok(stream) => {
-                            if let Ok(reader) = platform::clone_stream(&stream) {
-                                handle_client(reader, stream, &control, &config);
+                            clients.retain(|c| !c.is_finished());
+                            let Ok(reader) = platform::clone_stream(&stream) else {
+                                continue;
+                            };
+                            let (control, config, stop) = (
+                                control.clone(),
+                                Arc::clone(&config),
+                                Arc::clone(&shutdown_thread),
+                            );
+                            let spawned = std::thread::Builder::new()
+                                .name("audigma-ipc-client".to_string())
+                                .spawn(move || {
+                                    handle_client(reader, stream, &control, &config, &stop)
+                                });
+                            if let Ok(handle) = spawned {
+                                clients.push(handle);
                             }
                         }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(std::time::Duration::from_millis(10));
                         }
                         Err(_) => break,
                     }
+                }
+                // The lock outlives this thread's join in `Drop`, so no handler may outlive it.
+                // Waiting handlers see `stop` or a stopped daemon within one wait slice.
+                for client in clients {
+                    let _ = client.join();
                 }
             })?;
 
@@ -244,6 +283,7 @@ fn handle_client(
     mut writer: impl Write,
     control: &DaemonControlHandle,
     config: &DaemonConfig,
+    stop: &AtomicBool,
 ) {
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
@@ -293,6 +333,18 @@ fn handle_client(
                 Ok(doc) => IpcResponse::ConfigDocument(Box::new(doc)),
                 Err(e) => IpcResponse::ConfigError(e),
             },
+            Ok(IpcRequest::ConfigWait {
+                since_revision,
+                timeout_ms,
+            }) => {
+                let timeout = std::time::Duration::from_millis(timeout_ms).min(MAX_CONFIG_WAIT);
+                let stopping = || !control.is_running() || stop.load(Ordering::Acquire);
+                match config.wait_document(since_revision, timeout, stopping) {
+                    Ok(Some(doc)) => IpcResponse::ConfigDocument(Box::new(doc)),
+                    Ok(None) => IpcResponse::ConfigUnchanged,
+                    Err(e) => IpcResponse::ConfigError(e),
+                }
+            }
             Ok(IpcRequest::ConfigApply { source, dry_run }) => {
                 match config.apply(source, dry_run) {
                     Ok(report) => IpcResponse::ConfigApplied(Box::new(report)),
@@ -330,7 +382,18 @@ pub struct ControlClient;
 impl ControlClient {
     /// Sends an IPC request to `instance` and returns the response.
     pub fn send(instance: &Instance, request: IpcRequest) -> Result<IpcResponse, IpcError> {
+        Self::send_with_timeout(instance, request, None)
+    }
+
+    /// Like [`Self::send`], but gives up when no response line arrives within `read_timeout`
+    /// (`None`: wait for ever). A daemon that is alive but stuck then shows as an I/O error.
+    pub fn send_with_timeout(
+        instance: &Instance,
+        request: IpcRequest,
+        read_timeout: Option<std::time::Duration>,
+    ) -> Result<IpcResponse, IpcError> {
         let mut stream = platform::connect(instance)?;
+        stream.set_read_timeout(read_timeout)?;
         let mut msg = serde_json::to_string(&request)?;
         msg.push('\n');
         stream.write_all(msg.as_bytes())?;

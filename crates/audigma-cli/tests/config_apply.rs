@@ -570,3 +570,94 @@ fn save_leaves_unchanged_presets_as_written() {
     assert!(text.contains(preset_a), "preset a rewritten:\n{text}");
     assert!(text.contains("gain_db = -6"), "{text}");
 }
+
+fn wait_for(f: &Fixture, since: u64, timeout: Duration) -> IpcResponse {
+    let request = IpcRequest::ConfigWait {
+        since_revision: since,
+        timeout_ms: timeout.as_millis() as u64,
+    };
+    ControlClient::send_with_timeout(&f.inst, request, Some(Duration::from_secs(10))).unwrap()
+}
+
+#[test]
+fn a_waiting_client_does_not_block_others_and_wakes_on_a_change() {
+    let f = fixture("wait-wakes");
+    let since = get(&f).revision;
+
+    let waiter = {
+        let inst = f.inst.clone();
+        std::thread::spawn(move || {
+            let request = IpcRequest::ConfigWait {
+                since_revision: since,
+                timeout_ms: 20_000,
+            };
+            let started = std::time::Instant::now();
+            let response =
+                ControlClient::send_with_timeout(&inst, request, Some(Duration::from_secs(25)));
+            (response.unwrap(), started.elapsed())
+        })
+    };
+    // Let the waiter park, then use the daemon from other connections while it does: a status
+    // request, and the change itself (what the tray's `SetEq` does).
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!waiter.is_finished());
+    assert!(matches!(
+        send(&f, IpcRequest::GetStatus),
+        IpcResponse::Telemetry(_)
+    ));
+    apply_file(&f, "\n[gain]\npreamp_db = -3.0\n", false).unwrap();
+
+    let (response, elapsed) = waiter.join().unwrap();
+    let IpcResponse::ConfigDocument(doc) = response else {
+        panic!("unexpected {response:?}");
+    };
+    assert_eq!(doc.revision, since + 1);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "woke after {elapsed:?}, not on the change"
+    );
+}
+
+#[test]
+fn a_wait_answers_at_once_for_a_stale_revision_and_times_out_otherwise() {
+    let f = fixture("wait-basic");
+    let current = get(&f).revision;
+
+    let stale = wait_for(&f, current + 100, Duration::from_secs(5));
+    assert!(matches!(stale, IpcResponse::ConfigDocument(_)), "{stale:?}");
+
+    let started = std::time::Instant::now();
+    let unchanged = wait_for(&f, current, Duration::from_millis(300));
+    assert!(
+        matches!(unchanged, IpcResponse::ConfigUnchanged),
+        "{unchanged:?}"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(300));
+}
+
+#[test]
+fn a_waiting_client_is_released_when_the_daemon_stops() {
+    let f = fixture("wait-stop");
+    let since = get(&f).revision;
+    let inst = f.inst.clone();
+    let waiter = std::thread::spawn(move || {
+        let request = IpcRequest::ConfigWait {
+            since_revision: since,
+            timeout_ms: 20_000,
+        };
+        ControlClient::send_with_timeout(&inst, request, Some(Duration::from_secs(25)))
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    f.control.stop();
+    let response = waiter.join().unwrap().unwrap();
+    assert!(
+        matches!(response, IpcResponse::ConfigUnchanged),
+        "{response:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
