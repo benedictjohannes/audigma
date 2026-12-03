@@ -151,7 +151,7 @@ decode / unpack / DSD decimation
     - With no preset selected or `enabled = false`, the output is bit-identical to a pipeline without it.
     - It has no latency.
     - Presets are selected through the slots `eq.primary` and `eq.overlay`, also live through `audigma set eq` and the tray (§7).
-    - A graphical EQ is a preset whose filter types, frequencies and $Q$s are fixed by a named band layout (`graphical`, [ParametricEq.md](docs/processing/ParametricEq.md) §10).
+    - A graphical EQ is a preset whose filter types, frequencies and $Q$s are fixed by a named band layout (`graphical`, [ParametricEq.md](docs/processing/ParametricEq.md) §10). Its gains are sliders (±12 dB): the sections that run are fitted from all sliders together, so the response follows the slider curve.
 
 - **Channels & `channel_positions`:**
   - Configured via `[input] channels = N` and `channel_positions = [ ... ]` (e.g. `[ "FL", "FR" ]`).

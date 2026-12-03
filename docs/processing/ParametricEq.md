@@ -80,12 +80,12 @@ channels = ["FL"]       # optional, default every channel
   - Dragging a handle changes frequency and gain, the mouse wheel over it changes $Q$, the arrow keys move the selected filter (Alt finer, Shift coarser, as above) and Delete removes it. A click on a handle opens a panel with every field of the filter. A double-click on the empty plot adds a `peaking` filter there with $Q = 1/\sqrt{2}$, for the channel shown or for all channels.
   - With `--live`, edits are applied like the other keys, about 200 ms after a change; while edits keep coming (quick steps, a drag), about every 200 ms.
 - **Graphical presets in the editor.** A graphical preset shows one vertical slider per band, evenly spaced in band order, labelled with its frequency (`31.5`, `1.25k`; shelves marked `LS`/`HS`), its gain above it. The bank is centred and spaced more tightly the more bands it has; when it is wider than the page, it scrolls sideways.
-  - A slider spans ±12 dB. A gain beyond that (written by hand; the limit stays −30 to +20 dB) shows at the slider's end with its real value, and is kept until that slider is moved.
-  - A press on the track sets the gain there, and dragging moves it; a press on the slider's knob grabs it without moving it. The arrow keys and the mouse wheel step it by 0.1 dB, Alt finer, Shift coarser; a step never leaves the ±12 dB range, and from beyond it a step only moves back towards it. A double-click or the button under the slider returns it to 0 dB.
-  - The first change writes the complete preset: every band of the layout, 0 dB ones included, with `type`, `freq_hz`, `gain_db` and its exact `q` (§10 *Writers*). Opening a preset writes nothing.
-  - Above the bank, the preset's auto-preamp (§5) and *Show curve*, which shows the plot of the realised curve under the bank (without handles); the page remembers the choice. Overlapping bands do not add up to the slider values exactly (§10.2), and the curve shows what they really do.
-  - *Convert to parametric*, after a confirmation, removes `graphical` and keeps every filter, giving a filter without `q` its band's $Q$, so the sound does not change. The preset then shows the parametric editor.
-  - A preset whose filters do not match its layout shows no sliders: it lists the errors and offers *Convert to parametric*. (The page cannot load a configuration with such a preset; it can only arise in an edited draft.)
+  - A slider spans ±12 dB, which is also the limit of a graphical `gain_db` (§10). A preset with a gain beyond it is a broken one (below).
+  - A press on the track sets the gain there, and dragging moves it; a press on the slider's knob grabs it without moving it. The arrow keys and the mouse wheel step it by 0.1 dB, Alt finer, Shift coarser; a step never leaves the ±12 dB range. A double-click or the button under the slider returns it to 0 dB.
+  - The first change writes the complete preset: every band of the layout, 0 dB ones included, with `type`, `freq_hz`, `gain_db` (the slider) and its exact `q` (§10 *Writers*). Opening a preset writes nothing.
+  - Above the bank, the preset's auto-preamp (§5) and *Show curve*, which shows the plot of the realised curve under the bank (without handles); the page remembers the choice. The curve is the realised response of the compensated sections (§10.2), which follows the sliders only to the accuracy of the layout's table.
+  - *Convert to parametric*, after a confirmation, replaces the sliders by the sections that run: the compensated gains rounded to 0.01 dB (§10.2), each with its band's exact $Q$, sections at 0 dB left out, and removes `graphical`. The server computes them, so the sound does not change. The preset then shows the parametric editor.
+  - A preset whose filters do not match its layout, or with a slider beyond ±12 dB, shows no sliders: it lists the errors and offers *Convert to parametric*, which keeps its filters as written (each gaining its band's $Q$ where omitted). (The page cannot load a configuration with such a preset; it can only arise in an edited draft.)
 - **Reporting:**
   - `config explain` prints the running rate, the presets that run, each with its layout when it is graphical (`primary tone (graphical 10)`, §10), the peak gain, the auto-preamp, and a warning per clamped filter (§4) naming its key. JSON output has an `eq` object, `null` when there is no chain; its `primary_graphical` and `overlay_graphical` hold the layout as written in the config, or `null`.
   - `status` and the `eq_apply` event are in [Telemetry.md](../Telemetry.md).
@@ -200,7 +200,7 @@ An Equalizer APO configuration text, such as an AutoEQ `ParametricEQ.txt` or a s
 
 ## 10. Graphical presets
 
-A graphical preset is an ordinary preset whose filter types, frequencies and $Q$s are fixed by a named **band layout**; only the gains are free. It compiles, preamps, crossfades and costs exactly like any other preset (§3–§8).
+A graphical preset is a preset whose filter types, frequencies and $Q$s are fixed by a named **band layout**; only the gains are free. The gains it writes are **sliders**, and the sections that run are derived from all sliders together (§10.2). Once derived, it compiles, preamps, crossfades and costs exactly like any other preset (§3–§8).
 
 ```toml
 [eq.presets.tone]
@@ -222,13 +222,15 @@ gain_db = -2
   - `freq_hz` names the band and must equal its frequency exactly.
   - `type` is still required and must be the band's type, so removing `graphical` leaves a valid parametric preset.
   - `q` may be omitted, which means the band's $Q$ (not $1/\sqrt2$). When present, it must equal the band's $Q$ exactly, to the last digit.
-  - `gain_db` is required, within the usual limits (§2).
+  - `gain_db` is the slider: required, within ±12 dB (error with the key path otherwise). It is the value the response should have at the band; for a shelf, its plateau.
   - `channels` is rejected: a graphical preset applies to every channel.
   - Two filters on the same band are an error. A band without a filter is at 0 dB, and the order of the filters does not matter.
 
   Errors carry the filter's key path, like every other `[eq]` error. The 32-filter limit holds (layout `31` fits).
-- **Writers.** `audigma configure web` keeps `graphical` when it edits a preset, and writes it before `filters`. Its slider bank writes every band of the layout, 0 dB ones included, with the exact $Q$, on creation and on the first change, so removing `graphical` never changes the sound; a hand-written preset that omits bands or `q` is completed at that first change. An APO/AutoEQ import (§9) never produces `graphical`; replacing a graphical preset by an import makes it parametric.
-- **Reporting.** `config explain` names the layout next to each preset that runs (§2 *Reporting*). `status` and the `eq_apply` event are unchanged.
+- **Writers.** `audigma configure web` keeps `graphical` when it edits a preset, and writes it before `filters`. Its slider bank writes every band of the layout, 0 dB ones included, with the exact $Q$, on creation and on the first change, so converting to parametric never changes the sound (§2 *Graphical presets in the editor*); a hand-written preset that omits bands or `q` is completed at that first change. An APO/AutoEQ import (§9) never produces `graphical`; replacing a graphical preset by an import makes it parametric.
+- **Removing `graphical` by hand changes the sound** (the sliders become section gains); *Convert to parametric* is the way that keeps it.
+- **`6_spotify` is plain**: its sliders are its section gains, since AutoEQ's Spotify presets assume plain filters with exactly AutoEQ's $Q$s. Every other layout is compensated.
+- **Reporting.** `config explain` names the layout next to each preset that runs (§2 *Reporting*); a clamped-filter warning of a graphical preset names `eq.presets.<name>.graphical`. `status` and the `eq_apply` event are unchanged.
 
 ### 10.1 Layouts
 
@@ -236,31 +238,46 @@ Peaking bands are `P`, shelves `LS`/`HS`; $Q$ is shown to three decimals here. T
 
 | Layout | Bands (type, Hz, $Q$) |
 |---|---|
-| `4` | LS 80 0.582, P 290 0.5, P 2656 0.5, HS 10000 0.573 |
-| `5` | LS 80 0.782, P 180 0.713, P 887 0.56, P 4607 0.734, HS 10000 0.764 |
-| `6` | LS 80 0.9, P 137 1.066, P 442 0.851, P 1824 0.855, P 5841 1.061, HS 10000 0.9 |
-| `7` | LS 80 0.9, P 124 1.272, P 321 1.306, P 883 1.289, P 2454 1.278, P 6428 1.271, HS 10000 0.9 |
-| `8` | LS 80 0.9, P 120 1.368, P 275 1.702, P 608 1.855, P 1318 1.798, P 2929 1.698, P 6704 1.377, HS 10000 0.9 |
-| `10` | P at the ISO 266 octave centres 31.5, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000; $Q$ 1.901 |
-| `15` | P at every other ISO 266 third-octave centre: 25, 40, 63, 100, 160, 250, 400, 630, 1000, 1600, 2500, 4000, 6300, 10000, 16000; $Q$ 3.075 |
-| `31` | P at the ISO 266 third-octave centres from 20 Hz to 20 kHz; $Q$ 6.765 |
-| `10_winamp` | P at 70 1.63, 180 1.322, 320 3.316, 600 3.008, 1000 1.671, 3000 1.265, 6000 1.676, 12000 4.753, 14000 12, 16000 12 |
+| `4` | LS 80 0.475, P 311 0.5, P 2472 0.5, HS 10000 0.487 |
+| `5` | LS 80 0.87, P 167 0.649, P 741 0.5, P 3897 0.5, HS 10000 0.596 |
+| `6` | LS 80 0.9, P 161 0.688, P 626 0.624, P 1838 0.784, P 5330 0.561, HS 10000 0.9 |
+| `7` | LS 80 0.9, P 157 0.718, P 525 0.697, P 1079 0.969, P 1949 0.707, P 5382 0.57, HS 10000 0.9 |
+| `8` | LS 80 0.9, P 159 0.681, P 448 0.841, P 846 1.364, P 1279 1.64, P 1958 0.807, P 5332 0.558, HS 10000 0.9 |
+| `10` | P at the ISO 266 octave centres 31.5, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000; $Q$ 0.840 |
+| `15` | P at every other ISO 266 third-octave centre: 25, 40, 63, 100, 160, 250, 400, 630, 1000, 1600, 2500, 4000, 6300, 10000, 16000; $Q$ 1.232 |
+| `31` | P at the ISO 266 third-octave centres from 20 Hz to 20 kHz; $Q$ 2.481 |
+| `10_winamp` | P at 70 1.687, 180 0.5, 320 1.077, 600 1.318, 1000 0.68, 3000 0.57, 6000 0.717, 12000 1.576, 14000 4.446, 16000 10.577 |
 | `6_spotify` | P at 60 1.06, 150 1.01, 400 1.01, 1000 1.08, 2400 1.07, 15000 0.48 |
 
 - **Names describe band layouts only.** `10_winamp` uses Winamp's band frequencies (70, 180, 320 Hz…, from Winamp's documentation; its skin labels 60/170/310 are not the real centres) with $Q$s designed here, since Winamp's EQ is proprietary. `6_spotify` uses Spotify's frequencies with the $Q$s of AutoEQ's fit to Spotify's measured output (AutoEq wiki, *Custom Parametric EQ*), the values AutoEQ's Spotify presets assume. Neither claims to sound identical to the app.
 - **Shelf layouts.** `4`–`8` put a low shelf at 80 Hz and a high shelf at 10 kHz around peaking bands. A shelf's slider sets its plateau: at its frequency a shelf has half its gain (§3). The 20 kHz band of `31` is above the corner clamp at 44.1 kHz (§4), so `config explain` warns for it at that rate.
 
-### 10.2 How the layouts are designed
+### 10.2 Compensation and design
 
-The $Q$s (and the inner frequencies of `4`–`8`) are chosen numerically by `tools/design/design_graphic.py`, against the analog prototypes of §3, so a layout does not depend on the running rate.
-- **Target.** The response the sliders suggest: a monotone cubic (PCHIP) through the slider gains at the band frequencies, over log-frequency. It is evaluated from the first to the last band for peaking-only layouts, and over 20 Hz–20 kHz for `4`–`8`, where the target's end points sit half an octave outward of the shelves and the target is flat beyond them.
-- **Test settings,** at ±6 and ±12 dB: all bands equal, every other band, each band alone, and 60 smooth random slider curves.
-- **Objective.** Minimise $\big(\sum_v w_v\,\overline{|e_v|^{12}} \,/\, \sum_v w_v\big)^{1/12} + 0.05\,\mathrm{RMS}(e)$, where $e_v(f)$ is realised minus target in dB for setting $v$ (a smooth worst case; all-bands-equal weighted 2). Peaking $Q$ is bounded to 0.5–12, shelf $Q$ to 0.3–0.9 (above $1/\sqrt2$ a shelf starts to overshoot). `10`, `15` and `31` share one $Q$ per layout; `10_winamp` and `4`–`8` have one per band. `6_spotify` is not designed.
+Neighbouring bands overlap, so a section's gain does not set the response at its band: with every slider at +6 dB, plain sections at +6 dB would give far more. A compensated layout therefore treats the sliders as a target curve and fits the sections to it.
+
+- **Target.** The curve $t(f)$ through the sliders: a monotone cubic (PCHIP, scipy `PchipInterpolator` semantics, end derivatives included) over log-frequency through the slider values at the knots, flat beyond the end knots. The knots are the band frequencies; for layouts with shelves, the shelf knots sit half an octave outward (on the plateau).
+- **Control points.** The knots, the log midpoints between neighbouring knots, and, for layouts with shelves, 20 Hz and 20 kHz.
+- **Fit.** The section gains $g$ (dB) minimise $\lVert B(g)\,g - t\rVert_2$ over the control points. Column $i$ of $B$ is band $i$'s analog prototype magnitude in dB (§3, real arithmetic) at its current gain divided by that gain, taken as 1 dB where the gain is below $10^{-3}$ dB. The iteration starts at $g$ = the sliders and runs a fixed 6 times, each time solving the normal equations $B^\top B\,g = B^\top t$. Every section is linearised at its current gain, so the fit follows the true, nonlinear interaction. A gain outside −30…+20 dB is pinned at the limit and the others are re-solved.
+- **Rounding.** The resulting gains are rounded to 0.01 dB (half away from zero) before they are compiled. A section that rounds to 0 dB is flat and costs nothing. All sliders at 0 give no section.
+- **Not compensated.** `6_spotify`: gains are the sliders.
+- **Live.** One slider moves every section; the change crossfades like any other (§6).
+- **Headroom.** The auto-preamp (§5) counts the realised sections. A high shelf's ultrasonic plateau is its section gain, not its slider.
+
+The fit is the same definition in `tools/design/design_graphic.py` and in `audigma-dsp` (`GraphicLayout::section_gains`), so results agree to round-off; a unit test checks seven golden slider vectors against the committed JSON.
+
+**Design of the layouts.** The $Q$s (and the inner frequencies of `4`–`8`) are chosen numerically by `tools/design/design_graphic.py`, against the *compensated* cascade of analog prototypes (§3), so a layout does not depend on the running rate.
+- **Test settings,** at ±6 and ±12 dB: all bands equal, every other band, each band alone, and 60 smooth random slider curves. The deviation $e_v(f)$ is realised minus target in dB.
+- **Objective.** Minimise $\big(\sum_v w_v\,\overline{|e_v|^{12}} \,/\, \sum_v w_v\big)^{1/12} + 0.05\,\mathrm{RMS}(e)$ (a smooth worst case; all-bands-equal weighted 2). Peaking $Q$ is bounded to 0.5–12, shelf $Q$ to 0.3–0.9 (above $1/\sqrt2$ a shelf starts to overshoot). `10`, `15` and `31` share one $Q$ per layout (the lowest feasible one, then refined); `10_winamp` and `4`–`8` have one per band. `6_spotify` is not designed.
+- **Constraint.** Every unclamped section gain of the test settings stays within ±20 dB, which bounds how low a $Q$ can go. Settings with neighbouring sliders alternating at ±12 dB are not under it: they would cost 1.5–2 dB of accuracy on every other setting, and instead hit the −30…+20 dB clamp, still giving valid filters. They are reported as an informational *alternating* class, outside the objective.
 - **Rounding.** Inner frequencies of `4`–`8` are rounded (0.1 Hz below 100 Hz, 1 Hz above) and the $Q$s re-solved for the rounded frequencies.
-- **Result.** The solution is reproducible and locally optimal, not provably optimal. The shared $Q$s of `10`, `15` and `31` are 34–57 % higher than the textbook bandwidth-based $Q$ of their band spacing (1.414, 2.145, 4.318): overlapping bands add up, and narrower bells follow smooth slider curves more closely. Worst / RMS deviation from the target over the smooth curves, in dB:
+- **Result.** The solution is reproducible and locally optimal, not provably optimal. The shared $Q$s of `10`, `15` and `31` are about 0.5 of the textbook bandwidth-based $Q$ of their band spacing (1.414, 2.145, 4.318): with compensation, wider bells overlap more and the fit fills the gaps. Several $Q$s sit on the 0.5 bound (peaking in `4`, `5` and `10_winamp`) and the shelves of `6`–`8` on 0.9. Worst / RMS deviation from the target, in dB:
 
-  | `4` | `5` | `6` | `7` | `8` | `10` | `15` | `31` | `10_winamp` | `6_spotify` |
-  |---|---|---|---|---|---|---|---|---|---|
-  | 3.6 / 1.3 | 2.5 / 0.8 | 2.8 / 0.8 | 3.1 / 0.9 | 3.4 / 0.9 | 3.8 / 1.1 | 4.0 / 1.0 | 4.6 / 1.0 | 7.2 / 1.5 | 5.9 / 1.7 |
+  | Setting | `4` | `5` | `6` | `7` | `8` | `10` | `15` | `31` | `10_winamp` | `6_spotify` |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | smooth curves | 2.4 / 0.9 | 1.5 / 0.4 | 1.5 / 0.4 | 1.5 / 0.4 | 1.6 / 0.3 | 0.9 / 0.2 | 0.9 / 0.2 | 1.0 / 0.2 | 1.6 / 0.4 | 5.9 / 1.7 |
+  | all bands equal | 2.1 / 1.0 | 1.3 / 0.5 | 1.2 / 0.5 | 1.2 / 0.4 | 1.2 / 0.4 | 0.3 / 0.1 | 0.3 / 0.1 | 0.3 / 0.1 | 1.3 / 0.4 | 5.7 / 2.4 |
+  | single band | 2.5 / 0.6 | 1.8 / 0.3 | 1.8 / 0.3 | 1.8 / 0.3 | 1.9 / 0.3 | 2.3 / 0.3 | 2.4 / 0.2 | 2.3 / 0.1 | 1.8 / 0.3 | 8.2 / 1.4 |
+  | alternating ±12 | 4.2 / 1.2 | 3.6 / 1.0 | 4.1 / 1.3 | 7.8 / 2.1 | 6.4 / 2.0 | 8.2 / 2.9 | 8.8 / 2.8 | 12.5 / 3.4 | 13.9 / 4.3 | 13.0 / 5.1 |
 
-  With all bands at the same gain, the response deviates from the slider value by up to 2.2–4.3 dB (`10_winamp`: 7.2 dB), mostly as level overshoot, which the auto-preamp (§5) absorbs. `6_spotify`'s figures are measured against a target that has little meaning across its 2.4–15 kHz gap.
+  A single slider stays about 2 dB off at best: its target is a triangle over log-frequency, which no sum of bells follows. `6_spotify`'s figures are against a target that has little meaning across its 2.4–15 kHz gap. The largest section gain of a test setting is 14.7–20 dB.
