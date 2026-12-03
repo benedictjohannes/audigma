@@ -9,26 +9,38 @@
 """Graphical-EQ band layouts for audigma-dsp (`docs/processing/ParametricEq.md` §10).
 
 A graphical EQ is a parametric preset whose filter types, frequencies and Qs are fixed by a named band layout; the
-user only moves gains. This script designs those layouts: ten of them, `4`-`8` (low-shelf, peaking bands, high-shelf),
-`10`/`15`/`31` (ISO 266 centres, one shared Q), `10_winamp` (Winamp's band frequencies, a Q per band) and
+user only moves sliders. This script designs those layouts: ten of them, `4`-`8` (low-shelf, peaking bands,
+high-shelf), `10`/`15`/`31` (ISO 266 centres, one shared Q), `10_winamp` (Winamp's band frequencies, a Q per band) and
 `6_spotify` (Spotify's frequencies with fixed Qs, never solved).
 
-Objective. The slider gains are interpolated (PCHIP over log-frequency, through the gains at the band centres) into
-the curve the user expects; the layout's Q (and, for `4`-`8`, interior F) is chosen so the analog RBJ cascade
-(`ParametricEq.md` §3 magnitudes) follows that curve on a set of test vectors at +-6 and +-12 dB: all bands equal
+Target. The sliders are interpolated (PCHIP over log-frequency, through the slider values at the band centres) into
+the curve the user expects. Shelf sliders mean the plateau: for layouts with shelf ends the end knots sit half an
+octave outward of the shelves' F, and the target is held flat beyond them.
+
+Compensation. Every layout but `6_spotify` is interaction-compensated: the section gains are not the sliders but the
+least-squares fit of the cascade to the target at the control points (the knots, the log midpoints between them, and
+20 Hz / 20 kHz for layouts with shelves). The fit is linearised per band (dB response at the current gain divided by
+that gain), iterated a fixed number of times from the sliders, and solved through the normal equations; a gain
+outside the filter limits is pinned there and the rest re-solved; the result is rounded to 0.01 dB. `audigma-dsp`
+implements the same procedure (`GraphicLayout::section_gains`), checked against golden vectors stored in the JSON.
+`6_spotify` stays plain (slider = section gain): AutoEQ's Spotify presets assume exactly that.
+
+Objective. The Q (and, for `4`-`8`, interior F) is chosen so the analog RBJ cascade (`ParametricEq.md` §3
+magnitudes), with compensated gains, follows the target on a set of test vectors at +-6 and +-12 dB: all bands equal
 (weight 2), every other band (both phases, both signs), each band alone, and 60 seeded smooth random curves quantised
 to 0/+-6/+-12 dB. The error is minimised as a p-norm (p = 12, a smooth minimax) of the per-vector error plus 0.05 x
-its RMS. Peaking-only layouts are evaluated from the first to the last band centre. Layouts with shelf ends are
-evaluated over 20 Hz-20 kHz with the target held flat beyond the end knots, and the end knots sit half an octave
-outward of the shelves' F: a shelf's slider means its plateau gain.
+its RMS, subject to every (unclamped) section gain of the test vectors staying within +-20 dB. Neighbouring sliders
+alternating at +-12 dB are not constrained: no bell sum follows a 24 dB swing between neighbours, a cap over them
+cost 1.5-2 dB of accuracy on every other setting, and the clamp keeps them valid. They are reported (`alternating`).
+Peaking-only layouts are evaluated from the first to the last band centre, layouts with shelf ends over 20 Hz-20 kHz.
 
 Two subcommands:
 - `solve [--out PATH]` designs every layout, prints a per-layout report (worst/RMS error per vector class, Q-bound
-  hits, F and Q) and writes `graphic_designs.json`.
+  hits, largest test section gain, compensation convergence, F and Q) and writes `graphic_designs.json`.
 - `export [--designs PATH] [--out PATH]` reads that JSON only and writes `crates/audigma-dsp/src/eq/graphic_tables.rs`.
 
-The solved values are committed in the JSON so that a numpy/scipy upgrade cannot change the shipped Qs silently; a
-Rust unit test checks the generated tables against the JSON.
+The solved values are committed in the JSON so that a numpy/scipy upgrade cannot change the shipped Qs silently; Rust
+unit tests check the generated tables and the compensation against the JSON.
 """
 
 import argparse
@@ -41,11 +53,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DESIGNS_PATH = HERE / "graphic_designs.json"
 TABLES_PATH = HERE.parent.parent / "crates" / "audigma-dsp" / "src" / "eq" / "graphic_tables.rs"
-DESIGNS_SCHEMA = 1
+DESIGNS_SCHEMA = 2
 
 # Layout names, in canonical order (JSON keys and Rust constants follow it).
 LAYOUTS = ("4", "5", "6", "7", "8", "10", "15", "31", "10_winamp", "6_spotify")
 SHELF_LAYOUTS = {"4": 4, "5": 5, "6": 6, "7": 7, "8": 8}
+PLAIN_LAYOUTS = {"6_spotify"}  # slider = section gain, no compensation
 
 # ISO 266 preferred 1/3-octave centres, 20 Hz-20 kHz; the octave and 2/3-octave sets are subsets.
 ISO31 = [
@@ -100,17 +113,24 @@ START_Q = {"p": 1.0, "l": 0.7, "h": 0.7}  # SLSQP start Q per type
 SLSQP_OPTIONS = {"maxiter": 300, "ftol": 1e-8}
 P_NORM = 12
 RMS_WEIGHT = 0.05
-GAINS = (-12.0, -6.0, 6.0, 12.0)  # slider gains of the test vectors, dB (0 is implicit)
+GAINS = (-12.0, -6.0, 6.0, 12.0)  # slider values of the test vectors, dB (0 is implicit)
 SMOOTH_CURVES = 60
 SMOOTH_PEAKS = (6.0, 9.0, 12.0)
 SMOOTH_SIGMA = 2.0  # band spacings, of the Gaussian smoothing kernel
 VECTOR_SEED = 3
 GRID_POINTS = 1500
-SHELF_BAND_HZ = (20.0, 20000.0)  # evaluation range of layouts with shelf ends
+SHELF_BAND_HZ = (20.0, 20000.0)  # evaluation range of layouts with shelf ends; also their extra control points
 BOUND_TOL = 1e-3  # a Q within this of a bound counts as a bound hit
 CLASSES = ("all", "every-other", "single", "smooth")
 TYPE_NAME = {"p": "peaking", "l": "low-shelf", "h": "high-shelf"}
 RUST_TYPE = {"peaking": "Peaking", "low-shelf": "LowShelf", "high-shelf": "HighShelf"}
+
+# Compensation (mirrored by `audigma-dsp` `eq/graphic.rs`).
+COMP_ITERATIONS = 6
+UNIT_GAIN_BELOW_DB = 1e-3  # a band whose current gain is smaller is linearised at 1 dB
+SECTION_GAIN_LIMITS = (-30.0, 20.0)  # the filter limits (`ParametricEq.md` §2); the clamp pins gains there
+GAIN_STEPS_PER_DB = 100  # section gains are rounded to 1/100 dB
+GAIN_CAP_DB = 20.0  # design constraint: |unclamped section gain| over the test vectors
 
 
 def parameters():
@@ -134,6 +154,14 @@ def parameters():
         "slsqp_options": SLSQP_OPTIONS,
         "q_bound_tolerance": BOUND_TOL,
         "freq_rounding": "0.1 Hz below 100 Hz, 1 Hz from 100 Hz up",
+        "compensation": {
+            "iterations": COMP_ITERATIONS,
+            "unit_gain_below_db": UNIT_GAIN_BELOW_DB,
+            "section_gain_limits_db": list(SECTION_GAIN_LIMITS),
+            "gain_steps_per_db": GAIN_STEPS_PER_DB,
+            "shelf_extra_points_hz": list(SHELF_BAND_HZ),
+            "gain_cap_db": GAIN_CAP_DB,
+        },
     }
 
 
@@ -146,29 +174,32 @@ def solve_all():
     import numpy as np
     import scipy
     from scipy.interpolate import PchipInterpolator
-    from scipy.optimize import minimize, minimize_scalar
+    from scipy.optimize import brentq, minimize, minimize_scalar
 
+    # Analog prototype magnitudes in dB (`ParametricEq.md` §3), from |H|^2 in real arithmetic. `g` broadcasts
+    # against `f` (e.g. gains of shape (V, 1) against frequencies of shape (P,)).
     def peak_db(f, f0, q, g):
         a = 10 ** (g / 40)
-        s = 1j * f / f0
-        return 20 * np.log10(np.abs((s * s + s * a / q + 1) / (s * s + s / (a * q) + 1)))
+        w = f / f0
+        x = (1 - w * w) ** 2
+        return 10 * np.log10((x + (w * a / q) ** 2) / (x + (w / (a * q)) ** 2))
 
     def low_shelf_db(f, f0, q, g):
         a = 10 ** (g / 40)
-        s = 1j * f / f0
-        r = np.sqrt(a)
-        return 20 * np.log10(np.abs(a * (s * s + s * r / q + a) / (a * s * s + s * r / q + 1)))
+        w = f / f0
+        c = w * w * a / (q * q)
+        return 10 * np.log10(a * a * ((a - w * w) ** 2 + c) / ((1 - a * w * w) ** 2 + c))
 
     def high_shelf_db(f, f0, q, g):
         a = 10 ** (g / 40)
-        s = 1j * f / f0
-        r = np.sqrt(a)
-        return 20 * np.log10(np.abs(a * (a * s * s + s * r / q + 1) / (s * s + s * r / q + a)))
+        w = f / f0
+        c = w * w * a / (q * q)
+        return 10 * np.log10(a * a * ((1 - a * w * w) ** 2 + c) / ((a - w * w) ** 2 + c))
 
     mag = {"p": peak_db, "l": low_shelf_db, "h": high_shelf_db}
 
     def vectors(n):
-        """Test gain vectors, weights and class labels."""
+        """Test slider vectors, weights and class labels."""
         rng = np.random.default_rng(VECTOR_SEED)
         v, w, c = [], [], []
         for a in (6.0, 12.0):
@@ -197,17 +228,21 @@ def solve_all():
             c.append("smooth")
         return np.array(v), np.array(w), np.array(c)
 
-    def response(types, freqs, q, f, v):
-        out = np.zeros((v.shape[0], len(f)))
-        for g in GAINS:
-            table = np.array([mag[t](f, freqs[i], q[i], g) for i, t in enumerate(types)])
-            out += (v == g).astype(float) @ table
+    def alternating(n, amplitudes=(6.0, 12.0)):
+        """Neighbouring bands alternating at +-`amplitudes` dB."""
+        return np.array([[s * a * (1 if i % 2 else -1) for i in range(n)] for a in amplitudes for s in (1, -1)])
+
+    def response(types, freqs, q, f, g):
+        """Cascade in dB on `f` for section gains `g` (V, N)."""
+        out = np.zeros((g.shape[0], len(f)))
+        for i, t in enumerate(types):
+            out += mag[t](f, freqs[i], q[i], g[:, i : i + 1])
         return out
 
     def target(v, knots, f):
         lk = np.log(knots)
         lf = np.clip(np.log(f), lk[0], lk[-1])
-        return np.array([PchipInterpolator(lk, row)(lf) for row in v])
+        return PchipInterpolator(lk, v, axis=1)(lf)
 
     def shelf_knots(freqs):
         k = np.array(freqs, dtype=float)
@@ -215,17 +250,127 @@ def solve_all():
         k[-1] *= 2**0.5
         return k
 
-    def objective(types, freqs, q, f, v, w, tgt):
-        e = response(types, freqs, q, f, v) - tgt
-        pn = (((np.abs(e) ** P_NORM).mean(axis=1) * w).sum() / w.sum()) ** (1 / P_NORM)
-        return pn + RMS_WEIGHT * np.sqrt((e**2).mean())
+    def control_points(knots, shelf):
+        k = np.asarray(knots, dtype=float)
+        p = np.concatenate([k, np.sqrt(k[1:] * k[:-1])])
+        if shelf:
+            p = np.concatenate([p, SHELF_BAND_HZ])
+        return np.sort(p)
 
-    def report(types, freqs, q, f, v, c, tgt):
-        e = response(types, freqs, q, f, v) - tgt
-        return {
-            k: {"worst_db": float(np.abs(e[c == k]).max()), "rms_db": float(np.sqrt((e[c == k] ** 2).mean()))}
-            for k in CLASSES
-        }
+    def basis(types, freqs, q, cp, g):
+        """Linearised interaction matrices (V, P, N): band dB response at its current gain (within the section
+        limits, so a diverging iterate cannot overflow), per dB."""
+        u = np.clip(g, *SECTION_GAIN_LIMITS)
+        u = np.where(np.abs(u) < UNIT_GAIN_BELOW_DB, 1.0, u)
+        return np.stack([mag[t](cp, freqs[i], q[i], u[:, i : i + 1]) / u[:, i : i + 1] for i, t in enumerate(types)], 2)
+
+    def clamp(b, t, g):
+        """Pins gains outside the limits and re-solves the rest (normal equations), for one vector."""
+        lo, hi = SECTION_GAIN_LIMITS
+        pinned = np.zeros(len(g), dtype=bool)
+        while True:
+            out = ~pinned & ((g < lo) | (g > hi))
+            if not out.any():
+                return g
+            g = g.copy()
+            g[out] = np.clip(g[out], lo, hi)
+            pinned |= out
+            free = ~pinned
+            if free.any():
+                a = b[:, free]
+                g[free] = np.linalg.solve(a.T @ a, a.T @ (t - b[:, pinned] @ g[pinned]))
+
+    def compensate(types, freqs, q, knots, shelf, v, with_clamp=True, iterations=COMP_ITERATIONS):
+        """Section gains (V, N), unrounded, for slider vectors `v` (V, N)."""
+        cp = control_points(knots, shelf)
+        t = target(v, knots, cp)
+        g = np.array(v, dtype=float)
+        for _ in range(iterations):
+            b = basis(types, freqs, q, cp, g)
+            a = np.einsum("vpi,vpj->vij", b, b)
+            rhs = np.einsum("vpi,vp->vi", b, t)
+            g = np.linalg.solve(a, rhs[..., None])[..., 0]
+        if with_clamp:
+            lo, hi = SECTION_GAIN_LIMITS
+            for k in np.nonzero(((g < lo) | (g > hi)).any(axis=1))[0]:
+                g[k] = clamp(b[k], t[k], g[k])
+        return g
+
+    def round_gain(g):
+        # Half away from zero, like Rust's `f64::round`.
+        return np.sign(g) * np.floor(np.abs(g) * GAIN_STEPS_PER_DB + 0.5) / GAIN_STEPS_PER_DB
+
+    class Problem:
+        """One layout's evaluation: bands, knots, grid and test vectors."""
+
+        def __init__(self, types, compensated, shelf, knots_of):
+            self.types = types
+            self.n = len(types)
+            self.compensated = compensated
+            self.shelf = shelf
+            self.knots_of = knots_of
+            self.v, self.w, self.c = vectors(self.n)
+            self.alternating = alternating(self.n)
+
+        def grid(self, freqs):
+            if self.shelf:
+                return np.geomspace(*SHELF_BAND_HZ, GRID_POINTS)
+            return np.geomspace(freqs[0], freqs[-1], GRID_POINTS)
+
+        def gains(self, freqs, q, v, with_clamp=True):
+            if not self.compensated:
+                return np.array(v, dtype=float)
+            return compensate(self.types, freqs, q, self.knots_of(freqs), self.shelf, v, with_clamp)
+
+        def errors(self, freqs, q, v, rounded=False):
+            f = self.grid(freqs)
+            g = self.gains(freqs, q, v)
+            if rounded:
+                g = round_gain(g)
+            return response(self.types, freqs, q, f, g) - target(v, self.knots_of(freqs), f)
+
+        def objective(self, freqs, q):
+            e = self.errors(freqs, q, self.v)
+            pn = (((np.abs(e) ** P_NORM).mean(axis=1) * self.w).sum() / self.w.sum()) ** (1 / P_NORM)
+            return pn + RMS_WEIGHT * np.sqrt((e**2).mean())
+
+        def slack(self, freqs, q):
+            """Cap minus |unclamped section gain|, every test vector and band (>= 0 is feasible)."""
+            if not self.compensated:
+                return np.array([GAIN_CAP_DB])
+            return GAIN_CAP_DB - np.abs(self.gains(freqs, q, self.v, with_clamp=False)).ravel()
+
+        def report(self, freqs, q):
+            """Worst/RMS per test class, plus `alternating` (informational, not in the objective), with the
+            gains as they ship (clamped, rounded)."""
+
+            def stats(e):
+                return {"worst_db": float(np.abs(e).max()), "rms_db": float(np.sqrt((e**2).mean()))}
+
+            e = self.errors(freqs, q, self.v, rounded=True)
+            out = {k: stats(e[self.c == k]) for k in CLASSES}
+            out["alternating"] = stats(self.errors(freqs, q, self.alternating, rounded=True))
+            return out
+
+        def max_section_gain(self, freqs, q):
+            return float(np.abs(self.gains(freqs, q, self.v, with_clamp=False)).max())
+
+        def convergence(self, freqs, q):
+            """Largest change of an unclamped section gain (test and alternating vectors) from one more iteration:
+            the fixed count is enough."""
+            v = np.concatenate([self.v, self.alternating])
+            args = (self.types, freqs, q, self.knots_of(freqs), self.shelf, v, False)
+            last = compensate(*args, iterations=COMP_ITERATIONS + 1)
+            return float(np.abs(last - compensate(*args)).max())
+
+        def golden(self, freqs, q):
+            """Slider vectors and their unrounded section gains, for the Rust test."""
+            picks = [self.v[self.c == k][j] for k, j in (("all", 0), ("every-other", 0), ("single", 0))]
+            picks += [self.v[self.c == "smooth"][j] for j in range(3)]
+            picks.append(self.alternating[-1])
+            sl = np.array(picks)
+            g = self.gains(freqs, q, sl)
+            return [{"sliders": [float(x) for x in s], "gains_db": [float(x) for x in r]} for s, r in zip(sl, g)]
 
     def bound_hits(types, q):
         hits = []
@@ -235,78 +380,80 @@ def solve_all():
                 hits.append(i)
         return hits
 
-    def reach_db(types, freqs, q):
-        f = np.geomspace(*SHELF_BAND_HZ, GRID_POINTS)
-        best = np.array([mag[t](f, freqs[i], q[i], 12.0) for i, t in enumerate(types)]).max(axis=0)
-        return float(best.min())
-
     def round_f(x):
         return round(float(x), 1) if x < 100 else float(round(x))
 
-    def entry(method, types, freqs, q, f, v, c, tgt, **extra):
-        return {
+    def entry(method, prob, freqs, q):
+        out = {
             "method": method,
+            "compensated": prob.compensated,
             "bands": [
-                {"type": TYPE_NAME[t], "freq_hz": float(freqs[i]), "q": float(q[i])} for i, t in enumerate(types)
+                {"type": TYPE_NAME[t], "freq_hz": float(freqs[i]), "q": float(q[i])} for i, t in enumerate(prob.types)
             ],
-            "report": report(types, freqs, q, f, v, c, tgt),
-            "q_bound_hits": bound_hits(types, q),
-            **extra,
+            "report": prob.report(freqs, q),
+            "q_bound_hits": bound_hits(prob.types, q),
         }
+        if prob.compensated:
+            out["max_section_gain_db"] = prob.max_section_gain(freqs, q)
+            out["convergence_db"] = prob.convergence(freqs, q)
+            out["golden"] = prob.golden(freqs, q)
+        return out
 
-    def peaking_grid(centres):
-        return np.geomspace(centres[0], centres[-1], GRID_POINTS)
+    def peaking(n, compensated=True):
+        return Problem(["p"] * n, compensated, False, lambda freqs: np.asarray(freqs, dtype=float))
 
     def shared_q(centres):
-        n = len(centres)
-        types = ["p"] * n
-        f = peaking_grid(centres)
-        v, w, c = vectors(n)
-        tgt = target(v, centres, f)
-        res = minimize_scalar(
-            lambda q: objective(types, centres, np.full(n, q), f, v, w, tgt), bounds=PEAK_Q, method="bounded"
-        )
-        return entry("shared-q", types, centres, np.full(n, float(res.x)), f, v, c, tgt)
+        freqs = np.array(centres)
+        prob = peaking(len(centres))
+        n = prob.n
+
+        def slack(q):
+            return prob.slack(freqs, np.full(n, q)).min()
+
+        # The smallest Q above which the gain cap holds everywhere on a log grid, refined by bisection.
+        grid = np.geomspace(*PEAK_Q, 200)
+        bad = [i for i, q in enumerate(grid) if slack(q) < 0]
+        if bad and bad[-1] == len(grid) - 1:
+            sys.exit(f"no Q in {PEAK_Q} keeps the section gains within {GAIN_CAP_DB} dB")
+        lo = brentq(slack, grid[bad[-1]], grid[bad[-1] + 1], xtol=1e-10) if bad else PEAK_Q[0]
+        res = minimize_scalar(lambda q: prob.objective(freqs, np.full(n, q)), bounds=(lo, PEAK_Q[1]), method="bounded")
+        return entry("shared-q", prob, freqs, np.full(n, float(res.x)))
 
     def per_band_q(centres):
-        n = len(centres)
-        types = ["p"] * n
-        f = peaking_grid(centres)
-        v, w, c = vectors(n)
-        tgt = target(v, centres, f)
+        freqs = np.array(centres)
+        prob = peaking(len(centres))
+        n = prob.n
         res = minimize(
-            lambda q: objective(types, centres, q, f, v, w, tgt),
+            lambda q: prob.objective(freqs, q),
             np.full(n, WINAMP_Q0),
             bounds=[PEAK_Q] * n,
-            method="L-BFGS-B",
+            constraints=[{"type": "ineq", "fun": lambda q: prob.slack(freqs, q)}],
+            method="SLSQP",
+            options=SLSQP_OPTIONS,
         )
-        return entry("per-band-q", types, centres, res.x, f, v, c, tgt)
+        return entry("per-band-q", prob, freqs, res.x)
 
     def fixed(centres, qs):
-        # Informational only: PCHIP through the slider gains is not a meaningful target across Spotify's 2.4-15 kHz
-        # gap, so this report must not be used as a gate.
-        n = len(centres)
-        types = ["p"] * n
-        f = peaking_grid(centres)
-        v, w, c = vectors(n)
-        tgt = target(v, centres, f)
-        return entry("fixed", types, centres, np.array(qs), f, v, c, tgt)
+        # Informational only: PCHIP through the sliders is not a meaningful target across Spotify's 2.4-15 kHz gap,
+        # so this report must not be used as a gate.
+        prob = peaking(len(centres), compensated=False)
+        return entry("fixed", prob, np.array(centres), np.array(qs))
 
     def shelf_layout(n):
         types = ["l"] + ["p"] * (n - 2) + ["h"]
-        f = np.geomspace(*SHELF_BAND_HZ, GRID_POINTS)
-        v, w, c = vectors(n)
+        prob = Problem(types, True, True, shelf_knots)
         lo, hi = np.log(END_F[0]), np.log(END_F[1])
 
         def logs(x):
             return np.concatenate([[lo], x[: n - 2], [hi]])
 
         def unpack(x):
-            return np.exp(logs(x)), x[n - 2 :]
-
-        def obj(x):
-            freqs, q = unpack(x)
-            return objective(types, freqs, q, f, v, w, target(v, shelf_knots(freqs), f))
+            # SLSQP may probe points that violate the spacing constraints; hold the knots at least MIN_RATIO apart
+            # there (ordered, and never so close that the compensation is singular). Feasible points are unchanged.
+            lf = logs(x)
+            for i in range(1, n):
+                lf[i] = max(lf[i], lf[i - 1] + np.log(MIN_RATIO))
+            return np.exp(lf), x[n - 2 :]
 
         mean_gap = (hi - lo) / (n - 1)
         x0 = np.concatenate([np.linspace(lo, hi, n)[1:-1], [START_Q[t] for t in types]])
@@ -315,13 +462,27 @@ def solve_all():
         cons = [
             {"type": "ineq", "fun": lambda x: np.diff(logs(x)) - np.log(MIN_RATIO)},
             {"type": "ineq", "fun": lambda x: MAX_GAP * mean_gap - np.diff(logs(x))},
+            {"type": "ineq", "fun": lambda x: prob.slack(*unpack(x))},
         ]
-        r = minimize(obj, x0, bounds=bounds, constraints=cons, method="SLSQP", options=SLSQP_OPTIONS)
+        r = minimize(
+            lambda x: prob.objective(*unpack(x)),
+            x0,
+            bounds=bounds,
+            constraints=cons,
+            method="SLSQP",
+            options=SLSQP_OPTIONS,
+        )
         freqs, q = unpack(r.x)
         fr = np.array([round_f(x) for x in freqs])
-        tgt = target(v, shelf_knots(fr), f)
-        q = minimize(lambda q_: objective(types, fr, q_, f, v, w, tgt), q, bounds=q_bounds, method="L-BFGS-B").x
-        return entry("f-and-q", types, fr, q, f, v, c, tgt, reach_db=reach_db(types, fr, q))
+        q = minimize(
+            lambda q_: prob.objective(fr, q_),
+            q,
+            bounds=q_bounds,
+            constraints=[{"type": "ineq", "fun": lambda q_: prob.slack(fr, q_)}],
+            method="SLSQP",
+            options=SLSQP_OPTIONS,
+        ).x
+        return entry("f-and-q", prob, fr, q)
 
     layouts = {}
     for name in LAYOUTS:
@@ -352,12 +513,16 @@ def solve_all():
 
 def print_layout(name, d, seconds):
     bands = d["bands"]
-    print(f"\nlayout {name} ({d['method']}, {len(bands)} bands)  [{seconds:.0f}s]  (class: worst/rms dB)")
-    print("  " + "  ".join(f"{k}={d['report'][k]['worst_db']:.2f}/{d['report'][k]['rms_db']:.2f}" for k in CLASSES))
+    kind = "compensated" if d["compensated"] else "plain"
+    print(f"\nlayout {name} ({d['method']}, {kind}, {len(bands)} bands)  [{seconds:.0f}s]  (class: worst/rms dB)")
+    print("  " + "  ".join(f"{k}={v['worst_db']:.2f}/{v['rms_db']:.2f}" for k, v in d["report"].items()))
     hits = d["q_bound_hits"]
-    print(
-        f"  Q-bound hits: {hits if hits else 'none'}" + (f"  reach {d['reach_db']:.1f} dB" if "reach_db" in d else "")
+    gain = (
+        f"  max section gain {d['max_section_gain_db']:.1f} dB, convergence {d['convergence_db']:.1e} dB"
+        if d["compensated"]
+        else ""
     )
+    print(f"  Q-bound hits: {hits if hits else 'none'}{gain}")
     print(f"  F={[b['freq_hz'] for b in bands]}")
     print(f"  Q={[round(b['q'], 3) for b in bands]}")
 
