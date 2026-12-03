@@ -1,16 +1,32 @@
-//! Graphical EQ band layouts.
+//! Graphical EQ band layouts and their interaction compensation.
 //!
 //! A graphical EQ is a parametric preset whose filter types, frequencies and Qs are fixed by a named layout
-//! and only the gains move (`docs/processing/ParametricEq.md` §10). The layouts are data produced offline by
+//! and only the sliders move (`docs/processing/ParametricEq.md` §10). The layouts are data produced offline by
 //! `tools/design/design_graphic.py` (committed as `tools/design/graphic_designs.json`, exported to
-//! `graphic_tables.rs`): the sliders drive an ordinary [`EqFilter`] list, so the realised chain, preamp and
-//! validation are exactly those of a hand-written preset.
+//! `graphic_tables.rs`). A slider is the value the curve should have at its band; [`GraphicLayout::section_gains`]
+//! turns the sliders into the gains of the sections that run, so the realised chain, preamp and validation are
+//! exactly those of a hand-written preset with those gains.
 
+use std::f64::consts::SQRT_2;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::{EqFilter, EqFilterType, graphic_tables};
+use super::{EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EqFilter, EqFilterType, graphic_tables};
+
+/// A graphical slider is within `±GRAPHIC_SLIDER_LIMIT_DB` dB (`docs/processing/ParametricEq.md` §10).
+pub const GRAPHIC_SLIDER_LIMIT_DB: f64 = 12.0;
+
+/// Fixed-point iterations of the compensation. The count is part of the definition (the generator uses the same),
+/// not a convergence test; the generator reports how far one more iteration would move the gains (about 1e-3 dB).
+const COMPENSATION_ITERATIONS: usize = 6;
+/// A band whose current gain is smaller than this (dB) is linearised at 1 dB.
+const UNIT_GAIN_BELOW_DB: f64 = 1e-3;
+/// Section gains are rounded to `1 / GAIN_STEPS_PER_DB` dB, so *Convert to parametric* writes the gains that run.
+const GAIN_STEPS_PER_DB: f64 = 100.0;
+/// Extra control points of layouts with shelf ends: the ends of the audio band, where the target is the shelves'
+/// plateau.
+const SHELF_EXTRA_POINTS_HZ: [f64; 2] = [20.0, 20_000.0];
 
 /// One band of a layout: everything but the gain.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,12 +141,243 @@ impl GraphicLayout {
             .enumerate()
             .find(|(_, b)| b.freq_hz == freq_hz)
     }
+
+    /// `false` for `6_spotify`, whose sliders are its section gains (AutoEQ's Spotify presets assume plain
+    /// filters); every other layout is interaction-compensated.
+    pub const fn is_compensated(self) -> bool {
+        !matches!(self, Self::Spotify6)
+    }
+
+    /// The section gains in dB for `sliders` (one per band, in band order), rounded to 0.01 dB.
+    ///
+    /// For a compensated layout this is the least-squares fit of the cascade's analog prototype magnitude to the
+    /// slider curve at the control points (`docs/processing/ParametricEq.md` §10.2): the band frequencies (for
+    /// shelves, half an octave outward, on the plateau), the log midpoints between them, and 20 Hz / 20 kHz for
+    /// layouts with shelves. The slider curve is the PCHIP of the sliders over log frequency, flat beyond the end
+    /// knots. Each band's dB response is linearised at its current gain; the fit is iterated from the sliders. A
+    /// gain outside the filter limits is pinned at the limit and the rest re-solved. All sliders at 0 give 0.
+    ///
+    /// # Panics
+    /// If `sliders` does not have one value per band.
+    pub fn section_gains(self, sliders: &[f64]) -> Vec<f64> {
+        let mut gains = self.unrounded_section_gains(sliders);
+        for g in &mut gains {
+            *g = (*g * GAIN_STEPS_PER_DB).round() / GAIN_STEPS_PER_DB;
+        }
+        gains
+    }
+
+    /// The layout's bands as filters at [`Self::section_gains`] of `sliders`, in band order.
+    ///
+    /// # Panics
+    /// If `sliders` does not have one value per band.
+    pub fn filters(self, sliders: &[f64]) -> Vec<EqFilter> {
+        self.bands()
+            .iter()
+            .zip(self.section_gains(sliders))
+            .map(|(b, g)| b.filter(g))
+            .collect()
+    }
+
+    fn unrounded_section_gains(self, sliders: &[f64]) -> Vec<f64> {
+        let bands = self.bands();
+        assert_eq!(
+            sliders.len(),
+            bands.len(),
+            "layout {self}: one slider per band"
+        );
+        if !self.is_compensated() {
+            return sliders.to_vec();
+        }
+        let shelf = bands[0].filter_type == EqFilterType::LowShelf;
+        let mut knots: Vec<f64> = bands.iter().map(|b| b.freq_hz).collect();
+        if shelf {
+            knots[0] /= SQRT_2;
+            let last = knots.len() - 1;
+            knots[last] *= SQRT_2;
+        }
+        let mut points: Vec<f64> = knots.clone();
+        points.extend(knots.windows(2).map(|w| (w[1] * w[0]).sqrt()));
+        if shelf {
+            points.extend(SHELF_EXTRA_POINTS_HZ);
+        }
+        points.sort_by(f64::total_cmp);
+
+        let log_knots: Vec<f64> = knots.iter().map(|k| k.ln()).collect();
+        let curve = Pchip::new(&log_knots, sliders);
+        let target: Vec<f64> = points.iter().map(|p| curve.eval(p.ln())).collect();
+
+        let n = bands.len();
+        let all_free = vec![true; n];
+        let mut gains = sliders.to_vec();
+        let mut basis = vec![0.0; points.len() * n];
+        for _ in 0..COMPENSATION_ITERATIONS {
+            fill_basis(bands, &points, &gains, &mut basis);
+            gains = solve_free(&basis, n, &target, &all_free, &gains);
+        }
+        clamp(&basis, n, &target, gains)
+    }
 }
 
 impl fmt::Display for GraphicLayout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
     }
+}
+
+/// Row-major basis (`basis[p * n + i]`): band `i`'s dB response at control point `p`, at its current gain clamped
+/// to the filter limits (unit gain below [`UNIT_GAIN_BELOW_DB`]), per dB of that gain.
+fn fill_basis(bands: &[GraphicBand], points: &[f64], gains: &[f64], basis: &mut [f64]) {
+    let n = bands.len();
+    for (i, band) in bands.iter().enumerate() {
+        let u = gains[i].clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
+        let u = if u.abs() < UNIT_GAIN_BELOW_DB { 1.0 } else { u };
+        let filter = band.filter(u);
+        for (p, &f) in points.iter().enumerate() {
+            basis[p * n + i] = 20.0 * filter.prototype_magnitude(f).log10() / u;
+        }
+    }
+}
+
+/// Least squares over the free gains with the others held at `gains`, through the normal equations: the free
+/// entries of the result solve `Bf^T Bf x = Bf^T (t - Bp gp)`; the held entries are copied from `gains`.
+fn solve_free(basis: &[f64], n: usize, target: &[f64], free: &[bool], gains: &[f64]) -> Vec<f64> {
+    let idx: Vec<usize> = (0..n).filter(|&i| free[i]).collect();
+    let m = idx.len();
+    let mut out = gains.to_vec();
+    if m == 0 {
+        return out;
+    }
+    let mut a = vec![0.0; m * m];
+    let mut rhs = vec![0.0; m];
+    for (p, &t) in target.iter().enumerate() {
+        let row = &basis[p * n..(p + 1) * n];
+        let held: f64 = (0..n)
+            .filter(|&i| !free[i])
+            .map(|i| row[i] * gains[i])
+            .sum();
+        let r = t - held;
+        for (j, &cj) in idx.iter().enumerate() {
+            rhs[j] += row[cj] * r;
+            for (k, &ck) in idx.iter().enumerate() {
+                a[j * m + k] += row[cj] * row[ck];
+            }
+        }
+    }
+    let x = solve_linear(&mut a, &mut rhs, m);
+    for (j, &i) in idx.iter().enumerate() {
+        out[i] = x[j];
+    }
+    out
+}
+
+/// Gaussian elimination with partial pivoting of the `m`×`m` row-major system `a x = b` (consumes both).
+fn solve_linear(a: &mut [f64], b: &mut [f64], m: usize) -> Vec<f64> {
+    for col in 0..m {
+        let pivot = (col..m)
+            .max_by(|&r, &s| a[r * m + col].abs().total_cmp(&a[s * m + col].abs()))
+            .unwrap_or(col);
+        if pivot != col {
+            for k in 0..m {
+                a.swap(col * m + k, pivot * m + k);
+            }
+            b.swap(col, pivot);
+        }
+        let d = a[col * m + col];
+        for r in col + 1..m {
+            let l = a[r * m + col] / d;
+            if l != 0.0 {
+                for k in col..m {
+                    a[r * m + k] -= l * a[col * m + k];
+                }
+                b[r] -= l * b[col];
+            }
+        }
+    }
+    let mut x = vec![0.0; m];
+    for r in (0..m).rev() {
+        let s: f64 = (r + 1..m).map(|k| a[r * m + k] * x[k]).sum();
+        x[r] = (b[r] - s) / a[r * m + r];
+    }
+    x
+}
+
+/// Pins gains outside the filter limits at the limit and re-solves the others, until none is outside.
+fn clamp(basis: &[f64], n: usize, target: &[f64], mut gains: Vec<f64>) -> Vec<f64> {
+    let mut free = vec![true; n];
+    loop {
+        let mut pinned_any = false;
+        for i in 0..n {
+            if free[i] && !(EQ_GAIN_MIN_DB..=EQ_GAIN_MAX_DB).contains(&gains[i]) {
+                gains[i] = gains[i].clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
+                free[i] = false;
+                pinned_any = true;
+            }
+        }
+        if !pinned_any {
+            return gains;
+        }
+        gains = solve_free(basis, n, target, &free, &gains);
+    }
+}
+
+/// Monotone piecewise-cubic Hermite interpolation with scipy's `PchipInterpolator` derivatives (weighted harmonic
+/// mean inside, the one-sided three-point estimate at the ends), constant beyond the end knots. At least three
+/// knots (every layout has four or more).
+struct Pchip<'a> {
+    x: &'a [f64],
+    y: &'a [f64],
+    d: Vec<f64>,
+}
+
+impl<'a> Pchip<'a> {
+    fn new(x: &'a [f64], y: &'a [f64]) -> Self {
+        let n = x.len();
+        let h: Vec<f64> = x.windows(2).map(|w| w[1] - w[0]).collect();
+        let m: Vec<f64> = (0..n - 1).map(|k| (y[k + 1] - y[k]) / h[k]).collect();
+        let mut d = vec![0.0; n];
+        for k in 1..n - 1 {
+            let (ml, mr) = (m[k - 1], m[k]);
+            if ml.signum() != mr.signum() || ml == 0.0 || mr == 0.0 {
+                continue;
+            }
+            let w1 = 2.0 * h[k] + h[k - 1];
+            let w2 = h[k] + 2.0 * h[k - 1];
+            d[k] = (w1 + w2) / (w1 / ml + w2 / mr);
+        }
+        d[0] = Self::edge(h[0], h[1], m[0], m[1]);
+        d[n - 1] = Self::edge(h[n - 2], h[n - 3], m[n - 2], m[n - 3]);
+        Self { x, y, d }
+    }
+
+    fn edge(h0: f64, h1: f64, m0: f64, m1: f64) -> f64 {
+        let d = ((2.0 * h0 + h1) * m0 - h0 * m1) / (h0 + h1);
+        if sign(d) != sign(m0) {
+            0.0
+        } else if sign(m0) != sign(m1) && d.abs() > 3.0 * m0.abs() {
+            3.0 * m0
+        } else {
+            d
+        }
+    }
+
+    fn eval(&self, at: f64) -> f64 {
+        let n = self.x.len();
+        let at = at.clamp(self.x[0], self.x[n - 1]);
+        let k = self.x[1..n - 1].partition_point(|&k| k <= at);
+        let h = self.x[k + 1] - self.x[k];
+        let m = (self.y[k + 1] - self.y[k]) / h;
+        let (d0, d1) = (self.d[k], self.d[k + 1]);
+        let c2 = (3.0 * m - 2.0 * d0 - d1) / h;
+        let c3 = (d0 + d1 - 2.0 * m) / (h * h);
+        let t = at - self.x[k];
+        ((c3 * t + c2) * t + d0) * t + self.y[k]
+    }
+}
+
+/// numpy's `sign`: -1, 0 or 1 (`f64::signum` gives ±1 for ±0).
+fn sign(x: f64) -> f64 {
+    if x == 0.0 { 0.0 } else { x.signum() }
 }
 
 #[cfg(feature = "schema")]
@@ -400,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn all_bands_at_one_gain_are_flat_through_the_compiled_chain_within_the_reported_error() {
+    fn all_sliders_at_one_gain_are_flat_through_the_compiled_chain_within_the_reported_error() {
         let doc = designs();
         for layout in GraphicLayout::ALL {
             let worst = doc["layouts"][layout.name()]["report"]["all"]["worst_db"]
@@ -413,7 +660,7 @@ mod tests {
                 (f[0], f[f.len() - 1])
             };
             for g in [-12.0, 12.0] {
-                let filters: Vec<EqFilter> = layout.bands().iter().map(|b| b.filter(g)).collect();
+                let filters = layout.filters(&vec![g; layout.bands().len()]);
                 let eq = CompiledEq::compile(
                     &filters,
                     None,
@@ -431,6 +678,79 @@ mod tests {
                         err.abs() <= worst + 0.05,
                         "layout {layout} at {g} dB, {f:.1} Hz: error {err:.3} dB exceeds reported worst {worst:.3} dB + 0.05"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compensation_reproduces_the_generator_golden_vectors() {
+        let doc = designs();
+        for layout in GraphicLayout::ALL {
+            let entry = &doc["layouts"][layout.name()];
+            assert_eq!(
+                entry["compensated"].as_bool(),
+                Some(layout.is_compensated()),
+                "layout {layout}: compensated flag; {REGEN}"
+            );
+            let Some(golden) = entry["golden"].as_array() else {
+                assert!(
+                    !layout.is_compensated(),
+                    "layout {layout}: no golden vectors"
+                );
+                continue;
+            };
+            assert!(!golden.is_empty(), "layout {layout}: no golden vectors");
+            for case in golden {
+                let floats = |key: &str| -> Vec<f64> {
+                    case[key]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_f64().unwrap())
+                        .collect()
+                };
+                let sliders = floats("sliders");
+                let got = layout.unrounded_section_gains(&sliders);
+                for (i, (g, want)) in got.iter().zip(floats("gains_db")).enumerate() {
+                    assert!(
+                        (g - want).abs() < 1e-6,
+                        "layout {layout} sliders {sliders:?} band {i}: {g} dB, generator {want} dB"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flat_sliders_give_no_sections() {
+        for layout in GraphicLayout::ALL {
+            let filters = layout.filters(&vec![0.0; layout.bands().len()]);
+            assert!(filters.iter().all(EqFilter::is_flat), "layout {layout}");
+        }
+    }
+
+    #[test]
+    fn spotify_sliders_are_its_section_gains() {
+        let sliders = [3.0, -2.5, 0.0, 1.25, -12.0, 6.0];
+        assert_eq!(GraphicLayout::Spotify6.section_gains(&sliders), sliders);
+    }
+
+    #[test]
+    fn section_gains_are_rounded_to_a_hundredth_of_a_db_and_stay_within_the_filter_limits() {
+        for layout in GraphicLayout::ALL {
+            let n = layout.bands().len();
+            // Far beyond what a slider allows, so the clamp has to pin bands.
+            let wild: Vec<f64> = (0..n)
+                .map(|i| if i % 2 == 0 { 20.0 } else { -30.0 })
+                .collect();
+            let smooth: Vec<f64> = (0..n).map(|i| 12.0 * (i as f64 * 0.7).sin()).collect();
+            for sliders in [wild, smooth] {
+                for f in layout.filters(&sliders) {
+                    f.validate()
+                        .unwrap_or_else(|e| panic!("layout {layout} {sliders:?}: {e}"));
+                    let g = f.gain_db.unwrap();
+                    assert_eq!((g * 100.0).round() / 100.0, g, "layout {layout}: {g} dB");
                 }
             }
         }
