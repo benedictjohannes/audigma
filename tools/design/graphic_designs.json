@@ -1,0 +1,829 @@
+{
+ "schema": 1,
+ "generated_by": "tools/design/design_graphic.py",
+ "versions": {
+  "python": "3.12.14",
+  "numpy": "2.5.5",
+  "scipy": "1.18.1"
+ },
+ "parameters": {
+  "p_norm": 12,
+  "rms_weight": 0.05,
+  "test_gains_db": [
+   -12.0,
+   -6.0,
+   6.0,
+   12.0
+  ],
+  "smooth_curves": 60,
+  "smooth_peaks_db": [
+   6.0,
+   9.0,
+   12.0
+  ],
+  "smooth_sigma_bands": 2.0,
+  "vector_seed": 3,
+  "grid_points": 1500,
+  "shelf_eval_range_hz": [
+   20.0,
+   20000.0
+  ],
+  "end_freq_hz": [
+   80.0,
+   10000.0
+  ],
+  "peaking_q_bounds": [
+   0.5,
+   12.0
+  ],
+  "shelf_q_bounds": [
+   0.3,
+   0.9
+  ],
+  "winamp_q_start": 1.5,
+  "min_freq_ratio": 1.25,
+  "max_gap_vs_mean": 1.5,
+  "start_q": {
+   "peaking": 1.0,
+   "shelf": 0.7
+  },
+  "slsqp_options": {
+   "maxiter": 300,
+   "ftol": 1e-08
+  },
+  "q_bound_tolerance": 0.001,
+  "freq_rounding": "0.1 Hz below 100 Hz, 1 Hz from 100 Hz up"
+ },
+ "layouts": {
+  "4": {
+   "method": "f-and-q",
+   "bands": [
+    {
+     "type": "low-shelf",
+     "freq_hz": 80.0,
+     "q": 0.5821535428197651
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 290.0,
+     "q": 0.5
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 2656.0,
+     "q": 0.5
+    },
+    {
+     "type": "high-shelf",
+     "freq_hz": 10000.0,
+     "q": 0.5733980596203389
+    }
+   ],
+   "report": {
+    "all": {
+     "worst_db": 3.0173646368059224,
+     "rms_db": 1.4401179317181922
+    },
+    "every-other": {
+     "worst_db": 3.5694128031309607,
+     "rms_db": 1.1008312616990967
+    },
+    "single": {
+     "worst_db": 3.5965334650501006,
+     "rms_db": 0.8163861312037952
+    },
+    "smooth": {
+     "worst_db": 3.6075058558804542,
+     "rms_db": 1.2758967854991548
+    }
+   },
+   "q_bound_hits": [
+    1,
+    2
+   ],
+   "reach_db": 4.460962847836133
+  },
+  "5": {
+   "method": "f-and-q",
+   "bands": [
+    {
+     "type": "low-shelf",
+     "freq_hz": 80.0,
+     "q": 0.7824409019971656
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 180.0,
+     "q": 0.7128745626298519
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 887.0,
+     "q": 0.5597453033289482
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 4607.0,
+     "q": 0.7343867900186862
+    },
+    {
+     "type": "high-shelf",
+     "freq_hz": 10000.0,
+     "q": 0.764285340132333
+    }
+   ],
+   "report": {
+    "all": {
+     "worst_db": 2.2231348075274173,
+     "rms_db": 0.8648801485726498
+    },
+    "every-other": {
+     "worst_db": 2.7075179260839914,
+     "rms_db": 0.9404877337565487
+    },
+    "single": {
+     "worst_db": 2.7023657992370325,
+     "rms_db": 0.6001447531959819
+    },
+    "smooth": {
+     "worst_db": 2.5065715938718043,
+     "rms_db": 0.7737359240093094
+    }
+   },
+   "q_bound_hits": [],
+   "reach_db": 5.188248404043514
+  },
+  "6": {
+   "method": "f-and-q",
+   "bands": [
+    {
+     "type": "low-shelf",
+     "freq_hz": 80.0,
+     "q": 0.9
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 137.0,
+     "q": 1.0659872929656329
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 442.0,
+     "q": 0.8509651449404086
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 1824.0,
+     "q": 0.854887882995535
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 5841.0,
+     "q": 1.0609694421181173
+    },
+    {
+     "type": "high-shelf",
+     "freq_hz": 10000.0,
+     "q": 0.9
+    }
+   ],
+   "report": {
+    "all": {
+     "worst_db": 2.5884416096219613,
+     "rms_db": 1.1022475580982398
+    },
+    "every-other": {
+     "worst_db": 2.662847029351425,
+     "rms_db": 1.0982614643990742
+    },
+    "single": {
+     "worst_db": 2.530224623370647,
+     "rms_db": 0.5942521801747513
+    },
+    "smooth": {
+     "worst_db": 2.7619795969946157,
+     "rms_db": 0.8258729982650908
+    }
+   },
+   "q_bound_hits": [
+    0,
+    5
+   ],
+   "reach_db": 4.612989028095058
+  },
+  "7": {
+   "method": "f-and-q",
+   "bands": [
+    {
+     "type": "low-shelf",
+     "freq_hz": 80.0,
+     "q": 0.9
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 124.0,
+     "q": 1.2721699301254374
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 321.0,
+     "q": 1.3064842188971275
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 883.0,
+     "q": 1.2894947936857875
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 2454.0,
+     "q": 1.2778845047287746
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 6428.0,
+     "q": 1.2705760271032525
+    },
+    {
+     "type": "high-shelf",
+     "freq_hz": 10000.0,
+     "q": 0.9
+    }
+   ],
+   "report": {
+    "all": {
+     "worst_db": 3.092570875448258,
+     "rms_db": 1.2484350929064356
+    },
+    "every-other": {
+     "worst_db": 3.081081161842266,
+     "rms_db": 1.2547861156712004
+    },
+    "single": {
+     "worst_db": 2.9023422749483725,
+     "rms_db": 0.6107564173194843
+    },
+    "smooth": {
+     "worst_db": 3.116248354538481,
+     "rms_db": 0.9289106488604963
+    }
+   },
+   "q_bound_hits": [
+    0,
+    6
+   ],
+   "reach_db": 4.414948959210996
+  },
+  "8": {
+   "method": "f-and-q",
+   "bands": [
+    {
+     "type": "low-shelf",
+     "freq_hz": 80.0,
+     "q": 0.9
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 120.0,
+     "q": 1.367799104122435
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 275.0,
+     "q": 1.7020204765726596
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 608.0,
+     "q": 1.8545174311591672
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 1318.0,
+     "q": 1.7977229459104462
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 2929.0,
+     "q": 1.6984604179372695
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 6704.0,
+     "q": 1.3768747046779088
+    },
+    {
+     "type": "high-shelf",
+     "freq_hz": 10000.0,
+     "q": 0.9
+    }
+   ],
+   "report": {
+    "all": {
+     "worst_db": 3.4687446994953124,
+     "rms_db": 1.3223624963687115
+    },
+    "every-other": {
+     "worst_db": 3.2915510744769843,
+     "rms_db": 1.3514755455848662
+    },
+    "single": {
+     "worst_db": 3.1512031613791054,
+     "rms_db": 0.6305802630444378
+    },
+    "smooth": {
+     "worst_db": 3.406519350906402,
+     "rms_db": 0.8844609640257394
+    }
+   },
+   "q_bound_hits": [
+    0,
+    7
+   ],
+   "reach_db": 4.1514140177169825
+  },
+  "10": {
+   "method": "shared-q",
+   "bands": [
+    {
+     "type": "peaking",
+     "freq_hz": 31.5,
+     "q": 1.9013475435644542
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 63.0,
+     "q": 1.9013475435644542
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 125.0,
+     "q": 1.9013475435644542
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 250.0,
+     "q": 1.9013475435644542
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 500.0,
+     "q": 1.9013475435644542
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 1000.0,
+     "q": 1.9013475435644542
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 2000.0,
+     "q": 1.9013475435644542
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 4000.0,
+     "q": 1.9013475435644542
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 8000.0,
+     "q": 1.9013475435644542
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 16000.0,
+     "q": 1.9013475435644542
+    }
+   ],
+   "report": {
+    "all": {
+     "worst_db": 3.9924153729629364,
+     "rms_db": 1.5500263239096415
+    },
+    "every-other": {
+     "worst_db": 4.39144082621235,
+     "rms_db": 1.5184588741706513
+    },
+    "single": {
+     "worst_db": 4.5571063213586855,
+     "rms_db": 0.6488209870943236
+    },
+    "smooth": {
+     "worst_db": 3.843482537838023,
+     "rms_db": 1.0583028241531036
+    }
+   },
+   "q_bound_hits": []
+  },
+  "15": {
+   "method": "shared-q",
+   "bands": [
+    {
+     "type": "peaking",
+     "freq_hz": 25.0,
+     "q": 3.0746835544657505
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 40.0,
+     "q": 3.0746835544657505
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 63.0,
+     "q": 3.0746835544657505
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 100.0,
+     "q": 3.0746835544657505
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 160.0,
+     "q": 3.0746835544657505
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 250.0,
+     "q": 3.0746835544657505
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 400.0,
+     "q": 3.0746835544657505
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 630.0,
+     "q": 3.0746835544657505
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 1000.0,
+     "q": 3.0746835544657505
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 1600.0,
+     "q": 3.0746835544657505
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 2500.0,
+     "q": 3.0746835544657505
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 4000.0,
+     "q": 3.0746835544657505
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 6300.0,
+     "q": 3.0746835544657505
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 10000.0,
+     "q": 3.0746835544657505
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 16000.0,
+     "q": 3.0746835544657505
+    }
+   ],
+   "report": {
+    "all": {
+     "worst_db": 4.195354572058122,
+     "rms_db": 1.6565490307416533
+    },
+    "every-other": {
+     "worst_db": 4.751790324911051,
+     "rms_db": 1.478358808561845
+    },
+    "single": {
+     "worst_db": 5.00189894865919,
+     "rms_db": 0.5574327445706502
+    },
+    "smooth": {
+     "worst_db": 3.9935926784031714,
+     "rms_db": 1.0175519592233122
+    }
+   },
+   "q_bound_hits": []
+  },
+  "31": {
+   "method": "shared-q",
+   "bands": [
+    {
+     "type": "peaking",
+     "freq_hz": 20.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 25.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 31.5,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 40.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 50.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 63.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 80.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 100.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 125.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 160.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 200.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 250.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 315.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 400.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 500.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 630.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 800.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 1000.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 1250.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 1600.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 2000.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 2500.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 3150.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 4000.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 5000.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 6300.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 8000.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 10000.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 12500.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 16000.0,
+     "q": 6.76503695509004
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 20000.0,
+     "q": 6.76503695509004
+    }
+   ],
+   "report": {
+    "all": {
+     "worst_db": 4.279880252774031,
+     "rms_db": 1.7640714903595651
+    },
+    "every-other": {
+     "worst_db": 4.763321497379317,
+     "rms_db": 1.4266533938194832
+    },
+    "single": {
+     "worst_db": 5.092260375574078,
+     "rms_db": 0.4145533122685039
+    },
+    "smooth": {
+     "worst_db": 4.600849035105476,
+     "rms_db": 1.0410437262793886
+    }
+   },
+   "q_bound_hits": []
+  },
+  "10_winamp": {
+   "method": "per-band-q",
+   "bands": [
+    {
+     "type": "peaking",
+     "freq_hz": 70.0,
+     "q": 1.6304484588279626
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 180.0,
+     "q": 1.322494564894237
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 320.0,
+     "q": 3.3155548587014096
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 600.0,
+     "q": 3.0082377784595016
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 1000.0,
+     "q": 1.671067890336013
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 3000.0,
+     "q": 1.2651251762210445
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 6000.0,
+     "q": 1.6763728896979246
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 12000.0,
+     "q": 4.7531223449228195
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 14000.0,
+     "q": 12.0
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 16000.0,
+     "q": 12.0
+    }
+   ],
+   "report": {
+    "all": {
+     "worst_db": 7.214412366192523,
+     "rms_db": 2.0521457451888163
+    },
+    "every-other": {
+     "worst_db": 5.898126755186163,
+     "rms_db": 1.8615945291650013
+    },
+    "single": {
+     "worst_db": 6.675574278342561,
+     "rms_db": 0.9004759589320369
+    },
+    "smooth": {
+     "worst_db": 7.192122340750178,
+     "rms_db": 1.5052861638538222
+    }
+   },
+   "q_bound_hits": [
+    8,
+    9
+   ]
+  },
+  "6_spotify": {
+   "method": "fixed",
+   "bands": [
+    {
+     "type": "peaking",
+     "freq_hz": 60.0,
+     "q": 1.06
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 150.0,
+     "q": 1.01
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 400.0,
+     "q": 1.01
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 1000.0,
+     "q": 1.08
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 2400.0,
+     "q": 1.07
+    },
+    {
+     "type": "peaking",
+     "freq_hz": 15000.0,
+     "q": 0.48
+    }
+   ],
+   "report": {
+    "all": {
+     "worst_db": 5.743529554749305,
+     "rms_db": 2.44506472292484
+    },
+    "every-other": {
+     "worst_db": 8.114044119150545,
+     "rms_db": 2.8089994780459264
+    },
+    "single": {
+     "worst_db": 8.18688560565724,
+     "rms_db": 1.3619020342496524
+    },
+    "smooth": {
+     "worst_db": 5.856859666364553,
+     "rms_db": 1.73264085485089
+    }
+   },
+   "q_bound_hits": []
+  }
+ }
+}
