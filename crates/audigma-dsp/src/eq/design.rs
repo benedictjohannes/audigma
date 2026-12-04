@@ -177,6 +177,34 @@ impl SvfSection {
         }
     }
 
+    /// The section whose analog parameters (`g`, `k` and the mixing coefficients) are the linear blend
+    /// `(1 - t) a + t b` of two sections, with the update coefficients `a1..a3` rebuilt exactly from the
+    /// blended `g` and `k`. `t = 0` gives `a` and `t = 1` gives `b`, bit for bit.
+    ///
+    /// Blending the parameters and not the update coefficients keeps every intermediate a stable SVF:
+    /// `g` and `k` stay positive (a convex combination of positive numbers), which is all the trapezoidal
+    /// realisation needs, whereas a blend of `a1..a3` would not satisfy `a2 = g a1`, `a3 = g a2`.
+    /// This is how a continuously retuned stage (loudness) steps its sections between two designs at
+    /// block rate instead of per sample.
+    pub fn lerp(a: &Self, b: &Self, t: f64) -> Self {
+        let s = 1.0 - t;
+        let mix = |x: f64, y: f64| s * x + t * y;
+        let g = mix(a.g, b.g);
+        let k = mix(a.k, b.k);
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        Self {
+            g,
+            k,
+            m0: mix(a.m0, b.m0),
+            m1: mix(a.m1, b.m1),
+            m2: mix(a.m2, b.m2),
+            a1,
+            a2,
+            a3: g * a2,
+        }
+    }
+
     /// Numerator `[v^2, v, 1]` of the realised analog-equivalent biquad, from the mixing coefficients.
     fn numerator(&self) -> [f64; 3] {
         [self.m0, self.m0 * self.k + self.m1, self.m0 + self.m2]

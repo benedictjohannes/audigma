@@ -375,3 +375,34 @@ fn real_pole_above_nyquist_is_fitted_not_matched() {
         .unwrap();
     assert!(db(notch.magnitude(0.0, rate)).abs() < 1e-12);
 }
+
+#[test]
+fn lerp_hits_its_endpoints_exactly_and_blends_between() {
+    let a = peaking(100.0, 12.0).section(R441).unwrap();
+    let b = peaking(100.0, -6.0).section(R441).unwrap();
+    assert_eq!(SvfSection::lerp(&a, &b, 0.0), a);
+    assert_eq!(SvfSection::lerp(&a, &b, 1.0), b);
+    assert_eq!(SvfSection::lerp(&a, &a, 0.37), a);
+
+    // Between the endpoints the response at the centre lies between theirs, and the section stays a
+    // valid SVF (a stable one: its update coefficients follow the blended `g`, `k`).
+    let (lo, hi) = (db(b.magnitude(100.0, R441)), db(a.magnitude(100.0, R441)));
+    for i in 1..20 {
+        let m = SvfSection::lerp(&a, &b, i as f64 / 20.0);
+        let mag = db(m.magnitude(100.0, R441));
+        assert!(mag > lo && mag < hi, "{mag} dB outside ({lo}, {hi})");
+        let bq = m.to_biquad();
+        assert!(
+            bq.a2.abs() < 1.0 && bq.a1.abs() < 1.0 + bq.a2,
+            "unstable at {i}"
+        );
+    }
+
+    // The blend of two identical sections is that section, so processing a
+    // signal with it equals processing with the original, bit for bit.
+    let mut x: Vec<f64> = (0..64).map(|n| (n as f64 * 0.3).sin()).collect();
+    let mut y = x.clone();
+    a.process(&mut SvfState::default(), &mut x);
+    SvfSection::lerp(&a, &a, 0.5).process(&mut SvfState::default(), &mut y);
+    assert_eq!(x, y);
+}
