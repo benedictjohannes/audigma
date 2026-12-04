@@ -59,6 +59,6 @@ pub use rates::{
     TransportFrameRateHz, select_dsd_intermediate_rate,
 };
 pub use volume::{
-    DEFAULT_SOFTWARE_MIN_DB, MAX_VOLUME_DB, MIN_VOLUME_DB, alsamixer_db_to_percentage,
+    DEFAULT_SOFTWARE_MIN_DB, MAX_VOLUME_DB, MIN_VOLUME_DB, VolumeLevel, alsamixer_db_to_percentage,
     alsamixer_percentage_to_db,
 };

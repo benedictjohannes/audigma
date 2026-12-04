@@ -40,6 +40,27 @@ pub fn alsamixer_db_to_percentage(db: f64, min_db: f64) -> f64 {
     (p * 100.0).clamp(0.0, 100.0)
 }
 
+/// A volume as the user gives it: decibels, or a perceptual percentage of the active volume curve
+/// (`audigma set volume` syntax). A percentage has a dB value only against a curve, i.e. a `min_db`
+/// ([`alsamixer_percentage_to_db`]), so it is resolved where the active curve is known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VolumeLevel {
+    /// Decibels.
+    Db(f64),
+    /// Perceptual percent, 0..=100.
+    Percent(f64),
+}
+
+impl VolumeLevel {
+    /// The level in dB on the curve whose lower boundary is `min_db`.
+    pub fn to_db(self, min_db: f64) -> f64 {
+        match self {
+            Self::Db(db) => db,
+            Self::Percent(pct) => alsamixer_percentage_to_db(pct, min_db),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
