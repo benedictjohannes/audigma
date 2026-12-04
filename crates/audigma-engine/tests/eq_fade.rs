@@ -505,6 +505,7 @@ fn dispatch(
         gain: GainRamp::constant(0.5),
         drift_ppm: 0.0,
         eq,
+        loudness: None,
     };
     if signals.raw_dsd {
         let inputs = [&signals.dsd[0][..size], &signals.dsd[1][..size]];
@@ -945,6 +946,7 @@ fn incoming_chain_must_match_the_pool_channels_and_rate() {
                 gain: GainRamp::constant(1.0),
                 drift_ppm: 0.0,
                 eq,
+                loudness: None,
             },
         )
     };

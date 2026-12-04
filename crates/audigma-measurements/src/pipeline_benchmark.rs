@@ -7,6 +7,10 @@
 //! and, for DSD targets, the modulator. Reading the input and writing the output (DoP packing,
 //! sample-format conversion, transport) is outside the timed region.
 //!
+//! `--loudness static|sweep` adds the loudness stage (workers' five-section bank per sample, and with
+//! `sweep` the per-dispatch blend) and reports the loop-side controller step per tile
+//! (`loudness_update_*_micros`: slews, warm solve, peak, section design) separately from the tile time.
+//!
 //! The topology, input stage and tile size are the ones `OfflinePipeline` / `LivePipeline` build;
 //! only the stimulus is synthetic (1 kHz-class tone at -6 dBFS, periodic over a short loop).
 
@@ -23,7 +27,8 @@ use audigma_dsp::{
 };
 use audigma_engine::{
     DsdDecodeConfig, EqControls, FrameGain, GainRamp, InputDspConfig, InputResampling,
-    InputTileControls, PipelineTopology, TargetDsdConfig, TileProcessor, WorkerSetup,
+    InputTileControls, LoudnessSlew, LoudnessTarget, PipelineTopology, TargetDsdConfig,
+    TileProcessor, WorkerSetup,
 };
 
 /// Modes handled by this module.
@@ -47,6 +52,48 @@ struct Args {
     pin: bool,
     out_json: Option<String>,
     eq: EqLoad,
+    loudness: LoudnessLoad,
+}
+
+/// Loudness load of the timed tiles (`--loudness`).
+#[derive(Clone, Copy, PartialEq)]
+enum LoudnessLoad {
+    /// No stage: the production path without loudness.
+    None,
+    /// A static stage at level -35 dB (full strength): five sections per sample, no per-tile solve.
+    Static,
+    /// The volume sweeps continuously between -5 and -60 dB (the level offset reverses before it
+    /// settles), so the loop-side controller solves every tile and the workers blend the sections
+    /// inside every dispatch: the worst case.
+    Sweep,
+}
+
+impl LoudnessLoad {
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Static => "static",
+            Self::Sweep => "sweep",
+        }
+    }
+
+    /// The target of loudness tile `tile`.
+    fn target(self, tile: usize) -> LoudnessTarget {
+        // 90 tiles of 5.8 ms (256 frames at 44.1 kHz) move the level 52 dB at the slew rate: the
+        // sweep reverses before it arrives, at every input rate the level moves at least 20 dB.
+        let level_db = match self {
+            Self::Sweep if (tile / 90) % 2 == 1 => -5.0,
+            Self::Sweep => -60.0,
+            _ => -35.0,
+        };
+        LoudnessTarget {
+            enabled: true,
+            level_db,
+            strength: 1.0,
+            cap_db: audigma_dsp::loudness::MAX_BOOST_DB,
+            digital_volume_db: 0.0,
+        }
+    }
 }
 
 /// EQ load of the timed tiles (`--eq`).
@@ -109,6 +156,7 @@ fn parse(args: &[String]) -> Args {
         pin: false,
         out_json: None,
         eq: EqLoad::None,
+        loudness: LoudnessLoad::None,
     };
     let mut i = 1;
     while i < args.len() {
@@ -152,6 +200,15 @@ fn parse(args: &[String]) -> Args {
                     "static" => EqLoad::Static,
                     "fade" => EqLoad::Fade,
                     other => panic!("Unknown eq load: {other} (none|static|fade)"),
+                };
+            }
+            "--loudness" => {
+                i += 1;
+                a.loudness = match args[i].as_str() {
+                    "none" => LoudnessLoad::None,
+                    "static" => LoudnessLoad::Static,
+                    "sweep" => LoudnessLoad::Sweep,
+                    other => panic!("Unknown loudness load: {other} (none|static|sweep)"),
                 };
             }
             "--out-json" => {
@@ -327,8 +384,27 @@ fn run(a: &Args) {
         _ => EqControls::none(),
     };
 
-    let mut process_tile = |tile: usize| {
+    // The loop side of the stage: one controller step per tile (slews, warm solve, peak, section
+    // design, preamp), timed on its own because it runs on the loop thread, not in the workers.
+    let mut loudness_slew = LoudnessSlew::new(eq_rate);
+    let mut loudness_tile = 0usize;
+    let mut update_ns: Vec<u64> = Vec::with_capacity(a.blocks);
+    let mut process_tile = |tile: usize, update_ns: &mut Vec<u64>| {
         let tile = tile % LOOP_TILES;
+        let loudness = if a.loudness == LoudnessLoad::None {
+            None
+        } else {
+            let target = a.loudness.target(loudness_tile);
+            loudness_tile += 1;
+            let started = Instant::now();
+            let controls = loudness_slew.next(
+                black_box(&target),
+                TILE_BASEBAND_FRAMES,
+                f64::from(input_rate.get()),
+            );
+            update_ns.push(started.elapsed().as_nanos() as u64);
+            black_box(controls)
+        };
         match &stimulus {
             Stimulus::Pcm(samples) => {
                 let block = &samples[tile * TILE_BASEBAND_FRAMES..][..TILE_BASEBAND_FRAMES];
@@ -338,6 +414,7 @@ fn run(a: &Args) {
                     gain: GainRamp::constant(1.0),
                     drift_ppm: 0.0,
                     eq,
+                    loudness,
                 };
                 processor
                     .process_input_pcm(&[black_box(block)], controls)
@@ -351,6 +428,7 @@ fn run(a: &Args) {
                     gain: GainRamp::constant(1.0),
                     drift_ppm: 0.0,
                     eq,
+                    loudness,
                 };
                 processor
                     .process_input_dsd(&[black_box(block)], controls)
@@ -365,18 +443,32 @@ fn run(a: &Args) {
     };
 
     for tile in 0..WARMUP_TILES {
-        process_tile(tile);
+        process_tile(tile, &mut update_ns);
     }
 
+    update_ns.clear();
     let mut block_times_ns = Vec::with_capacity(a.blocks);
     let total_start = Instant::now();
     for tile in 0..a.blocks {
         let block_start = Instant::now();
-        process_tile(tile);
+        process_tile(tile, &mut update_ns);
         block_times_ns.push(block_start.elapsed().as_nanos() as u64);
     }
     let total_elapsed = total_start.elapsed();
 
+    update_ns.sort_unstable();
+    let update_micros = |q: usize| {
+        if update_ns.is_empty() {
+            0.0
+        } else {
+            update_ns[(update_ns.len() * q / 1000).min(update_ns.len() - 1)] as f64 / 1000.0
+        }
+    };
+    let update_avg_micros = if update_ns.is_empty() {
+        0.0
+    } else {
+        update_ns.iter().sum::<u64>() as f64 / update_ns.len() as f64 / 1000.0
+    };
     block_times_ns.sort_unstable();
     let blocks = a.blocks;
     let min_ns = block_times_ns[0];
@@ -419,7 +511,12 @@ fn run(a: &Args) {
   "placement": "{}",
   "eq": "{}",
   "eq_rate_hz": {},
-  "eq_samples_per_tile": {}
+  "eq_samples_per_tile": {},
+  "loudness": "{}",
+  "loudness_update_avg_micros": {:.3},
+  "loudness_update_p50_micros": {:.3},
+  "loudness_update_p99_micros": {:.3},
+  "loudness_update_max_micros": {:.3}
 }}"#,
             a.input,
             a.output,
@@ -447,6 +544,11 @@ fn run(a: &Args) {
             a.eq.name(),
             eq_rate.get(),
             eq_samples_per_tile,
+            a.loudness.name(),
+            update_avg_micros,
+            update_micros(500),
+            update_micros(990),
+            update_micros(1000),
         );
         let mut f = File::create(path).unwrap();
         f.write_all(json.as_bytes()).unwrap();

@@ -9,6 +9,7 @@
 
 use crate::gain_slew::GainRamp;
 use crate::lifecycle::FrameGain;
+use crate::loudness_slew::LoudnessControls;
 use crate::processor::TileProcessor;
 use crate::traits::{AudioInput, EngineError};
 use crate::worker::{EqControls, InputTileControls};
@@ -27,16 +28,18 @@ pub(crate) struct InputFeeder<'e> {
     pending: usize,
     raw_dsd: bool,
     eq: Option<&'e CompiledEq>,
+    loudness: Option<LoudnessControls>,
 }
 
 impl<'e> InputFeeder<'e> {
     /// `raw_dsd`: read raw DSD bytes (`read_dsd_bytes`) instead of decoded PCM. The
     /// processor must have been built with a matching `InputDspConfig::dsd`. `eq` runs in
-    /// every block, including the silence flush.
+    /// every block, including the silence flush, and so does the static `loudness` stage.
     pub(crate) fn new(
         processor: &TileProcessor,
         raw_dsd: bool,
         eq: Option<&'e CompiledEq>,
+        loudness: Option<LoudnessControls>,
     ) -> Self {
         let capacity = processor.input_frame_capacity();
         let dsd_capacity = if raw_dsd {
@@ -55,6 +58,7 @@ impl<'e> InputFeeder<'e> {
             pending: 0,
             raw_dsd,
             eq,
+            loudness,
         }
     }
 
@@ -150,6 +154,7 @@ impl<'e> InputFeeder<'e> {
             gain: GainRamp::constant(linear_gain),
             drift_ppm: 0.0,
             eq: EqControls::current(self.eq),
+            loudness: self.loudness,
         }
     }
 }

@@ -12,6 +12,7 @@
 //! - Optional worker-local input decimation, gain, and SRC in the same dispatch.
 
 mod input;
+mod loudness;
 mod waiter;
 
 pub use input::{
@@ -22,6 +23,7 @@ pub use waiter::{WaitFn, Waiter, WakeFn};
 use crate::cpu::ThreadPlacement;
 use crate::gain_slew::GainRamp;
 use crate::lifecycle::FrameGain;
+use crate::loudness_slew::LoudnessControls;
 use crate::timing::PoolTimings;
 use crate::traits::EngineError;
 use audigma_dsp::config::{
@@ -33,6 +35,7 @@ use audigma_dsp::modulator::Modulator;
 use audigma_dsp::rates::{DsdBitRateHz, PcmRateHz};
 use audigma_dsp::{CompiledEq, DcBlocker, EQ_MAX_SECTIONS_PER_CHANNEL, SvfState};
 use input::{InputBounds, InputProcessor};
+use loudness::LoudnessStage;
 use std::cell::UnsafeCell;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -202,11 +205,13 @@ impl EqStage {
 /// It runs per subtile, after the input stage and the slewed software gain, and hands the cascade
 /// either the input slice itself or the output of its stages:
 /// 1. the parametric EQ, when the dispatch carries a chain or a fade ([`EqControls`]);
-/// 2. the DC blocker, only for DSD targets (`Design.md §4.1`). It comes after the EQ, so it also
-///    removes DC a low-shelf boost adds.
+/// 2. the loudness stage, when the dispatch carries [`LoudnessControls`]: the volume-dependent bank
+///    and its preamp, with its own states (no crossfade, not part of the EQ chain);
+/// 3. the DC blocker, only for DSD targets (`Design.md §4.1`). It comes after the EQ and the loudness
+///    bank, so it also removes DC a low-shelf boost adds.
 ///
-/// With no chain and a PCM target the input passes through untouched, so a pipeline without EQ is
-/// bit-identical to one without the site.
+/// With no chain, no loudness stage and a PCM target the input passes through untouched, so a
+/// pipeline without them is bit-identical to one without the site.
 ///
 /// Its stages are built for the cascade input rate (`PipelineTopology::intermediate_rate`), passed
 /// to [`PreCascade::new`]. For a DSD target that rate equals `bit_rate / 2^stages`, which
@@ -214,6 +219,7 @@ impl EqStage {
 /// is checked against the same rate when the controls are published.
 struct PreCascade {
     eq: EqStage,
+    loudness: LoudnessStage,
     dc: Option<DcBlocker>,
     /// Subtile output of the DC blocker; allocated only for DSD targets.
     scratch: Vec<f64>,
@@ -229,17 +235,26 @@ impl PreCascade {
         };
         Self {
             eq: EqStage::new(channel, rate, subtile_frames),
+            loudness: LoudnessStage::new(subtile_frames, rate),
             dc,
             scratch,
         }
     }
 
     /// Returns the slice to feed the cascade for this subtile, which starts `offset` EQ-site samples
-    /// into the dispatch: `tile` itself when no stage is active, otherwise the stages' output in a
-    /// scratch.
+    /// into a dispatch of `total` EQ-site samples: `tile` itself when no stage is active, otherwise
+    /// the stages' output in a scratch.
     #[inline]
-    fn process<'a>(&'a mut self, tile: &'a [f64], eq: EqControls<'_>, offset: usize) -> &'a [f64] {
+    fn process<'a>(
+        &'a mut self,
+        tile: &'a [f64],
+        eq: EqControls<'_>,
+        loudness: Option<&LoudnessControls>,
+        offset: usize,
+        total: usize,
+    ) -> &'a [f64] {
         let input = self.eq.process(tile, eq, offset);
+        let input = self.loudness.process(input, loudness, offset, total);
         match &mut self.dc {
             Some(blocker) => {
                 let out = &mut self.scratch[..input.len()];
@@ -252,6 +267,7 @@ impl PreCascade {
 
     fn reset(&mut self) {
         self.eq.reset();
+        self.loudness.reset();
         if let Some(blocker) = &mut self.dc {
             blocker.reset();
         }
@@ -262,17 +278,22 @@ fn process_pcm_tile(
     cascade: &mut HalfBandCascade,
     pre: &mut PreCascade,
     eq: EqControls<'_>,
+    loudness: Option<&LoudnessControls>,
     input: &[f64],
     output: &mut [f64],
     subtile_frames: usize,
 ) -> Result<(), EngineError> {
+    let total = input.len();
     let subtile_samples = subtile_frames * cascade.rate_multiplier();
     for (index, (tile, out)) in input
         .chunks(subtile_frames)
         .zip(output.chunks_mut(subtile_samples))
         .enumerate()
     {
-        cascade.process_tile(pre.process(tile, eq, index * subtile_frames), out)?;
+        cascade.process_tile(
+            pre.process(tile, eq, loudness, index * subtile_frames, total),
+            out,
+        )?;
     }
     Ok(())
 }
@@ -283,6 +304,7 @@ fn process_dsd_tile(
     modulator: &mut Modulator,
     pre: &mut PreCascade,
     eq: EqControls<'_>,
+    loudness: Option<&LoudnessControls>,
     input: &[f64],
     pcm: &mut [f64],
     dsd: &mut [u8],
@@ -291,13 +313,14 @@ fn process_dsd_tile(
     // Preserve the original validation/error ordering: the FIR advances through
     // the entire tile even if the modulator rejects an unaligned input length.
     if !pcm.len().is_multiple_of(8) {
-        process_pcm_tile(cascade, pre, eq, input, pcm, subtile_frames)?;
+        process_pcm_tile(cascade, pre, eq, loudness, input, pcm, subtile_frames)?;
         return Ok(modulator.process_tile_bytes(pcm, dsd)?);
     }
     if input.is_empty() {
         return Ok(());
     }
 
+    let total = input.len();
     let subtile_samples = subtile_frames * cascade.rate_multiplier();
     let mut result = Ok(());
     for (index, ((tile, out_pcm), out_dsd)) in input
@@ -306,7 +329,10 @@ fn process_dsd_tile(
         .zip(dsd.chunks_mut(subtile_samples / 8))
         .enumerate()
     {
-        cascade.process_tile(pre.process(tile, eq, index * subtile_frames), out_pcm)?;
+        cascade.process_tile(
+            pre.process(tile, eq, loudness, index * subtile_frames, total),
+            out_pcm,
+        )?;
         // On OverloadPolicy::Error, finish the FIR but stop advancing the
         // modulator. Both states and the PCM view then match whole-tile execution.
         if result.is_ok() {
@@ -378,6 +404,9 @@ struct InputControlBuffer {
     /// [`EqControls::fade`] of the dispatch in flight: the incoming chain pointer and `start`. Same
     /// lifecycle and safety argument as `eq_current`.
     eq_fade: UnsafeCell<Option<(Option<NonNull<CompiledEq>>, i64)>>,
+    /// [`InputTileControls::loudness`] of the dispatch in flight (plain data, overwritten by every
+    /// [`publish`](Self::publish)).
+    loudness: UnsafeCell<Option<LoudnessControls>>,
 }
 
 // SAFETY: The coordinator writes only while every worker is stopped at the
@@ -398,6 +427,7 @@ impl InputControlBuffer {
             drift_ppm: AtomicU64::new(0.0f64.to_bits()),
             eq_current: UnsafeCell::new(None),
             eq_fade: UnsafeCell::new(None),
+            loudness: UnsafeCell::new(None),
         }
     }
 
@@ -430,6 +460,7 @@ impl InputControlBuffer {
                 .fade
                 .map(|fade| (fade.incoming.map(NonNull::from), fade.start));
         };
+        unsafe { *self.loudness.get() = controls.loudness };
     }
 
     /// Drops the EQ pointers of the finished dispatch.
@@ -454,6 +485,7 @@ impl InputControlBuffer {
             gain: unsafe { *self.gain.get() },
             drift_ppm: f64::from_bits(self.drift_ppm.load(Ordering::Relaxed)),
             eq: EqControls { current, fade },
+            loudness: unsafe { *self.loudness.get() },
         }
     }
 }
@@ -516,6 +548,7 @@ impl ChannelState {
                         m,
                         &mut self.pre,
                         EqControls::none(),
+                        None,
                         in_slice,
                         pcm_out,
                         dsd_out,
@@ -530,6 +563,7 @@ impl ChannelState {
                         &mut self.cascade,
                         &mut self.pre,
                         EqControls::none(),
+                        None,
                         in_slice,
                         pcm_out,
                         subtile_frames,
@@ -546,6 +580,7 @@ impl ChannelState {
                     let control_buffer = self.input_controls.as_ref().unwrap();
                     let controls = unsafe { control_buffer.controls() };
                     let eq = controls.eq;
+                    let loudness = controls.loudness.as_ref();
                     let in_len = input_len;
                     let prepared = if matches!(cmd, CMD_INPUT_DSD | CMD_INPUT_DSD_INTERP) {
                         let input = unsafe { &*self.buffers.dsd_in_buf.get() };
@@ -570,6 +605,7 @@ impl ChannelState {
                             m,
                             &mut self.pre,
                             eq,
+                            loudness,
                             prepared,
                             pcm_out,
                             &mut dsd_buf[..dsd_bytes],
@@ -584,6 +620,7 @@ impl ChannelState {
                             &mut self.cascade,
                             &mut self.pre,
                             eq,
+                            loudness,
                             prepared,
                             pcm_out,
                             subtile_frames,
@@ -1731,6 +1768,7 @@ mod tests {
                             &mut actual_mod,
                             &mut PreCascade::new(0, PcmRateHz::PCM_44100, false, subtile_frames),
                             EqControls::none(),
+                            None,
                             &input,
                             actual_pcm,
                             actual_dsd,
@@ -1779,6 +1817,7 @@ mod tests {
                         &mut actual_mod,
                         &mut PreCascade::new(0, PcmRateHz::PCM_44100, false, subtile_frames),
                         EqControls::none(),
+                        None,
                         &input,
                         &mut actual_pcm[..96 * mult],
                         &mut actual_dsd[..96 * mult / 8],
@@ -2163,7 +2202,9 @@ mod tests {
                 out.extend_from_slice(pre.process(
                     tile,
                     EqControls::current(chain),
+                    None,
                     index * SUBTILE,
+                    input.len(),
                 ));
             }
             out
@@ -2215,7 +2256,7 @@ mod tests {
         let mut pre = PreCascade::new(0, PcmRateHz::PCM_44100, false, 16);
         let tile = [0.25, -0.5, 1.0];
         assert!(std::ptr::eq(
-            pre.process(&tile, EqControls::none(), 0),
+            pre.process(&tile, EqControls::none(), None, 0, tile.len()),
             &tile[..]
         ));
     }

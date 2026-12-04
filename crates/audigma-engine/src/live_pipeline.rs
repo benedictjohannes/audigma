@@ -22,6 +22,7 @@ use crate::lifecycle::{
     BlockAction, FrameGain, IdleCarrierFormat, LifecycleController, LifecycleState,
 };
 use crate::loop_timing::{LoopProbe, LoopTimingMonitor, LoopTimingTelemetry};
+use crate::loudness_slew::{LoudnessSettings, LoudnessSlew, LoudnessTarget};
 use crate::pipeline_topology::PipelineTopology;
 use crate::processor::TileProcessor;
 use crate::traits::{AudioInput, AudioOutput, EngineError};
@@ -477,6 +478,29 @@ pub struct DaemonControlHandle {
     lifecycle: Arc<PauseResume>,
     daemon_start: Instant,
     eq: Arc<EqChannel>,
+    loudness: Arc<LoudnessChannel>,
+}
+
+/// [`LoudnessSettings`] as atomics: the apply thread stores, the streaming loop loads once per tile.
+/// The fields are independent (a torn read between two stores only mixes two adjacent settings, and the
+/// stage slews toward whatever it reads).
+struct LoudnessChannel {
+    enabled: AtomicBool,
+    reference_db: AtomicU64,
+    strength: AtomicU64,
+    cap_db: AtomicU64,
+}
+
+impl LoudnessChannel {
+    fn new() -> Self {
+        let d = LoudnessSettings::default();
+        Self {
+            enabled: AtomicBool::new(d.enabled),
+            reference_db: AtomicU64::new(d.reference_db.to_bits()),
+            strength: AtomicU64::new(d.strength.to_bits()),
+            cap_db: AtomicU64::new(d.cap_db.to_bits()),
+        }
+    }
 }
 
 /// Capacity of the EQ return queue: more than the resolver can have outstanding (its backlog holds
@@ -621,6 +645,7 @@ impl DaemonControlHandle {
             lifecycle: Arc::new(PauseResume::default()),
             daemon_start: Instant::now(),
             eq: Arc::new(EqChannel::new()),
+            loudness: Arc::new(LoudnessChannel::new()),
         }
     }
 
@@ -829,6 +854,29 @@ impl DaemonControlHandle {
         filter: &str,
     ) {
         self.set_stream_config(input_rate_hz, output_format, output_rate_hz, filter);
+    }
+
+    /// Publishes the loudness compensation settings. The streaming loop reads them every tile; a change
+    /// is a slew (strength, cap, level), never a step, and turning the stage off glides its strength to
+    /// 0 before it drops out.
+    pub fn set_loudness(&self, settings: LoudnessSettings) {
+        let l = &self.loudness;
+        store_f64(&l.reference_db, settings.reference_db);
+        store_f64(&l.strength, settings.strength);
+        store_f64(&l.cap_db, settings.cap_db);
+        l.enabled.store(settings.enabled, Ordering::Release);
+    }
+
+    /// The loudness settings as last published ([`LoudnessSettings::default`] before the first).
+    #[inline]
+    pub fn loudness(&self) -> LoudnessSettings {
+        let l = &self.loudness;
+        LoudnessSettings {
+            enabled: l.enabled.load(Ordering::Acquire),
+            reference_db: load_f64(&l.reference_db),
+            strength: load_f64(&l.strength),
+            cap_db: load_f64(&l.cap_db),
+        }
     }
 
     /// Publishes the configured gains: `[gain] preamp_db`, the modulator profile headroom
@@ -1652,6 +1700,8 @@ impl LivePipeline {
         // gain is applied as the difference in the software gain.
         let built_dsd_gain_db = raw_dsd_input.map(|c| c.gain_db);
         let mut gain_slew = GainSlew::new();
+        // The loudness stage's loop side, designing at the EQ-site rate; allocation-free per tile.
+        let mut loudness_slew = LoudnessSlew::new(self.topology.intermediate_rate);
         let mut pending_rebuild = false;
         if !control
             .telemetry
@@ -1934,6 +1984,18 @@ impl LivePipeline {
                 .returns
                 .as_mut()
                 .expect("producer taken at run start");
+            let loudness_settings = control.loudness();
+            let loudness = loudness_slew.next(
+                &LoudnessTarget {
+                    enabled: loudness_settings.enabled,
+                    level_db: target_db - loudness_settings.reference_db,
+                    strength: loudness_settings.strength,
+                    cap_db: loudness_settings.cap_db,
+                    digital_volume_db: user_vol,
+                },
+                baseband_frames,
+                f64::from(asrc_in_rate.get()),
+            );
             let controls = InputTileControls {
                 frame_gains: &frame_gains[..baseband_frames],
                 gain: gain_slew.next(
@@ -1944,6 +2006,7 @@ impl LivePipeline {
                 ),
                 drift_ppm: current_drift_ppm,
                 eq: eq_resolver.begin(&control.eq.slot, &control.eq.generation, eq_returns),
+                loudness,
             };
             let t_dsp0 = Instant::now();
             let proc_len = if read_raw_dsd {

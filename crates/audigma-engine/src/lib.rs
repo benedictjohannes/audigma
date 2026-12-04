@@ -18,6 +18,7 @@ pub mod late;
 pub mod lifecycle;
 pub mod live_pipeline;
 pub mod loop_timing;
+pub mod loudness_slew;
 mod offline_feed;
 pub mod offline_pipeline;
 pub mod peak;
@@ -48,6 +49,9 @@ pub use live_pipeline::{
     ConfigState, ConfigStatus, DaemonControlHandle, DaemonOutputFormat, DaemonState,
     DaemonTelemetry, DaemonVolumeMode, DspSession, EqSelection, EqStatus, LivePipeline,
     PauseReason, StreamExitReason,
+};
+pub use loudness_slew::{
+    LoudnessBank, LoudnessControls, LoudnessSettings, LoudnessSlew, LoudnessTarget,
 };
 pub use offline_pipeline::{OFFLINE_CHANNEL_POSITIONS, OfflinePipeline, OfflineReport};
 pub use peak::{Pass1PeakResult, measure_true_peak_pass1};

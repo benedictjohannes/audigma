@@ -108,6 +108,7 @@ fn interpolated_dsd_input_tiles_are_timed() {
                     gain: GainRamp::constant(1.0),
                     drift_ppm: 0.0,
                     eq: EqControls::none(),
+                    loudness: None,
                 },
             )
             .unwrap();

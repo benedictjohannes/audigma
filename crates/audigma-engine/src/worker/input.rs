@@ -4,6 +4,7 @@
 use crate::decimator::ChannelDecimatorPool;
 use crate::gain_slew::GainRamp;
 use crate::lifecycle::FrameGain;
+use crate::loudness_slew::LoudnessControls;
 use crate::traits::{DsdDecodeConfig, EngineError};
 use audigma_dsp::CompiledEq;
 use audigma_dsp::fir::{HalfBandDecimationCascade, PolyphaseResampler};
@@ -41,6 +42,10 @@ pub struct InputTileControls<'a> {
     pub drift_ppm: f64,
     /// The parametric EQ of this block, run at the cascade input rate ahead of the DC blocker.
     pub eq: EqControls<'a>,
+    /// The loudness stage of this block (the volume-dependent bank and its preamp), run per channel
+    /// after the EQ and before the DC blocker; `None` runs no stage, bit-identical to a pipeline
+    /// without it. The same value for every channel.
+    pub loudness: Option<LoudnessControls>,
 }
 
 /// The parametric EQ of one dispatch. The chain runs per channel at the cascade input rate, after the

@@ -9,6 +9,7 @@
 //! - Tail management (`trim-to-duration` vs `preserve-tail`)
 //! - Container and transport packing (DSF, WAV, FLAC, Native DSD, DoP, Raw)
 
+use crate::loudness_slew::{LoudnessControls, LoudnessSettings, LoudnessSlew, LoudnessTarget};
 use crate::offline_feed::InputFeeder;
 use crate::peak::measure_true_peak_pass1;
 use crate::pipeline_topology::PipelineTopology;
@@ -472,6 +473,8 @@ pub struct OfflinePipeline {
     container: Option<OutputContainer>,
     /// The EQ of the configured slots, compiled once for the running rate.
     eq: Option<CompiledEq>,
+    /// Loudness compensation of the conversion (static: the user volume does not move offline).
+    loudness: Option<LoudnessSettings>,
 }
 
 impl OfflinePipeline {
@@ -572,6 +575,7 @@ impl OfflinePipeline {
             mult,
             container: None,
             eq,
+            loudness: None,
         })
     }
 
@@ -620,6 +624,34 @@ impl OfflinePipeline {
         self
     }
 
+    /// Runs the loudness stage at the EQ site, static for the whole conversion: the level offset is
+    /// the user volume ([`Self::with_user_volume_db`], applied digitally offline) minus
+    /// `settings.reference_db`, so call it in either order before `run`. The two-pass peak measurement
+    /// runs the same stage, so the calibrated gain sees its boost (and its preamp).
+    pub fn with_loudness(mut self, settings: LoudnessSettings) -> Self {
+        self.loudness = Some(settings);
+        self
+    }
+
+    /// The static controls of the loudness stage for this conversion, `None` when it is off or the
+    /// level is at or above the reference.
+    fn loudness_controls(&self) -> Option<LoudnessControls> {
+        let settings = self.loudness?;
+        let volume_db = self.plan.dsp_config.user_volume_db;
+        // The first call of the controller starts at its target: a static stage, no glide.
+        LoudnessSlew::new(self.topology.intermediate_rate).next(
+            &LoudnessTarget {
+                enabled: settings.enabled,
+                level_db: volume_db - settings.reference_db,
+                strength: settings.strength,
+                cap_db: settings.cap_db,
+                digital_volume_db: volume_db,
+            },
+            1,
+            1.0,
+        )
+    }
+
     /// Executes the prepared offline conversion pipeline from `input` to `output`.
     pub fn run<'a>(
         mut self,
@@ -632,6 +664,7 @@ impl OfflinePipeline {
         let input_rate = input.info().sample_rate;
         // Held outside `self` so the feeder can borrow it while `self` is borrowed mutably.
         let eq = self.eq.take();
+        let loudness = self.loudness_controls();
         let target_spec = self.plan.stream_spec.target;
         let is_dsd = matches!(target_spec, TargetRateSpec::Dsd { .. });
 
@@ -650,6 +683,7 @@ impl OfflinePipeline {
                     &mut self.processor,
                     self.raw_dsd,
                     eq.as_ref(),
+                    loudness,
                     &self.plan.dsp_config,
                 )?;
                 (peak_result.calibrated_gain_db, Some(peak_result.peak_dbfs))
@@ -696,7 +730,7 @@ impl OfflinePipeline {
             input.metadata().cloned(),
         )?;
 
-        let mut feeder = InputFeeder::new(&self.processor, self.raw_dsd, eq.as_ref());
+        let mut feeder = InputFeeder::new(&self.processor, self.raw_dsd, eq.as_ref(), loudness);
         let mut total_input_frames = 0u64;
 
         // Step 3: Stream Processing Loop. Decimation, the pre-modulator gain, rational

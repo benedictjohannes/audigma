@@ -83,6 +83,7 @@ fn eq_site(processor: &mut TileProcessor, pcm: &[f64], dsd: &[u8]) -> Vec<f64> {
         gain: GainRamp::constant(1.0),
         drift_ppm: 0.0,
         eq: EqControls::none(),
+        loudness: None,
     };
     let mut out = Vec::new();
     for block in dsd.chunks(processor.input_dsd_byte_capacity().max(1)) {

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::io::Cursor;
 
+use audigma_dsp::loudness::sections;
 use audigma_dsp::{CompiledEq, EqFilter, EqFilterType, EqSlot, PcmRateHz, PreampMode};
 use audigma_engine::traits::{MockAudioInput, SeekableSink};
 use audigma_engine::{
@@ -142,6 +143,7 @@ fn pass1_peak_and_gain_include_a_boosting_eq() {
         &mut processor,
         false,
         None,
+        None,
         &plan.dsp_config,
     )
     .unwrap();
@@ -150,6 +152,7 @@ fn pass1_peak_and_gain_include_a_boosting_eq() {
         &mut processor,
         false,
         Some(&chain),
+        None,
         &plan.dsp_config,
     )
     .unwrap();
@@ -259,4 +262,135 @@ fn offline_refuses_an_unknown_preset_or_a_non_stereo_token_before_any_file() {
             .eq()
             .is_none()
     );
+}
+
+/// Two-pass pass 1 runs the loudness stage pass 2 runs: the measured peak moves by the bank's response
+/// at the tone (here 60 Hz, boosted) and by the preamp (1 kHz: no boost, but the preamp attenuates).
+#[test]
+fn pass1_peak_includes_the_loudness_stage() {
+    use audigma_dsp::loudness::{LoudnessParams, preamp_db, solve};
+    use audigma_engine::{LoudnessSlew, LoudnessTarget};
+
+    let settings = two_pass_settings();
+    let plan = settings.explain_for_input_rate(RATE).unwrap();
+    let topology = PipelineTopology::resolve(RATE, plan.stream_spec.target).unwrap();
+    let mut processor = TileProcessor::new_with_input(
+        2,
+        plan.dsp_config.phase,
+        plan.dsp_config.apodization,
+        topology,
+        512,
+        None,
+        false,
+        InputDspConfig {
+            pcm_decimation_stages: topology.decimation_stages,
+            dsd: None,
+            resampling: InputResampling::None,
+        },
+        None,
+    )
+    .unwrap();
+    // Hardware-style volume (no digital attenuation): the preamp takes the whole boost.
+    let level = -35.0;
+    let controls = LoudnessSlew::new(topology.intermediate_rate)
+        .next(
+            &LoudnessTarget {
+                enabled: true,
+                level_db: level,
+                strength: 1.0,
+                cap_db: 30.0,
+                digital_volume_db: 0.0,
+            },
+            1,
+            1.0,
+        )
+        .unwrap();
+    let gains = solve(&LoudnessParams::at_level(level));
+    let preamp = preamp_db(audigma_dsp::loudness::peak_boost_db(&gains), 0.0);
+    for freq in [60.0, 1_000.0] {
+        let tone = faded_tone(freq, 0.3);
+        let mut peak = |loudness| {
+            measure_true_peak_pass1(
+                &mut input(&tone),
+                &mut processor,
+                false,
+                None,
+                loudness,
+                &plan.dsp_config,
+            )
+            .unwrap()
+        };
+        let flat = peak(None);
+        let with = peak(Some(controls));
+        let expected = realised_db(&gains, freq) + preamp;
+        let change = with.peak_dbfs - flat.peak_dbfs;
+        assert!(
+            (change - expected).abs() < 0.3,
+            "{freq} Hz: {change} dB, expected {expected}"
+        );
+        // The calibrated gain follows the measured peak (L - M - P binds when the stage raises it).
+        assert_eq!(with.calibrated_gain_db.min(0.0), with.calibrated_gain_db);
+    }
+}
+
+/// End to end: `with_loudness` and the user volume give the pipeline's static stage, and its two-pass
+/// peak includes the boost (a software volume of -35 dB absorbs the preamp, so the 120 Hz peak rises by
+/// the bank's full response).
+#[test]
+fn offline_two_pass_measures_the_loudness_stage() {
+    use audigma_dsp::loudness::{LoudnessParams, solve};
+    use audigma_engine::LoudnessSettings;
+
+    let tone = faded_tone(120.0, 0.05);
+    let run = |loudness: Option<LoudnessSettings>| {
+        let mut pipeline = OfflinePipeline::prepare(two_pass_settings(), RATE)
+            .unwrap()
+            .with_user_volume_db(-35.0);
+        if let Some(loudness) = loudness {
+            pipeline = pipeline.with_loudness(loudness);
+        }
+        let mut out = Cursor::new(Vec::new());
+        pipeline
+            .run(&mut input(&tone), Box::new(SeekableSink(&mut out)))
+            .unwrap()
+            .measured_peak_dbfs
+            .unwrap()
+    };
+    let flat = run(None);
+    let enabled = LoudnessSettings {
+        enabled: true,
+        ..LoudnessSettings::default()
+    };
+    let boosted = run(Some(enabled));
+    let gains = solve(&LoudnessParams::at_level(-35.0));
+    let expected = realised_db(&gains, 120.0);
+    assert!(expected > 5.0, "bank gain at 120 Hz {expected}");
+    assert!(
+        (boosted - flat - expected).abs() < 0.3,
+        "{} dB, expected {expected}",
+        boosted - flat
+    );
+    // Disabled, or at the reference, is the pipeline without the stage.
+    assert_eq!(
+        run(Some(LoudnessSettings {
+            enabled: false,
+            ..enabled
+        })),
+        flat
+    );
+    assert_eq!(
+        run(Some(LoudnessSettings {
+            reference_db: -35.0,
+            ..enabled
+        })),
+        flat
+    );
+}
+
+/// The realised response (matched SVF sections at the running rate) of a bank at `freq_hz`, dB.
+fn realised_db(gains: &audigma_dsp::loudness::Gains, freq_hz: f64) -> f64 {
+    sections(gains, RATE)
+        .iter()
+        .map(|s| db(s.magnitude(freq_hz, RATE)))
+        .sum()
 }

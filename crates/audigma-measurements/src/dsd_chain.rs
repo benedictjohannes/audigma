@@ -542,6 +542,7 @@ fn run(a: &Args) {
                         gain: GainRamp::constant(linear_gain),
                         drift_ppm: 0.0,
                         eq: EqControls::current(eq.as_ref()),
+                        loudness: None,
                     },
                 )
                 .unwrap();
@@ -559,6 +560,7 @@ fn run(a: &Args) {
                         gain: GainRamp::constant(linear_gain),
                         drift_ppm: 0.0,
                         eq: EqControls::current(eq.as_ref()),
+                        loudness: None,
                     },
                 )
                 .unwrap();
