@@ -626,8 +626,11 @@ impl OfflinePipeline {
 
     /// Runs the loudness stage at the EQ site, static for the whole conversion: the level offset is
     /// the user volume ([`Self::with_user_volume_db`], applied digitally offline) minus
-    /// `settings.reference_db`, so call it in either order before `run`. The two-pass peak measurement
+    /// `settings.reference`, so call it in either order before `run`. The two-pass peak measurement
     /// runs the same stage, so the calibrated gain sees its boost (and its preamp).
+    ///
+    /// A percent reference resolves on the software curve (`DEFAULT_SOFTWARE_MIN_DB`), the curve the
+    /// offline volume percent uses, since offline volume is applied digitally.
     pub fn with_loudness(mut self, settings: LoudnessSettings) -> Self {
         self.loudness = Some(settings);
         self
@@ -642,7 +645,10 @@ impl OfflinePipeline {
         LoudnessSlew::new(self.topology.intermediate_rate).next(
             &LoudnessTarget {
                 enabled: settings.enabled,
-                level_db: volume_db - settings.reference_db,
+                level_db: volume_db
+                    - settings
+                        .reference
+                        .to_db(audigma_dsp::DEFAULT_SOFTWARE_MIN_DB),
                 strength: settings.strength,
                 cap_db: settings.cap_db,
                 digital_volume_db: volume_db,

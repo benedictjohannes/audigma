@@ -117,9 +117,10 @@ pub struct LoudnessTarget {
 pub struct LoudnessSettings {
     /// The stage is on. Off glides the strength to 0 and the stage then drops out.
     pub enabled: bool,
-    /// The user volume, dB, that counts as the reference listening level (the level offset the loop
-    /// feeds the stage is the user volume minus this, in every volume mode).
-    pub reference_db: f64,
+    /// The volume that counts as the reference listening level; the level offset the stage gets is
+    /// the user volume minus this, in dB, in every volume mode. A percent resolves on the same
+    /// volume curve as the current volume (the loop's `min_db`; offline, the software curve).
+    pub reference: audigma_dsp::VolumeLevel,
     /// Strength, 0..=1.
     pub strength: f64,
     /// Cap on the target boost per frequency, dB.
@@ -127,11 +128,11 @@ pub struct LoudnessSettings {
 }
 
 impl Default for LoudnessSettings {
-    /// Off, reference 0 dB, full strength, the curve's default cap.
+    /// Off, reference 70 %, full strength, the curve's default cap.
     fn default() -> Self {
         Self {
             enabled: false,
-            reference_db: 0.0,
+            reference: audigma_dsp::VolumeLevel::Percent(70.0),
             strength: 1.0,
             cap_db: audigma_dsp::loudness::MAX_BOOST_DB,
         }

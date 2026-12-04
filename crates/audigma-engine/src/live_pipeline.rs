@@ -30,6 +30,7 @@ use crate::transport::{pack_and_write_stereo_dsd, write_output_all};
 use crate::worker::{
     InputDspConfig, InputResampling, InputTileControls, TargetDsdConfig, WorkerSetup,
 };
+use audigma_dsp::VolumeLevel;
 use audigma_dsp::config::{SampleFormat, TargetRateSpec};
 use audigma_dsp::ftz::ScopedFtzDaz;
 use audigma_dsp::rates::PcmRateHz;
@@ -272,6 +273,25 @@ pub struct EqStatus {
     pub preamp_db: Option<f64>,
 }
 
+/// Loudness compensation state of the running stage (`None` in [`DaemonTelemetry::loudness`] when the
+/// stage is off and fully dropped out).
+///
+/// The values describe the stage at the end of the most recent dispatch of the streaming loop. They
+/// are 0 (and the reference resolves on the software curve) while no stream runs.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LoudnessStatus {
+    /// The stage is switched on (`false` while it glides out).
+    pub enabled: bool,
+    /// The reference volume resolved in dB on the active volume curve.
+    pub reference_db: f64,
+    /// Current slewed level offset (user volume minus reference), dB, at most 0.
+    pub level_db: f64,
+    /// Realised peak boost of the applied bank, dB.
+    pub peak_boost_db: f64,
+    /// Preamp attenuation applied for the boost, dB, at most 0.
+    pub preamp_db: f64,
+}
+
 /// Live engine runtime telemetry snapshot.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DaemonTelemetry {
@@ -324,6 +344,9 @@ pub struct DaemonTelemetry {
     /// The EQ selection; `None` until the config owner published a status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eq: Option<EqStatus>,
+    /// The loudness stage; `None` when it is off and fully dropped out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness: Option<LoudnessStatus>,
     /// Revision of the desired settings; bumped by every change, whatever its source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
@@ -483,23 +506,126 @@ pub struct DaemonControlHandle {
 
 /// [`LoudnessSettings`] as atomics: the apply thread stores, the streaming loop loads once per tile.
 /// The fields are independent (a torn read between two stores only mixes two adjacent settings, and the
-/// stage slews toward whatever it reads).
+/// stage slews toward whatever it reads). That includes `reference` and `reference_is_percent`: a read
+/// between their two stores resolves the new number on the old unit for one tile, a level step the
+/// slew turns into a glide.
+///
+/// The `published_*` fields run the other way: the streaming loop stores once per tile
+/// ([`Self::publish`]) and `get_telemetry` reads them ([`Self::status`]).
 struct LoudnessChannel {
     enabled: AtomicBool,
-    reference_db: AtomicU64,
+    /// dB or percent, by `reference_is_percent`.
+    reference: AtomicU64,
+    reference_is_percent: AtomicBool,
     strength: AtomicU64,
     cap_db: AtomicU64,
+    /// The stage has controls (is not fully dropped out) in the last published tile.
+    published_active: AtomicBool,
+    /// The reference resolved on the active volume curve, dB (f64 bits); NaN while no run publishes.
+    published_reference_db: AtomicU64,
+    published_level_db: AtomicU64,
+    published_peak_boost_db: AtomicU64,
+    published_preamp_db: AtomicU64,
 }
 
 impl LoudnessChannel {
     fn new() -> Self {
         let d = LoudnessSettings::default();
-        Self {
+        let mut channel = Self {
             enabled: AtomicBool::new(d.enabled),
-            reference_db: AtomicU64::new(d.reference_db.to_bits()),
+            reference: AtomicU64::new(0),
+            reference_is_percent: AtomicBool::new(false),
             strength: AtomicU64::new(d.strength.to_bits()),
             cap_db: AtomicU64::new(d.cap_db.to_bits()),
+            published_active: AtomicBool::new(false),
+            published_reference_db: AtomicU64::new(0),
+            published_level_db: AtomicU64::new(0),
+            published_peak_boost_db: AtomicU64::new(0),
+            published_preamp_db: AtomicU64::new(0),
+        };
+        let (reference, is_percent) = match d.reference {
+            VolumeLevel::Db(db) => (db, false),
+            VolumeLevel::Percent(pct) => (pct, true),
+        };
+        *channel.reference.get_mut() = reference.to_bits();
+        *channel.reference_is_percent.get_mut() = is_percent;
+        channel.clear_published();
+        channel
+    }
+
+    /// Publishes the controller's state at the end of the tile the loop just dispatched: the slewed
+    /// level, the realised peak boost and the preamp the dispatch's ramp ends at. The workers apply
+    /// the bank one tile behind the controller's targets but ramp to exactly these end values within
+    /// that dispatch, so the status describes the stage at the end of the most recent dispatch.
+    /// `active` is false when the stage returned no controls (idle). No allocation.
+    fn publish(&self, active: bool, reference_db: f64, slew: &LoudnessSlew) {
+        store_f64(&self.published_reference_db, reference_db);
+        store_f64(&self.published_level_db, slew.level_db().unwrap_or(0.0));
+        store_f64(&self.published_peak_boost_db, slew.peak_boost_db());
+        store_f64(&self.published_preamp_db, slew.preamp_db());
+        self.published_active.store(active, Ordering::Release);
+    }
+
+    /// Forgets the published values (a run ended): idle, reference not yet resolved.
+    fn clear_published(&self) {
+        self.published_active.store(false, Ordering::Release);
+        store_f64(&self.published_reference_db, f64::NAN);
+        store_f64(&self.published_level_db, 0.0);
+        store_f64(&self.published_peak_boost_db, 0.0);
+        store_f64(&self.published_preamp_db, 0.0);
+    }
+
+    /// The telemetry view; `None` when the stage is off and fully dropped out. Without a running
+    /// loop the reference is resolved on the software curve (the hardware range is only known to
+    /// the loop) and the level, boost and preamp are 0.
+    fn status(&self) -> Option<LoudnessStatus> {
+        let enabled = self.enabled.load(Ordering::Acquire);
+        if !enabled && !self.published_active.load(Ordering::Acquire) {
+            return None;
         }
+        let published_reference = load_f64(&self.published_reference_db);
+        let reference_db = if published_reference.is_nan() {
+            let reference = load_f64(&self.reference);
+            if self.reference_is_percent.load(Ordering::Relaxed) {
+                VolumeLevel::Percent(reference)
+            } else {
+                VolumeLevel::Db(reference)
+            }
+            .to_db(audigma_dsp::DEFAULT_SOFTWARE_MIN_DB)
+        } else {
+            published_reference
+        };
+        Some(LoudnessStatus {
+            enabled,
+            reference_db,
+            level_db: load_f64(&self.published_level_db),
+            peak_boost_db: load_f64(&self.published_peak_boost_db),
+            preamp_db: load_f64(&self.published_preamp_db),
+        })
+    }
+}
+
+/// Clears the published loudness status when a streaming run ends, on every exit path.
+struct LoudnessRun<'a>(&'a LoudnessChannel);
+
+impl Drop for LoudnessRun<'_> {
+    fn drop(&mut self) {
+        self.0.clear_published();
+    }
+}
+
+/// The lower boundary (dB) of the volume curve the loop resolves percentages on: the DAC mixer's
+/// range in hardware mode (`-50` when the mixer reports none), the software curve otherwise
+/// (software and `none`). The current volume and the loudness reference use this one value, so a
+/// percent reference is the same perceptual position as the same percent volume.
+pub(crate) fn volume_curve_min_db(
+    mode: DaemonVolumeMode,
+    hardware_range: Option<(f64, f64)>,
+) -> f64 {
+    if mode == DaemonVolumeMode::Hardware {
+        hardware_range.map_or(-50.0, |(min, _)| min)
+    } else {
+        audigma_dsp::DEFAULT_SOFTWARE_MIN_DB
     }
 }
 
@@ -861,7 +987,12 @@ impl DaemonControlHandle {
     /// 0 before it drops out.
     pub fn set_loudness(&self, settings: LoudnessSettings) {
         let l = &self.loudness;
-        store_f64(&l.reference_db, settings.reference_db);
+        let (reference, is_percent) = match settings.reference {
+            VolumeLevel::Db(db) => (db, false),
+            VolumeLevel::Percent(pct) => (pct, true),
+        };
+        store_f64(&l.reference, reference);
+        l.reference_is_percent.store(is_percent, Ordering::Relaxed);
         store_f64(&l.strength, settings.strength);
         store_f64(&l.cap_db, settings.cap_db);
         l.enabled.store(settings.enabled, Ordering::Release);
@@ -873,7 +1004,11 @@ impl DaemonControlHandle {
         let l = &self.loudness;
         LoudnessSettings {
             enabled: l.enabled.load(Ordering::Acquire),
-            reference_db: load_f64(&l.reference_db),
+            reference: if l.reference_is_percent.load(Ordering::Relaxed) {
+                VolumeLevel::Percent(load_f64(&l.reference))
+            } else {
+                VolumeLevel::Db(load_f64(&l.reference))
+            },
             strength: load_f64(&l.strength),
             cap_db: load_f64(&l.cap_db),
         }
@@ -1048,6 +1183,7 @@ impl DaemonControlHandle {
                 ))
                 .filter(|p| !p.is_nan()),
             }),
+            loudness: self.loudness.status(),
             revision: config_status.as_ref().map(|s| s.revision),
             config_state: config_status.as_ref().map(|s| s.state),
             pending_restart: config_status.map(|s| s.pending_restart).unwrap_or_default(),
@@ -1512,6 +1648,9 @@ impl LivePipeline {
         )?;
         let mult = processor.rate_multiplier();
 
+        // The loudness status describes this run only: `_loudness_run` clears it on every exit.
+        let _loudness_run = LoudnessRun(&control.loudness);
+
         // The EQ site is live from here to every exit of this run; `eq_run` hands the return queue's
         // producer back and clears the site on drop.
         let mut eq_run = EqRun::start(
@@ -1747,32 +1886,16 @@ impl LivePipeline {
             let vol_mode = control.get_volume_mode();
             let cur_pct = control.get_volume_percent();
 
+            let volume_min_db =
+                volume_curve_min_db(vol_mode, hw_bridge.as_ref().and_then(|b| b.get_db_range()));
             let (target_db, resolved_pct) = match cur_pct {
                 Some(pct) => {
-                    let min_db = if vol_mode == DaemonVolumeMode::Hardware {
-                        hw_bridge
-                            .as_ref()
-                            .and_then(|b| b.get_db_range())
-                            .map(|(min, _)| min)
-                            .unwrap_or(-50.0)
-                    } else {
-                        audigma_dsp::DEFAULT_SOFTWARE_MIN_DB
-                    };
-                    let db = audigma_dsp::alsamixer_percentage_to_db(pct, min_db);
+                    let db = audigma_dsp::alsamixer_percentage_to_db(pct, volume_min_db);
                     (db, pct)
                 }
                 None => {
                     let db = control.get_volume();
-                    let min_db = if vol_mode == DaemonVolumeMode::Hardware {
-                        hw_bridge
-                            .as_ref()
-                            .and_then(|b| b.get_db_range())
-                            .map(|(min, _)| min)
-                            .unwrap_or(-50.0)
-                    } else {
-                        audigma_dsp::DEFAULT_SOFTWARE_MIN_DB
-                    };
-                    let pct = audigma_dsp::alsamixer_db_to_percentage(db, min_db);
+                    let pct = audigma_dsp::alsamixer_db_to_percentage(db, volume_min_db);
                     (db, pct)
                 }
             };
@@ -1985,10 +2108,11 @@ impl LivePipeline {
                 .as_mut()
                 .expect("producer taken at run start");
             let loudness_settings = control.loudness();
+            let reference_db = loudness_settings.reference.to_db(volume_min_db);
             let loudness = loudness_slew.next(
                 &LoudnessTarget {
                     enabled: loudness_settings.enabled,
-                    level_db: target_db - loudness_settings.reference_db,
+                    level_db: target_db - reference_db,
                     strength: loudness_settings.strength,
                     cap_db: loudness_settings.cap_db,
                     digital_volume_db: user_vol,
@@ -1996,6 +2120,9 @@ impl LivePipeline {
                 baseband_frames,
                 f64::from(asrc_in_rate.get()),
             );
+            control
+                .loudness
+                .publish(loudness.is_some(), reference_db, &loudness_slew);
             let controls = InputTileControls {
                 frame_gains: &frame_gains[..baseband_frames],
                 gain: gain_slew.next(

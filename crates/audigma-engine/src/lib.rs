@@ -48,7 +48,7 @@ pub use lifecycle::{
 pub use live_pipeline::{
     ConfigState, ConfigStatus, DaemonControlHandle, DaemonOutputFormat, DaemonState,
     DaemonTelemetry, DaemonVolumeMode, DspSession, EqSelection, EqStatus, LivePipeline,
-    PauseReason, StreamExitReason,
+    LoudnessStatus, PauseReason, StreamExitReason,
 };
 pub use loudness_slew::{
     LoudnessBank, LoudnessControls, LoudnessSettings, LoudnessSlew, LoudnessTarget,

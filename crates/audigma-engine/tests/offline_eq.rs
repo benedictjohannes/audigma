@@ -359,6 +359,7 @@ fn offline_two_pass_measures_the_loudness_stage() {
     let flat = run(None);
     let enabled = LoudnessSettings {
         enabled: true,
+        reference: audigma_dsp::VolumeLevel::Db(0.0),
         ..LoudnessSettings::default()
     };
     let boosted = run(Some(enabled));
@@ -380,7 +381,7 @@ fn offline_two_pass_measures_the_loudness_stage() {
     );
     assert_eq!(
         run(Some(LoudnessSettings {
-            reference_db: -35.0,
+            reference: audigma_dsp::VolumeLevel::Db(-35.0),
             ..enabled
         })),
         flat
@@ -393,4 +394,39 @@ fn realised_db(gains: &audigma_dsp::loudness::Gains, freq_hz: f64) -> f64 {
         .iter()
         .map(|s| db(s.magnitude(freq_hz, RATE)))
         .sum()
+}
+
+/// A percent reference resolves on the software curve offline: the same measurement as the dB it maps to.
+#[test]
+fn offline_percent_reference_matches_the_software_curve_db() {
+    use audigma_dsp::{DEFAULT_SOFTWARE_MIN_DB, VolumeLevel, alsamixer_percentage_to_db};
+    use audigma_engine::LoudnessSettings;
+
+    let tone = faded_tone(120.0, 0.05);
+    let run = |loudness: Option<LoudnessSettings>| {
+        let mut pipeline = OfflinePipeline::prepare(two_pass_settings(), RATE)
+            .unwrap()
+            .with_user_volume_db(-45.0);
+        if let Some(loudness) = loudness {
+            pipeline = pipeline.with_loudness(loudness);
+        }
+        let mut out = Cursor::new(Vec::new());
+        pipeline
+            .run(&mut input(&tone), Box::new(SeekableSink(&mut out)))
+            .unwrap()
+            .measured_peak_dbfs
+            .unwrap()
+    };
+    let with = |reference| {
+        run(Some(LoudnessSettings {
+            enabled: true,
+            reference,
+            ..LoudnessSettings::default()
+        }))
+    };
+    let db = alsamixer_percentage_to_db(70.0, DEFAULT_SOFTWARE_MIN_DB);
+    assert!(db > -45.0, "reference {db} dB must sit above the volume");
+    let percent = with(VolumeLevel::Percent(70.0));
+    assert_eq!(percent, with(VolumeLevel::Db(db)));
+    assert!(percent > run(None) + 0.5, "the stage boosts: {percent}");
 }
