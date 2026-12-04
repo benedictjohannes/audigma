@@ -4,6 +4,7 @@
 //! Zero OS, file, or network I/O dependencies.
 
 pub mod config;
+pub mod crossfeed;
 pub mod dc_blocker;
 pub mod defaults;
 pub mod eq;
@@ -28,6 +29,11 @@ pub use tables::{
 pub use config::{
     Apodization, AppliedApodization, DitherType, DspConfiguration, FilterPhase, ModulatorNtf,
     OverloadPolicy, SampleFormat, StreamSpec, TargetFormat, TargetRateSpec,
+};
+pub use crossfeed::{
+    CROSSFEED_CUTOFF_MAX_HZ, CROSSFEED_CUTOFF_MIN_HZ, CROSSFEED_FEED_MAX_DB, CROSSFEED_FEED_MIN_DB,
+    CROSSFEED_MIN_RATE_HZ, Complex, Crossfeed, CrossfeedParams, CrossfeedProblem,
+    CrossfeedResponse, CrossfeedState, CrossfeedVariant, OnePoleSection, OnePoleState,
 };
 pub use dc_blocker::{DC_BLOCKER_CORNER_HZ, DcBlocker};
 pub use defaults::{
