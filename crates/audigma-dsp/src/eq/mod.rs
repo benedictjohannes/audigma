@@ -236,6 +236,20 @@ impl EqFilter {
     }
 }
 
+/// The realised section of `filter` at `rate` without the EQ's parameter limits (`validate` is skipped): for
+/// stages with their own limits (loudness). The caller guarantees finite, positive F and Q and a finite gain.
+///
+/// # Panics
+/// If `rate` is below [`EQ_MIN_RATE_HZ`].
+pub(crate) fn section_unchecked(filter: &EqFilter, rate: PcmRateHz) -> SvfSection {
+    assert!(
+        rate.get() >= EQ_MIN_RATE_HZ,
+        "EQ running rate {} Hz is below {EQ_MIN_RATE_HZ} Hz",
+        rate.get()
+    );
+    design::design(filter, rate)
+}
+
 /// Analog prototype magnitude of a filter list at one channel position: the product of the prototypes of
 /// the filters that apply to `position`. For a plot of primary + overlay, multiply the two results
 /// (or pass the concatenated list). Filters are not validated here.

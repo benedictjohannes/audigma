@@ -9,6 +9,7 @@ pub mod defaults;
 pub mod eq;
 pub mod fir;
 pub mod ftz;
+pub mod loudness;
 pub mod modulator;
 pub mod quantizer;
 pub mod rates;
