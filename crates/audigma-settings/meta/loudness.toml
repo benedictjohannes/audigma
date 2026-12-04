@@ -10,6 +10,8 @@ Quiet playback sounds thinner than loud playback because the ear is less sensiti
 The compensation follows the volume you set, so it depends on where the volume is relative to `reference_volume`. With `volume_control = "none"` the stored volume still drives the compensation, even though audigma does not change the signal level itself.
 
 Every change here takes effect while playing: the compensation glides to the new setting within a fraction of a second, without a gap.
+
+On a running daemon, `audigma set loudness on|off`, `audigma set loudness-reference current|VOLUME` and the tray's *Loudness* submenu change `enabled` and `reference_volume` without editing the file; `audigma config save` writes the change.
 """
 
 [[field]]

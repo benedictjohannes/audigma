@@ -972,6 +972,22 @@ impl LoudnessConfig {
     }
 }
 
+impl Settings {
+    /// Switches `[loudness] enabled`, creating the section when absent. Nothing is validated
+    /// here: the caller validates the whole document (`audigma set loudness`, the tray).
+    pub fn set_loudness_enabled(&mut self, enabled: bool) {
+        self.loudness.get_or_insert_with(Default::default).enabled = enabled;
+    }
+
+    /// Sets `[loudness] reference_volume` as given, creating the section when absent. The
+    /// range is checked by the caller's validation of the whole document.
+    pub fn set_loudness_reference(&mut self, reference: VolumeLevel) {
+        self.loudness
+            .get_or_insert_with(Default::default)
+            .reference_volume = ReferenceVolume(reference);
+    }
+}
+
 /// `[loudness]` with every default applied (see [`Settings::loudness`]).
 ///
 /// `reference` stays a [`VolumeLevel`]: a percent resolves to dB only against the active volume
