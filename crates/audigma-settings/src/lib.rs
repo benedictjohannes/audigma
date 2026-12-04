@@ -2,9 +2,9 @@
 //! pipeline resolution, and architectural invariant validation (`Design.md §6`).
 
 use audigma_dsp::{
-    Apodization, DitherType, DsdMultiplier, DspConfiguration, FilterPhase, ModulatorNtf,
-    OverloadPolicy, PcmRateHz, RateFamily, SampleFormat, StreamSpec, TargetFormat, TargetRateSpec,
-    VolumeLevel,
+    Apodization, CrossfeedParams, CrossfeedProblem, CrossfeedVariant, DitherType, DsdMultiplier,
+    DspConfiguration, FilterPhase, ModulatorNtf, OverloadPolicy, PcmRateHz, RateFamily,
+    SampleFormat, StreamSpec, TargetFormat, TargetRateSpec, VolumeLevel,
 };
 use audigma_format::{DopContainerFormat, DsfPadMode};
 use serde::{Deserialize, Serialize};
@@ -972,6 +972,60 @@ impl LoudnessConfig {
     }
 }
 
+/// `[crossfeed]` section: stereo crossfeed for headphones (`audigma_dsp::crossfeed`).
+///
+/// `cutoff_hz` and `feed_db` stay optional so that an absent key means the *variant's* default
+/// ([`CrossfeedVariant::default_cutoff_hz`], [`CrossfeedVariant::default_feed_db`]): switching
+/// `variant` then moves the unset values with it, and the defaults live in one place (the DSP
+/// crate). The ranges are the DSP crate's too (`CrossfeedParams::validate`). The keys and their
+/// semantics are specified in `docs/processing/Crossfeed.md` §3 and §8 and `Design.md §6`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrossfeedConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_crossfeed_variant")]
+    pub variant: CrossfeedVariant,
+    /// Cutoff of the cross path, Hz; absent: the variant's default.
+    pub cutoff_hz: Option<f64>,
+    /// Feed level, dB; absent: the variant's default.
+    pub feed_db: Option<f64>,
+}
+
+const fn default_crossfeed_variant() -> CrossfeedVariant {
+    CrossfeedVariant::Bauer
+}
+
+impl Default for CrossfeedConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            variant: default_crossfeed_variant(),
+            cutoff_hz: None,
+            feed_db: None,
+        }
+    }
+}
+
+impl CrossfeedConfig {
+    /// The parameters with the variant's defaults filled in, whether or not the stage is enabled.
+    pub fn params(&self) -> CrossfeedParams {
+        CrossfeedParams::new(self.variant, self.cutoff_hz, self.feed_db)
+    }
+
+    /// Range checks with key paths, using the DSP crate's message.
+    fn validate(&self) -> Result<(), SettingsError> {
+        self.params().validate().map_err(|problem| {
+            let key = match problem {
+                CrossfeedProblem::CutoffOutOfRange(_) => "crossfeed.cutoff_hz",
+                CrossfeedProblem::FeedOutOfRange(_) => "crossfeed.feed_db",
+            };
+            SettingsError::invalid(key, problem.to_string())
+        })
+    }
+}
+
 impl Settings {
     /// Switches `[loudness] enabled`, creating the section when absent. Nothing is validated
     /// here: the caller validates the whole document (`audigma set loudness`, the tray).
@@ -985,6 +1039,17 @@ impl Settings {
         self.loudness
             .get_or_insert_with(Default::default)
             .reference_volume = ReferenceVolume(reference);
+    }
+
+    /// Switches `[crossfeed] enabled`, and sets `variant` when one is given, creating the
+    /// section when absent. `cutoff_hz` and `feed_db` stay as they are. Nothing is validated
+    /// here: the caller validates the whole document (`audigma set crossfeed`, the tray).
+    pub fn set_crossfeed(&mut self, enabled: bool, variant: Option<CrossfeedVariant>) {
+        let c = self.crossfeed.get_or_insert_with(Default::default);
+        c.enabled = enabled;
+        if let Some(variant) = variant {
+            c.variant = variant;
+        }
     }
 }
 
@@ -1338,6 +1403,7 @@ pub struct Settings {
     pub target: Option<TargetConfig>,
     pub gain: Option<GainConfig>,
     pub loudness: Option<LoudnessConfig>,
+    pub crossfeed: Option<CrossfeedConfig>,
     pub eq: Option<EqConfig>,
     pub resampler: Option<ResamplerConfig>,
     pub offline: Option<OfflineConfig>,
@@ -1442,6 +1508,7 @@ impl Settings {
                 }),
                 logging: None,
                 loudness: None,
+                crossfeed: None,
                 eq: None,
                 runtime: None,
             },
@@ -1505,6 +1572,7 @@ impl Settings {
                 }),
                 logging: None,
                 loudness: None,
+                crossfeed: None,
                 eq: None,
                 runtime: None,
             },
@@ -1568,6 +1636,7 @@ impl Settings {
                 }),
                 logging: None,
                 loudness: None,
+                crossfeed: None,
                 eq: None,
                 runtime: None,
             },
@@ -1627,6 +1696,7 @@ impl Settings {
                 offline: None,
                 logging: None,
                 loudness: None,
+                crossfeed: None,
                 eq: None,
                 runtime: None,
             },
@@ -1663,6 +1733,19 @@ impl Settings {
 
         if let Some(loudness) = &self.loudness {
             loudness.validate()?;
+        }
+
+        if let Some(crossfeed) = &self.crossfeed {
+            crossfeed.validate()?;
+            if crossfeed.enabled && self.input_channels() != 2 {
+                return Err(SettingsError::invalid(
+                    "crossfeed.enabled",
+                    format!(
+                        "crossfeed needs stereo input; [input] channels is {}",
+                        self.input_channels()
+                    ),
+                ));
+            }
         }
 
         if let Some(resampler) = &self.resampler
@@ -1902,6 +1985,15 @@ impl Settings {
                 .max_boost_db
                 .unwrap_or(audigma_dsp::loudness::MAX_BOOST_DB),
         }
+    }
+
+    /// The crossfeed parameters when `[crossfeed] enabled`, every unset value at its variant's
+    /// default (`CrossfeedParams::new`); `None` while off.
+    pub fn crossfeed(&self) -> Option<CrossfeedParams> {
+        self.crossfeed
+            .as_ref()
+            .filter(|c| c.enabled)
+            .map(CrossfeedConfig::params)
     }
 
     /// Returns the configured maximum intermediate PCM rate for DSD decimation, if set.
@@ -3657,5 +3749,81 @@ phase = "minimum"
                 assert_eq!(&l[k], v, "{k}");
             }
         }
+    }
+
+    fn crossfeed_settings(body: &str, input: &str) -> Result<Settings, SettingsError> {
+        Settings::from_toml_str(&format!(
+            "schema_version = 1\n[input]\n{input}\n[target]\nformat = \"pcm\"\npcm_rate_hz = 96000\n[crossfeed]\n{body}\n"
+        ))
+    }
+
+    #[test]
+    fn crossfeed_defaults_follow_the_variant() {
+        let no_section = Settings::from_toml_str(
+            "schema_version = 1\n[target]\nformat = \"pcm\"\npcm_rate_hz = 96000\n",
+        )
+        .unwrap();
+        assert_eq!(no_section.crossfeed(), None);
+        assert_eq!(
+            crossfeed_settings("", "").unwrap().crossfeed(),
+            None,
+            "enabled defaults to false"
+        );
+        let ok = |body: &str| crossfeed_settings(body, "").unwrap().crossfeed().unwrap();
+        assert_eq!(ok("enabled = true"), CrossfeedParams::BAUER_DEFAULT);
+        assert_eq!(
+            ok("enabled = true\nvariant = \"meier\""),
+            CrossfeedParams::new(CrossfeedVariant::Meier, None, None)
+        );
+        assert_eq!(
+            ok("enabled = true\nvariant = \"meier\"\ncutoff_hz = 500\nfeed_db = 6"),
+            CrossfeedParams::meier(500.0, 6.0)
+        );
+    }
+
+    #[test]
+    fn crossfeed_rejects_out_of_range_values_naming_the_key() {
+        for (body, key) in [
+            ("cutoff_hz = 299", "crossfeed.cutoff_hz"),
+            ("cutoff_hz = 2001", "crossfeed.cutoff_hz"),
+            ("cutoff_hz = nan", "crossfeed.cutoff_hz"),
+            ("feed_db = 0.5", "crossfeed.feed_db"),
+            ("feed_db = 15.5", "crossfeed.feed_db"),
+            ("feed_db = inf", "crossfeed.feed_db"),
+        ] {
+            let e = crossfeed_settings(body, "").unwrap_err();
+            assert_eq!(e.path(), Some(key), "{body}");
+        }
+        // The range is checked even while the stage is off, like every other section.
+        assert!(crossfeed_settings("enabled = false\nfeed_db = 99", "").is_err());
+        assert!(crossfeed_settings("variant = \"other\"", "").is_err());
+        assert!(crossfeed_settings("cutoff_hz = 300\nfeed_db = 15", "").is_ok());
+        assert!(crossfeed_settings("cutoff_hz = 2000\nfeed_db = 1", "").is_ok());
+    }
+
+    #[test]
+    fn crossfeed_needs_stereo_input() {
+        for channels in [1, 4, 6] {
+            let e = crossfeed_settings("enabled = true", &format!("channels = {channels}"))
+                .unwrap_err();
+            assert_eq!(e.path(), Some("crossfeed.enabled"), "{channels}");
+            assert!(e.to_string().contains("stereo"), "{e}");
+            // Off, it does not care about the channel count.
+            assert!(
+                crossfeed_settings("enabled = false", &format!("channels = {channels}")).is_ok()
+            );
+        }
+        assert!(crossfeed_settings("enabled = true", "channels = 2").is_ok());
+    }
+
+    #[test]
+    fn crossfeed_setter_keeps_the_overrides() {
+        let mut s = crossfeed_settings("cutoff_hz = 500\nfeed_db = 6", "").unwrap();
+        s.set_crossfeed(true, Some(CrossfeedVariant::Meier));
+        assert_eq!(s.crossfeed(), Some(CrossfeedParams::meier(500.0, 6.0)));
+        s.set_crossfeed(false, None);
+        assert_eq!(s.crossfeed(), None);
+        s.set_crossfeed(true, None);
+        assert_eq!(s.crossfeed(), Some(CrossfeedParams::meier(500.0, 6.0)));
     }
 }

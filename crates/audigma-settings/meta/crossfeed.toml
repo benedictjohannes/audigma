@@ -1,0 +1,67 @@
+# Configurator metadata for the [crossfeed] section. Shape: see `Field` in src/meta/mod.rs.
+# `key` is relative to the section; the file name gives the section.
+
+[section]
+title = "Crossfeed"
+summary = "Stereo crossfeed for headphones: lets a little of each channel reach the other ear."
+description = """
+On speakers each ear hears both channels, with the far one arriving later and duller. On headphones each ear hears only its own channel, which can sound unnaturally wide and make hard-panned recordings tiring. Crossfeed mixes a low-passed, attenuated copy of each channel into the opposite one to bring the image closer to a speaker's.
+
+It needs a stereo input: with `[input] channels` other than 2 the setting is refused while it is enabled.
+
+Every change here takes effect while playing: the stage glides to the new setting within a fraction of a second, without a gap. `audigma set crossfeed off|on|bauer|meier` and the tray switch it the same way.
+"""
+
+[[field]]
+key = "enabled"
+apply = "live"
+summary = "Apply crossfeed."
+description = """
+With it off there is no crossfeed stage at all, and the output is bit-identical to a configuration without this section.
+"""
+default = false
+
+[[field]]
+key = "variant"
+apply = "live"
+summary = "Which published crossfeed to use."
+description = """
+The variant also decides the defaults of `cutoff_hz` and `feed_db` while you leave them unset.
+"""
+default = "bauer"
+
+[[field.options]]
+key = "bauer"
+label = "Bauer"
+summary = "Bauer / Linkwitz (libbs2b): low-passed cross path, shelved direct path."
+description = "The classic headphone crossfeed of Linkwitz and Bauer, as in libbs2b. The cross path is low-passed and the direct path is a high shelf, each with its own pole."
+
+[[field.options]]
+key = "meier"
+label = "Meier"
+summary = "Jan Meier's natural crossfeed: the direct path is the complement of the cross path."
+description = "Jan Meier's network, where the direct path is one minus the cross path and both share one pole. Its defaults feed less of the opposite channel than Bauer's."
+
+[[field]]
+key = "cutoff_hz"
+apply = "live"
+summary = "Cutoff of the cross path (Hz)."
+description = """
+The frequency below which the opposite channel is mixed in. Lower values confine the crossfeed to the bass; higher values reach further into the midrange.
+
+Absent, the variant's default applies.
+"""
+default_text = "700 (Bauer), 650 (Meier)"
+range = [300.0, 2000.0]
+
+[[field]]
+key = "feed_db"
+apply = "live"
+summary = "Feed level (dB)."
+description = """
+How far below the direct signal the crossfed signal sits at low frequencies. A larger value is a weaker crossfeed; a smaller value mixes in more of the opposite channel.
+
+Absent, the variant's default applies.
+"""
+default_text = "4.5 (Bauer), 10 (Meier)"
+range = [1.0, 15.0]

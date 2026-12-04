@@ -213,6 +213,8 @@ fn resolved(s: &Settings, path: &str) -> Option<Value> {
         "logging.rt_report_interval_ms" => json!(s.logging.as_ref()?.rt_report_interval_ms()),
         "eq.enabled" => json!(s.eq_config().enabled()),
         "loudness.enabled" => json!(s.loudness().enabled),
+        "crossfeed.enabled" => json!(s.crossfeed.clone().unwrap_or_default().enabled),
+        "crossfeed.variant" => to(&s.crossfeed.clone().unwrap_or_default().variant),
         "target.sample_format" => {
             let plan = s.explain_for_input_rate(crate::PcmRateHz::PCM_44100).ok()?;
             match plan.stream_spec.target {
@@ -359,4 +361,49 @@ fn every_exempt_default_is_a_real_catalog_default() {
             "`{path}` has no plain default to exempt"
         );
     }
+}
+
+/// The crossfeed metadata states the ranges and the per-variant defaults as literals; they must
+/// equal the DSP crate's constants, which are the source of truth.
+#[test]
+fn crossfeed_metadata_matches_the_dsp_constants() {
+    use audigma_dsp::{
+        CROSSFEED_CUTOFF_MAX_HZ, CROSSFEED_CUTOFF_MIN_HZ, CROSSFEED_FEED_MAX_DB,
+        CROSSFEED_FEED_MIN_DB, CrossfeedVariant,
+    };
+    let c = catalog();
+    let cutoff = c.field("crossfeed.cutoff_hz").unwrap();
+    let feed = c.field("crossfeed.feed_db").unwrap();
+    assert_eq!(
+        cutoff.range,
+        Some([CROSSFEED_CUTOFF_MIN_HZ, CROSSFEED_CUTOFF_MAX_HZ])
+    );
+    assert_eq!(
+        feed.range,
+        Some([CROSSFEED_FEED_MIN_DB, CROSSFEED_FEED_MAX_DB])
+    );
+    let bauer = CrossfeedVariant::Bauer;
+    let meier = CrossfeedVariant::Meier;
+    assert_eq!(
+        cutoff.default_text.as_deref(),
+        Some(
+            format!(
+                "{} (Bauer), {} (Meier)",
+                bauer.default_cutoff_hz(),
+                meier.default_cutoff_hz()
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(
+        feed.default_text.as_deref(),
+        Some(
+            format!(
+                "{} (Bauer), {} (Meier)",
+                bauer.default_feed_db(),
+                meier.default_feed_db()
+            )
+            .as_str()
+        )
+    );
 }

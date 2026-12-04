@@ -5,57 +5,40 @@
 //! ear around the head. This module is the design maths of that mix: parameters to realised sections, the
 //! response of both paths, the auto-preamp and a glide between two designs. It has no I/O and no allocation
 //! on the per-update path, so a daemon and an embedder that drives the converter itself use the same functions.
+//! The transfer functions of both variants, the parameters and their ranges, the preamp values and the fidelity
+//! figures are specified in `docs/processing/Crossfeed.md` §2–§5; this documentation holds the reasoning.
 //!
 //! # Structure
 //!
-//! The stage is the symmetric 2x2 matrix
-//!
-//! $$\begin{pmatrix} L' \\ R' \end{pmatrix} = \begin{pmatrix} H_d & H_c \\ H_c & H_d \end{pmatrix}
-//! \begin{pmatrix} L \\ R \end{pmatrix}$$
-//!
-//! with $H_d$ the direct path and $H_c$ the cross path. Both paths are first order:
-//!
-//! $$H(s) = \frac{h_\infty\, s/\omega_p + h_0}{1 + s/\omega_p}$$
-//!
-//! the cross path a low-pass ($h_\infty = 0$), the direct path a shelf that rises from $h_0 < 1$ to $h_\infty = 1$
-//! (it gives back the low-frequency level the cross path took from it). [`CrossfeedVariant`] chooses how the two
-//! $(h_0, \omega_p)$ pairs follow from the cutoff and the feed level.
+//! The stage is the symmetric 2x2 matrix $\begin{pmatrix} H_d & H_c \\ H_c & H_d \end{pmatrix}$ with $H_d$ the
+//! direct path and $H_c$ the cross path, both first order: the cross path a low-pass, the direct path a shelf
+//! that rises from $h_0 < 1$ to 1 (it gives back the low-frequency level the cross path took from it).
+//! [`CrossfeedVariant`] chooses how the two $(h_0, \omega_p)$ pairs follow from the cutoff and the feed level
+//! (`docs/processing/Crossfeed.md` §2). Both variants define the feed level alike, as the direct-to-cross level
+//! ratio at low frequencies, so a value means the same thing whichever variant is selected.
 //!
 //! # Variants
 //!
-//! Both variants take a cutoff $f_c$ (the cross path's pole) and a feed level $F$ in dB, defined alike: the
-//! direct-to-cross level ratio at low frequencies, $F = 20 \log_{10}(H_d(0)/H_c(0))$.
-//!
-//! - [`CrossfeedVariant::Bauer`]: the filter of libbs2b (Boris Mikhaylov's "Bauer stereophonic-to-binaural"), which
-//!   models Siegfried Linkwitz's 1971 headphone circuit (a refinement of Benjamin Bauer's 1961 inductor network;
-//!   Chu Moy's 1998 revision). With $F$ in dB, $G_\text{lo}$ and $G_\text{hi}$ in the linear domain:
-//!   $$GB_\text{lo} = -\tfrac56 F - 3,\quad GB_\text{hi} = \tfrac16 F - 3,\quad G_\text{lo} = 10^{GB_\text{lo}/20},
-//!   \quad G_\text{hi} = 1 - 10^{GB_\text{hi}/20},$$
-//!   the cross path is $G_\text{lo} / (1 + s/\omega_c)$ and the direct path
-//!   $((1 - G_\text{hi}) + s/\omega_h) / (1 + s/\omega_h)$ with
-//!   $f_h = f_c\, 2^{(GB_\text{lo} - 20 \log_{10} G_\text{hi}) / 12}$. libbs2b also scales both paths by
-//!   $1 / (1 - G_\text{hi} + G_\text{lo})$ "against overloading"; here that scale is not part of the shape (it is
-//!   the auto-preamp's job below, which finds the same value because the Bauer peak is at DC).
-//! - [`CrossfeedVariant::Meier`]: Jan Meier's "natural crossfeed" network (Meier Audio Corda; HeadWize 1999):
-//!   $H_c = a / (1 + s/\omega_c)$ and $H_d = 1 - H_c$ with $a = 1 / (1 + 10^{F/20})$. The network is a resistive
-//!   bridge, so $H_d + H_c = 1$ at every frequency, in magnitude and phase: a mono signal passes unchanged and
-//!   there is no comb filtering, which is the design's point. Its component values (1 kΩ, 470 nF, 2.2 kΩ) are
-//!   $f_c$ = 650 Hz and $F$ = 10.1 dB. This is *not* libbs2b's "Jan Meier" preset (650 Hz / 9.5 dB of the Bauer
-//!   structure above), which only borrows the numbers.
+//! - [`CrossfeedVariant::Bauer`] is the filter of libbs2b. It does not apply libbs2b's own
+//!   $1 / (1 - G_\text{hi} + G_\text{lo})$ scale as part of the shape: the auto-preamp below supplies it, and
+//!   finds the same value because the Bauer peak is at DC (`docs/processing/Crossfeed.md` §2.1).
+//! - [`CrossfeedVariant::Meier`] is Meier's network, a resistive bridge with $H_d = 1 - H_c$. That identity is
+//!   what the design protects: a mono signal passes unchanged and there is no comb filtering. It is *not*
+//!   libbs2b's "Jan Meier" preset, which is the Bauer structure at Meier's numbers
+//!   ([`CrossfeedParams::JAN_MEIER_BS2B`]; `docs/processing/Crossfeed.md` §2.2).
 //!
 //! # Fidelity target
 //!
 //! As the equalizer (`crate::eq`) each realised path reproduces its *analog prototype's* magnitude at every
-//! running rate, so the same setting sounds the same on a 44.1 kHz and a 352.8 kHz stream. The first-order
-//! counterpart of the equalizer's matched design:
+//! running rate, so the same setting sounds the same on a 44.1 kHz and a 352.8 kHz stream
+//! (`docs/processing/Crossfeed.md` §4 has the tested errors). The first-order counterpart of the equalizer's
+//! matched design:
 //! - the **pole** is the analog pole mapped by $z = e^{sT}$ (exact position);
 //! - the **zero** is chosen so the gain at DC and the magnitude at Nyquist equal the prototype's (the endpoint
-//!   matching of Vicanek's matched filters, for one pole; see [`OnePoleSection`]). The error against the
-//!   prototype is then below 0.03 dB for $f \le$ 2 kHz at 44.1 kHz and smaller at higher rates, and at most
-//!   1 dB near Nyquist in the cross path's stopband (more than 35 dB down);
+//!   matching of Vicanek's matched filters, for one pole; see [`OnePoleSection`]);
 //! - for [`CrossfeedVariant::Meier`] the direct path's Nyquist magnitude is $1 - |H_c(\text{Nyq})|$, so the
-//!   realised $H_d + H_c = 1$ exactly (not only in magnitude). Against the prototype's $|H_d|$ this costs under
-//!   0.01 dB at 352.8 kHz and 0.11 dB at 44.1 kHz at the 2 kHz, 15 dB extreme.
+//!   realised $H_d + H_c = 1$ exactly (not only in magnitude), at the cost of a small deviation from the
+//!   prototype's $|H_d|$.
 //!
 //! # Headroom
 //!
@@ -64,22 +47,24 @@
 //! ([`Crossfeed::preamp_db`]). $|H_d| + |H_c|$ is the exact worst case over two sinusoids each at full scale
 //! with any inter-channel phase (the sup-norm of the matrix row). The 2-norm of the matrix,
 //! $\max_f \max(|H_d + H_c|, |H_d - H_c|)$ (mid/side gains, the matrix is circulant), is smaller whenever $H_d$ and
-//! $H_c$ are not in phase; it bounds the energy, not the peak. For [`CrossfeedVariant::Bauer`] both are the DC
-//! gain $1 - G_\text{hi} + G_\text{lo}$ and agree; for [`CrossfeedVariant::Meier`] the 2-norm is exactly 1 and the
-//! sup-norm peaks near 1 kHz (0.56 dB at 650 Hz / 10 dB).
+//! $H_c$ are not in phase; it bounds the energy, not the peak, so a preamp from it would leave full-scale
+//! sinusoids above 0 dB. For [`CrossfeedVariant::Bauer`] both norms are the DC gain and agree; for
+//! [`CrossfeedVariant::Meier`] the 2-norm is exactly 1 and the sup-norm is not (`docs/processing/Crossfeed.md`
+//! §5).
 //!
 //! # Gliding
 //!
 //! Every variant is the same pair of one-pole sections, so [`Crossfeed::lerp`] blends two [`Crossfeed::shape`]s
 //! (poles and mixing coefficients, before any preamp) and every intermediate is a stable, valid design, whatever
 //! changed: cutoff, feed level or variant. A caller steps it once per sub-block over the glide and applies
-//! [`Crossfeed::auto_preamp`] to each blend, so the preamp follows the exact peak of that intermediate (a blend is
-//! not the response of a blended parameter set; blending the endpoints' preamps instead would leave the peak up to
-//! 0.1 dB high across the extreme corners of the parameter range). The cost per update is one peak search, a few
-//! microseconds and no allocation ([`Crossfeed::peak_gain_db`]).
+//! [`Crossfeed::auto_preamp`] to each blend, so the preamp follows the exact peak of that intermediate: a blend
+//! is not the response of a blended parameter set, and blending the endpoints' preamps instead would leave the
+//! peak high across the extreme corners of the parameter range. The cost per update is one peak search and no
+//! allocation ([`Crossfeed::peak_gain_db`]; `docs/processing/Crossfeed.md` §6 and §10).
 
 use std::f64::consts::PI;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::eq::EQ_MIN_RATE_HZ;
@@ -97,7 +82,9 @@ pub const CROSSFEED_FEED_MAX_DB: f64 = 15.0;
 pub const CROSSFEED_MIN_RATE_HZ: u32 = EQ_MIN_RATE_HZ;
 
 /// Which published crossfeed the parameters describe (see the module documentation).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CrossfeedVariant {
     /// libbs2b / Linkwitz: low-pass cross path, high-shelf direct path, independent poles.
     Bauer,

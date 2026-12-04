@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::CrossfeedConfig;
 use crate::{
     DEFAULT_MAX_CLOCK_DRIFT_PPM, DsdInputConfig, EqConfig, GainConfig, InputConfig, LoggingConfig,
     LoudnessConfig, OfflineConfig, OutputConfig, ResamplerConfig, RuntimeConfig, Settings,
@@ -63,6 +64,7 @@ impl Settings {
             target: None,
             gain: None,
             loudness: None,
+            crossfeed: None,
             eq: None,
             resampler: None,
             offline: None,
@@ -223,6 +225,7 @@ fn walk(o: &Settings, n: &Settings, w: &mut Walk) {
         target: _,
         gain: _,
         loudness: _,
+        crossfeed: _,
         eq: _,
         resampler: _,
         offline: _,
@@ -233,6 +236,7 @@ fn walk(o: &Settings, n: &Settings, w: &mut Walk) {
     let (gain_d, resampler_d) = (GainConfig::default(), ResamplerConfig::default());
     let (offline_d, logging_d) = (OfflineConfig::default(), LoggingConfig::default());
     let (runtime_d, loudness_d) = (RuntimeConfig::default(), LoudnessConfig::default());
+    let crossfeed_d = CrossfeedConfig::default();
     input(
         o.input.as_ref().unwrap_or(&input_d),
         n.input.as_ref().unwrap_or(&input_d),
@@ -252,6 +256,11 @@ fn walk(o: &Settings, n: &Settings, w: &mut Walk) {
     loudness(
         o.loudness.as_ref().unwrap_or(&loudness_d),
         n.loudness.as_ref().unwrap_or(&loudness_d),
+        w,
+    );
+    crossfeed(
+        o.crossfeed.as_ref().unwrap_or(&crossfeed_d),
+        n.crossfeed.as_ref().unwrap_or(&crossfeed_d),
         w,
     );
     eq(o.eq_config(), n.eq_config(), w);
@@ -539,6 +548,23 @@ fn loudness(o: &LoudnessConfig, n: &LoudnessConfig, w: &mut Walk) {
     );
 }
 
+/// Every `[crossfeed]` key is published to the running pipeline, which glides to the new
+/// parameters. `cutoff_hz` and `feed_db` compare as written: an absent key follows the variant,
+/// so resolved values would report a change of the variant twice.
+fn crossfeed(o: &CrossfeedConfig, n: &CrossfeedConfig, w: &mut Walk) {
+    use ApplyTier::*;
+    let CrossfeedConfig {
+        enabled: _,
+        variant: _,
+        cutoff_hz: _,
+        feed_db: _,
+    } = o;
+    w.key("crossfeed.enabled", Live, o.enabled, n.enabled);
+    w.key("crossfeed.variant", Live, o.variant, n.variant);
+    w.key("crossfeed.cutoff_hz", Live, o.cutoff_hz, n.cutoff_hz);
+    w.key("crossfeed.feed_db", Live, o.feed_db, n.feed_db);
+}
+
 /// Every `[eq]` key is published to the running pipeline, which crossfades to the new chain.
 /// The slots compare by the preset they select, so `"off"` and a missing key are no change.
 fn eq(o: &EqConfig, n: &EqConfig, w: &mut Walk) {
@@ -744,6 +770,19 @@ dsd_rate = "dsd256"
         let cases: &[(&str, &[(&str, ApplyTier)])] = &[
             ("[gain]\npreamp_db = -3.0", &[("gain.preamp_db", Live)]),
             ("[loudness]\nenabled = true", &[("loudness.enabled", Live)]),
+            (
+                "[crossfeed]\nenabled = true",
+                &[("crossfeed.enabled", Live)],
+            ),
+            (
+                "[crossfeed]\nvariant = \"meier\"",
+                &[("crossfeed.variant", Live)],
+            ),
+            (
+                "[crossfeed]\ncutoff_hz = 500",
+                &[("crossfeed.cutoff_hz", Live)],
+            ),
+            ("[crossfeed]\nfeed_db = 6", &[("crossfeed.feed_db", Live)]),
             (
                 "[loudness]\nreference_volume = -18",
                 &[("loudness.reference_volume", Live)],
