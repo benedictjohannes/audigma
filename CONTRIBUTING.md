@@ -59,6 +59,12 @@ If you touch filter design, resampling math, CRFB modulators, dithering, or bit-
    uv run tools/design/design_graphic.py export
    cargo fmt
    ```
+   The loudness-compensation bank (five peaking sections, the ISO 226:2023 parameters and the default cap) in `crates/audigma-dsp/src/loudness/tables.rs` is generated the same way, from the committed `tools/design/loudness_design.json`; unit tests in `loudness/tests.rs` fail when the two disagree, and check the golden vectors and the reported accuracy against the JSON. `solve` re-designs the bank (about 2 minutes on 16 cores) and rewrites the JSON, `export` regenerates the Rust:
+   ```bash
+   uv run tools/design/design_loudness.py solve
+   uv run tools/design/design_loudness.py export
+   cargo fmt
+   ```
 
 ### Track B: Runtime, IO, & Lifecycle (`audigma-engine`, `audigma-io`, `audigma-cli`)
 If you modify the feed loop, worker pool, device lifecycle, buffering, or rate switching:
