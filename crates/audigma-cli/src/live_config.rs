@@ -219,7 +219,8 @@ impl DaemonConfig {
     }
 
     /// Publishes the live-tier values of `settings` to the running pipeline: the configured
-    /// gains (the streaming loop slews to them), the log level and the EQ.
+    /// gains (the streaming loop slews to them), the loudness compensation, the log level and
+    /// the EQ.
     ///
     /// The EQ is compiled here, off the real-time thread, for the running rate, only when its source
     /// (the `[eq]` section and the channel positions) differs from the last published one, so a
@@ -235,6 +236,8 @@ impl DaemonConfig {
             plan.dsp_config.profile_headroom_db,
             settings.input.as_ref().map_or(0.0, |i| i.dsd_gain_db()),
         );
+        self.control
+            .set_loudness(crate::commands::loudness::engine_settings(settings));
         let level = settings.logging.as_ref().and_then(|l| l.level.as_deref());
         audigma_log::apply_settings_level(level).map_err(|e| e.to_string())?;
         self.publish_eq(settings)

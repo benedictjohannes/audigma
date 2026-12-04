@@ -2,7 +2,9 @@
 //! protocol (`Design.md` §7 `[runtime] systray`).
 
 use audigma_dsp::{DsdBitRateHz, EqSlot};
-use audigma_engine::{ConfigState, DaemonOutputFormat, DaemonState, DaemonTelemetry, PauseReason};
+use audigma_engine::{
+    ConfigState, DaemonOutputFormat, DaemonState, DaemonTelemetry, DaemonVolumeMode, PauseReason,
+};
 use audigma_settings::Settings;
 
 /// An action the user can trigger from the tray menu.
@@ -162,6 +164,8 @@ pub struct TrayModel {
     pub volume_tenth_db: i32,
     /// Volume in whole percent (perceptual curve).
     pub volume_percent: u32,
+    /// The volume is never applied as gain (`volume_control = "none"`); it only drives loudness.
+    pub volume_loudness_only: bool,
     pub muted: bool,
     /// The running configuration differs from the config file.
     pub unsaved: bool,
@@ -217,6 +221,7 @@ impl TrayModel {
             output_rate_hz: t.output_rate_hz,
             volume_tenth_db: (t.volume_db * 10.0).round() as i32,
             volume_percent: t.volume_percent.round().clamp(0.0, 100.0) as u32,
+            volume_loudness_only: t.volume_mode == DaemonVolumeMode::None,
             muted: t.is_muted,
             unsaved: t.config_state == Some(ConfigState::Unsaved),
         }
@@ -234,7 +239,12 @@ impl TrayModel {
                     "muted".to_string()
                 } else {
                     format!(
-                        "{} dB ({}%)",
+                        "{}{} dB ({}%)",
+                        if self.volume_loudness_only {
+                            "Volume (loudness only): "
+                        } else {
+                            ""
+                        },
                         trim_decimal(f64::from(self.volume_tenth_db) / 10.0),
                         self.volume_percent
                     )
@@ -397,6 +407,7 @@ mod tests {
             output_rate_hz: 11_289_600,
             volume_tenth_db: -120,
             volume_percent: 85,
+            volume_loudness_only: false,
             muted: false,
             unsaved: false,
         }
@@ -439,6 +450,35 @@ mod tests {
             m.status_line(),
             "k17: Running - DSD64 -> DSD256 - -12 dB (85%)"
         );
+    }
+
+    #[test]
+    fn none_mode_marks_the_volume_as_loudness_only() {
+        let mut m = running();
+        m.volume_loudness_only = true;
+        assert_eq!(
+            m.status_line(),
+            "k17: Running - 96 kHz -> DSD256 - Volume (loudness only): -12 dB (85%)"
+        );
+        m.muted = true;
+        assert_eq!(m.status_line(), "k17: Running - 96 kHz -> DSD256 - muted");
+    }
+
+    #[test]
+    fn from_telemetry_reads_the_volume_mode() {
+        let control = audigma_engine::DaemonControlHandle::new(
+            48_000,
+            DaemonOutputFormat::Pcm,
+            192_000,
+            "linear",
+            0.0,
+        );
+        control.set_volume_mode(DaemonVolumeMode::Software);
+        let t = control.get_telemetry();
+        assert!(!TrayModel::from_telemetry("k17", &t).volume_loudness_only);
+        control.set_volume_mode(DaemonVolumeMode::None);
+        let t = control.get_telemetry();
+        assert!(TrayModel::from_telemetry("k17", &t).volume_loudness_only);
     }
 
     #[test]

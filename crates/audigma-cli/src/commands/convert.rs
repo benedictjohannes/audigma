@@ -132,6 +132,7 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
         .as_ref()
         .and_then(|o| o.write_report)
         .unwrap_or(false);
+    let loudness_enabled = settings.loudness().enabled;
     let pipeline = {
         let placement = crate::runtime::resolve(&settings, 2, true)?;
         crate::runtime::apply_housekeeping(&placement);
@@ -160,6 +161,7 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
             "overload_count": report.overload_count,
             "elapsed_ms": report.elapsed_ms,
             "eq": eq.as_ref().map(eq_json),
+            "loudness": super::loudness::convert_json(loudness_enabled),
         });
         eprintln!("{}", serde_json::to_string_pretty(&json_val).unwrap());
     } else {
@@ -177,6 +179,9 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
             for line in eq_lines(Some(eq)) {
                 eprintln!("  {line}");
             }
+        }
+        if loudness_enabled {
+            eprintln!("  {}", super::loudness::CONVERT_NOT_APPLIED);
         }
         if let Some(peak) = report.measured_peak_dbfs {
             eprintln!("  Pass 1 Measured Peak: {:.2} dBFS", peak);

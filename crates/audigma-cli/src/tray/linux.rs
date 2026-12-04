@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use audigma_engine::{DaemonControlHandle, DaemonState, DaemonVolumeMode};
+use audigma_engine::{DaemonControlHandle, DaemonState};
 use audigma_settings::SystrayMode;
 use ksni::Orientation;
 use ksni::blocking::{Handle, TrayMethods};
@@ -29,12 +29,10 @@ struct DaemonTray {
 }
 
 impl DaemonTray {
-    /// Mouse wheel over the icon: 2 % volume per notch; scrolling also unmutes.
+    /// Mouse wheel over the icon: 2 % volume per notch; scrolling also unmutes. In `none` mode
+    /// the volume is still kept (it drives loudness compensation) though never applied as gain.
     fn adjust_volume(&self, notches: i32) {
         let t = self.control.get_telemetry();
-        if t.volume_mode == DaemonVolumeMode::None {
-            return;
-        }
         self.control
             .set_volume_percent(step_percent(t.volume_percent, notches));
         if t.is_muted {

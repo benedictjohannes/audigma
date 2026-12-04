@@ -234,6 +234,33 @@ fn each_tier_uses_its_mechanism() {
     assert_eq!(t.revision, Some(restart.revision));
 }
 
+/// `[loudness]` is live: an apply publishes it to the running loop without a new session.
+#[test]
+fn loudness_edits_are_live_and_published() {
+    let f = fixture("loudness");
+    wait_running(&f);
+    assert!(!f.control.loudness().enabled);
+
+    let extra = "\n[loudness]\nenabled = true\nreference_volume = -18\nstrength = \"50%\"\nmax_boost_db = 12\n";
+    let r = apply_file(&f, extra, false).unwrap();
+    assert_eq!(r.applied, Some(ApplyTier::Live));
+    assert!(r.changes.iter().all(|c| c.key.starts_with("loudness.")));
+    let l = f.control.loudness();
+    assert!(l.enabled);
+    assert_eq!(l.reference, audigma_dsp::VolumeLevel::Db(-18.0));
+    assert_eq!(l.strength, 0.5);
+    assert_eq!(l.cap_db, 12.0);
+    assert_eq!(f.sessions.load(Ordering::SeqCst), 1, "live: no new session");
+    assert_eq!(
+        std::fs::read_to_string(&f.path).unwrap(),
+        format!("{BASE}{extra}")
+    );
+
+    // Removing the section publishes the defaults: off again.
+    apply_file(&f, "", false).unwrap();
+    assert!(!f.control.loudness().enabled);
+}
+
 #[test]
 fn dry_runs_and_invalid_documents_change_nothing() {
     let f = fixture("dry");

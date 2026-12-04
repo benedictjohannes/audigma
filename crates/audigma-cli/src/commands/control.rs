@@ -172,6 +172,9 @@ fn print_telemetry(telem: &audigma_engine::DaemonTelemetry) {
     if let Some(eq) = &telem.eq {
         println!("  EQ:                  {}", eq_line(eq));
     }
+    if let Some(loudness) = &telem.loudness {
+        println!("  Loudness:            {}", loudness_line(loudness));
+    }
     println!(
         "  Frames In / Out:     {} / {}",
         telem.total_input_frames, telem.total_output_frames
@@ -212,6 +215,21 @@ fn print_telemetry(telem: &audigma_engine::DaemonTelemetry) {
     if telem.rate_switch_count > 0 {
         println!("  Rate Switches:       {}", telem.rate_switch_count);
     }
+}
+
+/// The `status` line of the loudness compensation: the resolved reference, the slewed level
+/// offset below it, and the realised boost with the preamp cut that pays for it.
+fn loudness_line(l: &audigma_engine::LoudnessStatus) -> String {
+    // `+ 0.0` turns a rounded `-0.0` into `0.0`.
+    let r = |v: f64| (v * 10.0).round() / 10.0 + 0.0;
+    let state = if l.enabled { "on" } else { "off (gliding out)" };
+    format!(
+        "{state}, ref {:.1} dB, level {:.1} dB, boost {:+.1} dB, preamp {:.1} dB",
+        r(l.reference_db),
+        r(l.level_db),
+        r(l.peak_boost_db),
+        r(l.preamp_db)
+    )
 }
 
 /// The `status` line of the EQ.
@@ -468,6 +486,24 @@ mod tests {
             overlay_active,
             preamp_db,
         }
+    }
+
+    #[test]
+    fn the_loudness_line_reports_the_resolved_state() {
+        let mut l = audigma_engine::LoudnessStatus {
+            enabled: true,
+            reference_db: -8.24,
+            level_db: -12.0,
+            peak_boost_db: 9.4,
+            preamp_db: -9.4,
+        };
+        assert_eq!(
+            loudness_line(&l),
+            "on, ref -8.2 dB, level -12.0 dB, boost +9.4 dB, preamp -9.4 dB"
+        );
+        l.enabled = false;
+        l.level_db = -0.01;
+        assert!(loudness_line(&l).starts_with("off (gliding out), ref -8.2 dB, level 0.0 dB"));
     }
 
     #[test]

@@ -702,3 +702,162 @@ fn test_cli_convert_eq_flags_are_checked_before_any_file() {
         "{help}"
     );
 }
+
+/// Runs `config explain` on `toml` and returns stdout.
+fn explain_config(toml: &str, json: bool) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("loudness.toml");
+    std::fs::write(&cfg, toml).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_audigma"));
+    cmd.args(["config", "explain", "-c"])
+        .arg(&cfg)
+        .args(["--input-rate", "44100"]);
+    if json {
+        cmd.arg("--json");
+    }
+    let out = cmd.output().expect("failed to run audigma config explain");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn loudness_config(volume_control: &str, extra: &str) -> String {
+    format!(
+        "schema_version = 1\n\n[output]\nvolume_control = \"{volume_control}\"\n\n\
+         [target]\nformat = \"pcm\"\npcm_rate_hz = 96000\n\n[loudness]\nenabled = true\n{extra}"
+    )
+}
+
+/// `config explain` reports `Loudness: off` and `{"enabled": false}` with the section off.
+#[test]
+fn test_cli_config_explain_reports_loudness_off() {
+    let base = "schema_version = 1\n\n[target]\nformat = \"pcm\"\npcm_rate_hz = 96000\n";
+    assert!(explain_config(base, false).contains("Loudness:      off"));
+    let v: serde_json::Value = serde_json::from_str(&explain_config(base, true)).unwrap();
+    assert_eq!(v["loudness"], serde_json::json!({"enabled": false}));
+}
+
+/// Software and `none` modes resolve a percent reference on the software curve (-60 dB floor);
+/// the peak boost grows as the level falls and stays within the curve's maximum.
+#[test]
+fn test_cli_config_explain_reports_loudness_software_and_none() {
+    for mode in ["software", "none"] {
+        let toml = loudness_config(mode, "strength = \"50%\"\n");
+        let v: serde_json::Value = serde_json::from_str(&explain_config(&toml, true)).unwrap();
+        let l = &v["loudness"];
+        assert_eq!(l["enabled"], true, "{mode}: {l}");
+        assert_eq!(l["reference_volume"], "70%");
+        assert_eq!(l["reference_db_basis"], "software volume curve");
+        let ref_db = l["reference_db"].as_f64().unwrap();
+        assert!((ref_db - audigma_dsp::alsamixer_percentage_to_db(70.0, -60.0)).abs() < 1e-9);
+        assert_eq!(l["strength_percent"], 50.0);
+        assert_eq!(l["max_boost_db"], audigma_dsp::loudness::MAX_BOOST_DB);
+        let peaks = l["peak_boost_db"].as_array().unwrap();
+        assert_eq!(peaks.len(), 4);
+        let boosts: Vec<f64> = peaks
+            .iter()
+            .map(|p| p["peak_boost_db"].as_f64().unwrap())
+            .collect();
+        assert!(boosts.windows(2).all(|w| w[1] >= w[0]), "{boosts:?}");
+        assert!(boosts[0] > 0.0 && boosts[3] <= audigma_dsp::loudness::MAX_BOOST_DB + 0.2);
+
+        let text = explain_config(&toml, false);
+        assert!(text.contains("Loudness:      on, strength 50%"), "{text}");
+        assert!(text.contains("Loudness Ref:  70% = "), "{text}");
+        assert!(text.contains("(software volume curve)"), "{text}");
+        assert!(text.contains("dB at 10 dB below"), "{text}");
+        assert!(text.contains("dB at 40 dB below"), "{text}");
+    }
+}
+
+/// Hardware mode: a percent reference depends on the DAC's mixer range at runtime, so the dB is an
+/// example for a -50 dB mixer; a dB reference is shown as given.
+#[test]
+fn test_cli_config_explain_reports_loudness_hardware() {
+    let toml = loudness_config("hardware", "max_boost_db = 12\n");
+    let v: serde_json::Value = serde_json::from_str(&explain_config(&toml, true)).unwrap();
+    let l = &v["loudness"];
+    let ref_db = l["reference_db"].as_f64().unwrap();
+    assert!((ref_db - audigma_dsp::alsamixer_percentage_to_db(70.0, -50.0)).abs() < 1e-9);
+    assert!(
+        l["reference_db_basis"]
+            .as_str()
+            .unwrap()
+            .contains("-50 dB mixer")
+    );
+    assert_eq!(l["max_boost_db"], 12.0);
+    assert_eq!(l["curve_max_boost_db"], audigma_dsp::loudness::MAX_BOOST_DB);
+    for p in l["peak_boost_db"].as_array().unwrap() {
+        assert!(p["peak_boost_db"].as_f64().unwrap() <= 12.2, "{l}");
+    }
+    let text = explain_config(&toml, false);
+    assert!(text.contains("example for a -50 dB mixer range"), "{text}");
+
+    let toml = loudness_config("hardware", "reference_volume = -18\n");
+    let v: serde_json::Value = serde_json::from_str(&explain_config(&toml, true)).unwrap();
+    assert_eq!(v["loudness"]["reference_db"], -18.0);
+    assert_eq!(v["loudness"]["reference_db_basis"], "as given");
+    assert!(explain_config(&toml, false).contains("Loudness Ref:  -18 dB = -18.00 dB (as given)"));
+}
+
+/// `convert` has no listening volume: it never applies loudness and says so.
+#[test]
+fn test_cli_convert_reports_loudness_not_applied() {
+    let bin = env!("CARGO_BIN_EXE_audigma");
+    let dir = tempfile::tempdir().unwrap();
+    let in_wav = dir.path().join("in.wav");
+    let out_wav = dir.path().join("out.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 44100,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(&in_wav, spec).unwrap();
+    for i in 0..4410 {
+        let s = (0.2 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 44100.0).sin() * 32767.0)
+            as i16;
+        writer.write_sample(s).unwrap();
+        writer.write_sample(s).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let run = |toml: &str| {
+        let cfg = dir.path().join("c.toml");
+        std::fs::write(&cfg, toml).unwrap();
+        let out = Command::new(bin)
+            .args(["convert", "-i"])
+            .arg(&in_wav)
+            .arg("-o")
+            .arg(&out_wav)
+            .arg("-c")
+            .arg(&cfg)
+            .output()
+            .expect("failed to run audigma convert");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let base = "schema_version = 1\n\n[target]\nformat = \"pcm\"\npcm_rate_hz = 44100\nsample_format = \"s16le\"\n";
+    let on = format!("{base}\n[loudness]\nenabled = true\n");
+
+    let text = run(&on);
+    assert!(
+        text.contains("Loudness:      not applied (no listening volume offline)"),
+        "{text}"
+    );
+    assert!(!run(base).contains("Loudness:"));
+
+    let json = run(&format!("{on}\n[offline]\nwrite_report = true\n"));
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        v["loudness"],
+        serde_json::json!({"enabled": true, "applied": false})
+    );
+}

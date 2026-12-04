@@ -162,3 +162,42 @@ fn test_cli_play_eq_flag_is_checked_before_the_input() {
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("--eq <PRESET|off>"), "{help}");
 }
+
+/// `play` accepts a `[loudness]` section (and `-O` overrides of it) and reaches input open.
+#[test]
+fn test_cli_play_accepts_loudness_config() {
+    let bin = env!("CARGO_BIN_EXE_audigma");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("loudness.toml");
+    std::fs::write(
+        &cfg,
+        "schema_version = 1\n\n[target]\nformat = \"pcm\"\npcm_rate_hz = 96000\n\n[loudness]\nenabled = true\nreference_volume = \"70%\"\n",
+    )
+    .unwrap();
+
+    for extra in [
+        &[][..],
+        &["-v", "30%"][..],
+        &["-O", "loudness.strength=\"50%\""][..],
+    ] {
+        let output = Command::new(bin)
+            .args([
+                "play",
+                "-i",
+                "non_existent_file.wav",
+                "-d",
+                "hw:CARD=Test,DEV=0",
+                "-c",
+            ])
+            .arg(&cfg)
+            .args(extra)
+            .output()
+            .expect("failed to run audigma play");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("failed to open input file"),
+            "{extra:?}: {stderr}"
+        );
+    }
+}

@@ -10,6 +10,7 @@ use serde_json::json;
 
 use super::control::resolve_target;
 use super::eq::{eq_json, eq_lines};
+use super::loudness::{ExplainLoudness, explain_lines};
 use super::{InstanceArgs, resolve_config_path};
 use crate::error::CliError;
 use crate::ipc::{ControlClient, Instance, IpcError, IpcRequest, IpcResponse};
@@ -117,6 +118,7 @@ pub fn run_config(args: ConfigArgs) -> Result<(), CliError> {
                 .applied_at(topology.stage0_rate());
             // The EQ runs at the cascade input rate.
             let eq = settings.explain_eq(topology.intermediate_rate)?;
+            let loudness = ExplainLoudness::new(&settings);
 
             if json {
                 let json_val = json!({
@@ -133,12 +135,18 @@ pub fn run_config(args: ConfigArgs) -> Result<(), CliError> {
                     "dither": format!("{:?}", plan.dsp_config.dither),
                     "overload_policy": format!("{:?}", plan.dsp_config.overload_policy),
                     "eq": eq.as_ref().map(eq_json),
+                    "loudness": loudness
+                        .as_ref()
+                        .map_or_else(|| json!({"enabled": false}), ExplainLoudness::json),
                 });
                 println!("{}", serde_json::to_string_pretty(&json_val).unwrap());
             } else {
                 println!("Configuration: {}", path.display());
                 println!("Input Rate:    {} Hz", input_rate);
                 for line in eq_lines(eq.as_ref()) {
+                    println!("{line}");
+                }
+                for line in explain_lines(loudness.as_ref()) {
                     println!("{line}");
                 }
                 println!(
