@@ -13,6 +13,8 @@ pub mod modulator;
 pub mod quantizer;
 pub mod rates;
 pub mod tables;
+#[cfg(test)]
+mod tables_tests;
 pub mod volume;
 
 pub use tables::{

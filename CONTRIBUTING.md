@@ -52,6 +52,7 @@ If you touch filter design, resampling math, CRFB modulators, dithering, or bit-
    uv run tools/design/export_tables.py
    cargo fmt
    ```
+   The CRFB constants are checked bit for bit against the committed `tools/design/crfb_designs.json` by a unit test (`tables_tests.rs`); the half-band and SRC tables are re-designed live and are not covered.
    The graphical-EQ band layouts in `crates/audigma-dsp/src/eq/graphic_tables.rs` are generated the same way, from the committed `tools/design/graphic_designs.json`; a unit test fails when the two disagree. `solve` re-designs the layouts and rewrites the JSON (only when the design method changes), `export` regenerates the Rust from the JSON:
    ```bash
    uv run tools/design/design_graphic.py solve     # optional, about 4 minutes
