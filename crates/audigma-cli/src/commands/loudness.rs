@@ -1,5 +1,6 @@
 //! The loudness-compensation pieces shared by `config explain`, `play` and `convert`
-//! (`Design.md §6`): the settings handed to the engine and the report lines and JSON objects.
+//! (`Design.md §6`, `docs/processing/Loudness.md §8`): the settings handed to the engine and the
+//! report lines and JSON objects.
 
 use audigma_dsp::loudness::{LoudnessParams, MAX_BOOST_DB, peak_boost_db, solve};
 use audigma_dsp::{DEFAULT_SOFTWARE_MIN_DB, VolumeLevel};

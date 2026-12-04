@@ -1,6 +1,6 @@
 //! Loop-side control of the loudness stage: the slewed parameters, the solve, and the per-tile
-//! [`LoudnessControls`] the workers run (the EQ site of `Design.md §3.4`; the curve and bank are
-//! [`audigma_dsp::loudness`]).
+//! [`LoudnessControls`] the workers run (the EQ site of `Design.md §3.4`; the smoothing contract is
+//! `docs/processing/Loudness.md §7`; the curve and bank are [`audigma_dsp::loudness`]).
 //!
 //! The coordinator owns one [`LoudnessSlew`] and calls [`next`](LoudnessSlew::next) once per tile,
 //! beside [`GainSlew`](crate::gain_slew::GainSlew). It moves four quantities toward their targets and

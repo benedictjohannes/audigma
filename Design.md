@@ -135,6 +135,7 @@ decode / unpack / DSD decimation
   → volume control (software PCM scale if active) + preamp_db + profile headroom gain (f64 PCM)
   → low-rate adaptive/rational polyphase SRC (R_asrc × R_rational)
   → parametric EQ (`[eq]`, per channel at the cascade input rate, auto-preamp; optional)
+  → loudness compensation (`[loudness]`, same site and rate, dynamic preamp; optional)
   → DC blocker (first-order 1 Hz high-pass; DSD targets only)
   → staged 2× half-band FIR interpolation cascade (2^K)
   → modulator-input peak meter & overload guard
@@ -152,6 +153,11 @@ decode / unpack / DSD decimation
     - It has no latency.
     - Presets are selected through the slots `eq.primary` and `eq.overlay`, also live through `audigma set eq` and the tray (§7).
     - A graphical EQ is a preset whose filter types, frequencies and $Q$s are fixed by a named band layout (`graphical`, [ParametricEq.md](docs/processing/ParametricEq.md) §10). Its gains are sliders (±12 dB): the sections that run are fitted from all sliders together, so the response follows the slider curve.
+  - **Loudness compensation** (`[loudness]`, [Loudness.md](docs/processing/Loudness.md)), per channel on the channel's worker, after the EQ chain and before the DC blocker, at the same rate:
+    - It is a volume-dependent bank of five peaking sections (equal-loudness contours) driven by the listening level $\ell = v - v_\text{ref}$ (§1.8, §6); the same gains apply to every channel. It is not part of the EQ chain: no slot and no crossfade.
+    - Its boost is headroom-safe through a dynamic preamp, $-\max(0, b(\ell) + v_d)$ with $b$ the realised peak boost and $v_d$ the volume applied digitally, which leads a rising boost and adds to the EQ's auto-preamp.
+    - Every live change (volume, `enabled`, `strength`, `max_boost_db`, `reference_volume`) glides at the gain slew rate; nothing crossfades.
+    - With `enabled = false`, once the glide ends, the output is bit-identical to a pipeline without it.
 
 - **Channels & `channel_positions`:**
   - Configured via `[input] channels = N` and `channel_positions = [ ... ]` (e.g. `[ "FL", "FR" ]`).

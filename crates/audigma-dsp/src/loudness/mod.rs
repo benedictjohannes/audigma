@@ -4,7 +4,8 @@
 //! relative to 1 kHz. This module turns "how far below the reference" into the gains of a fixed bank of five
 //! peaking sections that restores it. It has no state beyond what [`LoudnessSolver`] keeps for warm starts, no I/O
 //! and no allocation on the per-update path (fixed-size arrays only), so an embedder can call it once per audio
-//! tile with its own volume.
+//! tile with its own volume. The behaviour and formulas are specified in `docs/processing/Loudness.md` (§2 the curve,
+//! §3 the realisation, §5 strength and cap, §6 the preamp); this documentation holds the reasoning behind the code.
 //!
 //! # The curve
 //!

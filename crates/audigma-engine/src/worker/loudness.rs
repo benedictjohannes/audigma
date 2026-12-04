@@ -1,5 +1,6 @@
 //! The loudness stage of one channel at the EQ site (`Design.md §3.4`): a bank of five peaking
-//! sections whose coefficients move with the volume, and the preamp that keeps the boost from clipping.
+//! sections whose coefficients move with the volume, and the preamp that keeps the boost from clipping
+//! (the contract is `docs/processing/Loudness.md §7`).
 //!
 //! The coordinator hands every dispatch the bank at the dispatch's start and end and the preamp ramp
 //! ([`LoudnessControls`], see [`crate::loudness_slew`] for how they are chosen). The stage:

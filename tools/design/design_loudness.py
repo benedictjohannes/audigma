@@ -19,7 +19,7 @@ at frequency $f$ ("cut": where the ear loses less than at 1 kHz, between about 1
 compensation cuts). Strength $s \\in [0, 1]$ scales it ($s B$) and a cap clips it per frequency
 ($B_{eff} = \\min(s B, cap)$). $\\ell \\ge 0$ or $s = 0$ means no compensation.
 
-Realisation. Five peaking sections (RBJ analog prototypes, `docs/processing/ParametricEq.md` §3) with fixed F and Q;
+Realisation (specified in `docs/processing/Loudness.md` §3). Five peaking sections (RBJ analog prototypes, `docs/processing/ParametricEq.md` §3) with fixed F and Q;
 only the section gains move with $(\\ell, s, cap)$. The gains are the linearised least-squares fit of the cascade to
 $B_{eff}$ at 31 control points (the ISO 266 third-octave centres 20 Hz-20 kHz; the target above 12.5 kHz, the end of
 the contour data, is held at its 12.5 kHz value), the same procedure as the graphic-EQ interaction compensation
