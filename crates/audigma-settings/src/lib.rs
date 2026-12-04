@@ -4,6 +4,7 @@
 use audigma_dsp::{
     Apodization, DitherType, DsdMultiplier, DspConfiguration, FilterPhase, ModulatorNtf,
     OverloadPolicy, PcmRateHz, RateFamily, SampleFormat, StreamSpec, TargetFormat, TargetRateSpec,
+    VolumeLevel,
 };
 use audigma_format::{DopContainerFormat, DsfPadMode};
 use serde::{Deserialize, Serialize};
@@ -709,6 +710,282 @@ impl Default for GainConfig {
     }
 }
 
+/// `[loudness] reference_volume`: the volume at which compensation is neutral, as the user wrote
+/// it: a number (decibels) or an `"N%"` string (perceptual percent of the *active* volume curve).
+///
+/// A percent has no dB value until it meets a curve (`audigma_dsp::VolumeLevel::to_db`), and the
+/// curve depends on the DAC mixer range or the volume mode. The same `"70%"` is therefore a
+/// different dB on another setup; that is the point of writing it as a percent. The form is kept
+/// so a rewritten config says what the user said. The range is checked by
+/// [`LoudnessConfig::validate`], where the error carries the key path; only the syntax is checked
+/// while parsing. Percent syntax follows the CLI's `parse_volume_arg` (`<number>%`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReferenceVolume(pub VolumeLevel);
+
+impl ReferenceVolume {
+    /// The level as given.
+    pub const fn level(self) -> VolumeLevel {
+        self.0
+    }
+
+    fn validate(self) -> Result<(), String> {
+        match self.0 {
+            VolumeLevel::Db(db) => {
+                if !db.is_finite()
+                    || !(audigma_dsp::MIN_VOLUME_DB..=audigma_dsp::MAX_VOLUME_DB).contains(&db)
+                {
+                    let hint = if (0.0..=100.0).contains(&db) {
+                        format!(" (did you mean \"{db}%\"? percentages need the % suffix)")
+                    } else {
+                        String::new()
+                    };
+                    return Err(format!(
+                        "must be between {} and {} dB, or a percentage such as \"70%\"{hint}",
+                        audigma_dsp::MIN_VOLUME_DB,
+                        audigma_dsp::MAX_VOLUME_DB
+                    ));
+                }
+            }
+            VolumeLevel::Percent(p) => {
+                if !(0.0..=100.0).contains(&p) {
+                    return Err("percentage must be between 0% and 100%".to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parses `<number>%` (surrounding whitespace allowed, as in the CLI); the range is not checked.
+fn parse_percent(s: &str) -> Result<f64, String> {
+    let digits = s
+        .trim()
+        .strip_suffix('%')
+        .ok_or_else(|| "a percentage needs the % suffix".to_string())?;
+    digits
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid percentage '{s}': {e}"))
+}
+
+fn format_percent(p: f64) -> String {
+    format!("{p}%")
+}
+
+/// Accepted TOML values; mirrors the `Deserialize` impl.
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for ReferenceVolume {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ReferenceVolume".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "anyOf": [
+                {
+                    "type": "number",
+                    "minimum": audigma_dsp::MIN_VOLUME_DB,
+                    "maximum": audigma_dsp::MAX_VOLUME_DB
+                },
+                { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?%$" }
+            ]
+        })
+    }
+}
+
+impl Serialize for ReferenceVolume {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            VolumeLevel::Db(db) => serializer.serialize_f64(db),
+            VolumeLevel::Percent(p) => serializer.serialize_str(&format_percent(p)),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ReferenceVolume {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ReferenceVolumeVisitor;
+
+        const EXPECTED: &str = "loudness.reference_volume: a number of dB (e.g. -18) or a percentage string (e.g. \"70%\")";
+
+        impl serde::de::Visitor<'_> for ReferenceVolumeVisitor {
+            type Value = ReferenceVolume;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(EXPECTED)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<ReferenceVolume, E> {
+                Ok(ReferenceVolume(VolumeLevel::Db(v)))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<ReferenceVolume, E> {
+                self.visit_f64(v as f64)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<ReferenceVolume, E> {
+                self.visit_f64(v as f64)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<ReferenceVolume, E> {
+                parse_percent(v)
+                    .map(|p| ReferenceVolume(VolumeLevel::Percent(p)))
+                    .map_err(|e| {
+                        E::custom(format!(
+                            "invalid loudness.reference_volume \"{v}\": {e}; expected {EXPECTED}"
+                        ))
+                    })
+            }
+        }
+
+        deserializer.deserialize_any(ReferenceVolumeVisitor)
+    }
+}
+
+/// `[loudness] strength`: how much of the compensation is applied, as an `"N%"` string, 0..=100.
+///
+/// A bare number is rejected: `0.5` could mean 0.5% or half, and a silent guess would change the
+/// sound. Stored as written (percent); [`StrengthPercent::fraction`] is the 0..=1 scale factor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StrengthPercent(pub f64);
+
+impl StrengthPercent {
+    /// The strength as a fraction, 0..=1 for a validated value.
+    pub fn fraction(self) -> f64 {
+        self.0 / 100.0
+    }
+}
+
+/// Accepted TOML values; mirrors the `Deserialize` impl.
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for StrengthPercent {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "StrengthPercent".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({ "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?%$" })
+    }
+}
+
+impl Serialize for StrengthPercent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&format_percent(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for StrengthPercent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrengthVisitor;
+
+        const EXPECTED: &str = "loudness.strength: a percentage string between \"0%\" and \"100%\"";
+
+        impl serde::de::Visitor<'_> for StrengthVisitor {
+            type Value = StrengthPercent;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(EXPECTED)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<StrengthPercent, E> {
+                Err(E::custom(format!(
+                    "invalid loudness.strength {v}: a bare number is ambiguous; write a percentage string such as \"50%\""
+                )))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<StrengthPercent, E> {
+                self.visit_f64(v as f64)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<StrengthPercent, E> {
+                self.visit_f64(v as f64)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<StrengthPercent, E> {
+                parse_percent(v).map(StrengthPercent).map_err(|e| {
+                    E::custom(format!(
+                        "invalid loudness.strength \"{v}\": {e}; expected {EXPECTED}"
+                    ))
+                })
+            }
+        }
+
+        deserializer.deserialize_any(StrengthVisitor)
+    }
+}
+
+/// `[loudness]` section: volume-dependent equal-loudness compensation (`audigma_dsp::loudness`).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoudnessConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_loudness_reference")]
+    pub reference_volume: ReferenceVolume,
+    #[serde(default = "default_loudness_strength")]
+    pub strength: StrengthPercent,
+    /// Largest boost at any frequency in dB, `>= 0`; absent: `audigma_dsp::loudness::MAX_BOOST_DB`.
+    pub max_boost_db: Option<f64>,
+}
+
+const fn default_loudness_reference() -> ReferenceVolume {
+    ReferenceVolume(VolumeLevel::Percent(70.0))
+}
+
+const fn default_loudness_strength() -> StrengthPercent {
+    StrengthPercent(100.0)
+}
+
+impl Default for LoudnessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            reference_volume: default_loudness_reference(),
+            strength: default_loudness_strength(),
+            max_boost_db: None,
+        }
+    }
+}
+
+impl LoudnessConfig {
+    /// Range checks with key paths; the parse already rejected malformed forms.
+    fn validate(&self) -> Result<(), SettingsError> {
+        self.reference_volume
+            .validate()
+            .map_err(|m| SettingsError::invalid("loudness.reference_volume", m))?;
+        if !(0.0..=100.0).contains(&self.strength.0) {
+            return Err(SettingsError::invalid(
+                "loudness.strength",
+                "must be between \"0%\" and \"100%\"",
+            ));
+        }
+        if let Some(cap) = self.max_boost_db
+            && !(cap.is_finite() && cap >= 0.0)
+        {
+            return Err(SettingsError::invalid(
+                "loudness.max_boost_db",
+                "must be a finite number >= 0 dB",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `[loudness]` with every default applied (see [`Settings::loudness`]).
+///
+/// `reference` stays a [`VolumeLevel`]: a percent resolves to dB only against the active volume
+/// curve (`VolumeLevel::to_db`), which the consumer knows and settings do not.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedLoudness {
+    pub enabled: bool,
+    pub reference: VolumeLevel,
+    /// Fraction 0..=1 scaling the compensation in dB.
+    pub strength: f64,
+    /// Boost cap in dB.
+    pub cap_db: f64,
+}
+
 /// `[resampler]` section (`Design.md §4.2`, `§6`).
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1044,6 +1321,7 @@ pub struct Settings {
     pub output: Option<OutputConfig>,
     pub target: Option<TargetConfig>,
     pub gain: Option<GainConfig>,
+    pub loudness: Option<LoudnessConfig>,
     pub eq: Option<EqConfig>,
     pub resampler: Option<ResamplerConfig>,
     pub offline: Option<OfflineConfig>,
@@ -1147,6 +1425,7 @@ impl Settings {
                     dsf_pad_mode: DsfPadMode::SpecZero,
                 }),
                 logging: None,
+                loudness: None,
                 eq: None,
                 runtime: None,
             },
@@ -1209,6 +1488,7 @@ impl Settings {
                     dsf_pad_mode: DsfPadMode::SpecZero,
                 }),
                 logging: None,
+                loudness: None,
                 eq: None,
                 runtime: None,
             },
@@ -1271,6 +1551,7 @@ impl Settings {
                     dsf_pad_mode: DsfPadMode::SpecZero,
                 }),
                 logging: None,
+                loudness: None,
                 eq: None,
                 runtime: None,
             },
@@ -1329,6 +1610,7 @@ impl Settings {
                 }),
                 offline: None,
                 logging: None,
+                loudness: None,
                 eq: None,
                 runtime: None,
             },
@@ -1361,6 +1643,10 @@ impl Settings {
                 "gain.dsd_safety_margin_db",
                 "must be 0, 0.25 or 0.5",
             ));
+        }
+
+        if let Some(loudness) = &self.loudness {
+            loudness.validate()?;
         }
 
         if let Some(resampler) = &self.resampler
@@ -1586,6 +1872,20 @@ impl Settings {
             .as_ref()
             .and_then(|r| r.max_clock_drift_ppm)
             .unwrap_or(DEFAULT_MAX_CLOCK_DRIFT_PPM)
+    }
+
+    /// `[loudness]` with defaults applied: off, reference `70%`, strength 100%, cap
+    /// `audigma_dsp::loudness::MAX_BOOST_DB`.
+    pub fn loudness(&self) -> ResolvedLoudness {
+        let l = self.loudness.clone().unwrap_or_default();
+        ResolvedLoudness {
+            enabled: l.enabled,
+            reference: l.reference_volume.level(),
+            strength: l.strength.fraction(),
+            cap_db: l
+                .max_boost_db
+                .unwrap_or(audigma_dsp::loudness::MAX_BOOST_DB),
+        }
     }
 
     /// Returns the configured maximum intermediate PCM rate for DSD decimation, if set.
@@ -3235,5 +3535,111 @@ phase = "minimum"
             Settings::from_toml_table(bad).unwrap_err().path(),
             Some("target")
         );
+    }
+
+    fn loudness_settings(body: &str) -> Result<Settings, SettingsError> {
+        Settings::from_toml_str(&format!(
+            "schema_version = 1\n[target]\nformat = \"pcm\"\npcm_rate_hz = 96000\n[loudness]\n{body}\n"
+        ))
+    }
+
+    #[test]
+    fn loudness_accepts_the_documented_forms() {
+        let ok = |body: &str| loudness_settings(body).unwrap().loudness();
+        assert_eq!(
+            ok("reference_volume = -18").reference,
+            VolumeLevel::Db(-18.0)
+        );
+        assert_eq!(
+            ok("reference_volume = -18.5").reference,
+            VolumeLevel::Db(-18.5)
+        );
+        assert_eq!(
+            ok("reference_volume = \"70%\"").reference,
+            VolumeLevel::Percent(70.0)
+        );
+        assert_eq!(
+            ok("reference_volume = \"0%\"").reference,
+            VolumeLevel::Percent(0.0)
+        );
+        assert_eq!(
+            ok("reference_volume = \"100%\"").reference,
+            VolumeLevel::Percent(100.0)
+        );
+        assert_eq!(ok("strength = \"50%\"").strength, 0.5);
+        assert_eq!(ok("max_boost_db = 0").cap_db, 0.0);
+        assert_eq!(ok("max_boost_db = 45").cap_db, 45.0);
+    }
+
+    #[test]
+    fn loudness_rejects_bad_forms_naming_the_key() {
+        let key_of = |body: &str| match loudness_settings(body).unwrap_err() {
+            e if e.path().is_some() => e.path().unwrap().to_string(),
+            SettingsError::TomlParse(e) => {
+                let m = e.to_string();
+                if m.contains("loudness.reference_volume") {
+                    "loudness.reference_volume".to_string()
+                } else if m.contains("loudness.strength") {
+                    "loudness.strength".to_string()
+                } else {
+                    panic!("parse error names no key: {m}")
+                }
+            }
+            e => panic!("{e}"),
+        };
+        for (body, key) in [
+            ("reference_volume = \"170%\"", "loudness.reference_volume"),
+            ("reference_volume = \"-5%\"", "loudness.reference_volume"),
+            ("reference_volume = \"abc\"", "loudness.reference_volume"),
+            ("reference_volume = \"-18\"", "loudness.reference_volume"),
+            ("reference_volume = 13", "loudness.reference_volume"),
+            ("reference_volume = -121", "loudness.reference_volume"),
+            ("strength = 0.5", "loudness.strength"),
+            ("strength = 50", "loudness.strength"),
+            ("strength = \"120%\"", "loudness.strength"),
+            ("strength = \"abc\"", "loudness.strength"),
+            ("max_boost_db = -1", "loudness.max_boost_db"),
+            ("max_boost_db = nan", "loudness.max_boost_db"),
+        ] {
+            assert_eq!(key_of(body), key, "{body}");
+        }
+    }
+
+    #[test]
+    fn loudness_defaults_apply_when_omitted() {
+        let d = ResolvedLoudness {
+            enabled: false,
+            reference: VolumeLevel::Percent(70.0),
+            strength: 1.0,
+            cap_db: audigma_dsp::loudness::MAX_BOOST_DB,
+        };
+        let no_section = Settings::from_toml_str(
+            "schema_version = 1\n[target]\nformat = \"pcm\"\npcm_rate_hz = 96000\n",
+        )
+        .unwrap();
+        assert_eq!(no_section.loudness(), d);
+        assert_eq!(loudness_settings("").unwrap().loudness(), d);
+        assert_eq!(
+            loudness_settings("enabled = true").unwrap().loudness(),
+            ResolvedLoudness { enabled: true, ..d }
+        );
+    }
+
+    #[test]
+    fn loudness_round_trip_keeps_the_given_form() {
+        for body in [
+            "reference_volume = -18.0\nstrength = \"50%\"",
+            "reference_volume = \"70%\"\nstrength = \"12.5%\"\nmax_boost_db = 6.0",
+        ] {
+            let s = loudness_settings(body).unwrap();
+            let again = Settings::from_toml_str(&toml::to_string(&s).unwrap()).unwrap();
+            assert_eq!(again.loudness, s.loudness);
+            let table = toml::Table::try_from(&s).unwrap();
+            let l = table["loudness"].as_table().unwrap();
+            let given: toml::Table = toml::from_str(body).unwrap();
+            for (k, v) in &given {
+                assert_eq!(&l[k], v, "{k}");
+            }
+        }
     }
 }

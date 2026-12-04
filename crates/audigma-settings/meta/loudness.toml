@@ -1,0 +1,57 @@
+# Configurator metadata for the [loudness] section. Shape: see `Field` in src/meta/mod.rs.
+# `key` is relative to the section; the file name gives the section.
+
+[section]
+title = "Loudness"
+summary = "Volume-dependent compensation for the ear's lower sensitivity to bass and treble at low levels."
+description = """
+Quiet playback sounds thinner than loud playback because the ear is less sensitive to low and high frequencies at low levels. Loudness compensation raises those ranges as the volume goes down, following equal-loudness contours, and does nothing at or above the reference volume.
+
+The compensation follows the volume you set, so it depends on where the volume is relative to `reference_volume`. With `volume_control = "none"` the stored volume still drives the compensation, even though audigma does not change the signal level itself.
+
+Every change here takes effect while playing: the compensation glides to the new setting within a fraction of a second, without a gap.
+"""
+
+[[field]]
+key = "enabled"
+apply = "live"
+summary = "Apply loudness compensation."
+description = """
+With it off there is no loudness stage at all, and the output is bit-identical to a configuration without this section.
+"""
+default = false
+
+[[field]]
+key = "reference_volume"
+apply = "live"
+summary = "Volume at which the sound is left uncompensated."
+description = """
+Below this volume the compensation grows as the volume falls; at and above it nothing is added. Pick the volume at which your music sounds balanced without help.
+
+Either a number in dB (for example `-18`, between -120 and +12) or a percentage string such as `"70%"`.
+
+A percentage is a perceptual percent of the active volume curve, the same scale as `audigma set volume 70%`. The curve depends on the output: the DAC's hardware mixer range with `volume_control = "hardware"`, a fixed software range otherwise. The same `"70%"` is therefore a different dB on another DAC or in another volume mode. A dB number is the same everywhere.
+"""
+default_text = "70%"
+
+[[field]]
+key = "strength"
+apply = "live"
+summary = "How much of the compensation to apply."
+description = """
+A percentage string between `"0%"` and `"100%"`. It scales the compensation in dB at every frequency: `"50%"` adds half the boost (and half the cut) in dB that `"100%"` would. `"0%"` adds nothing.
+
+A bare number is rejected, because `0.5` could mean half or 0.5%.
+"""
+default_text = "100%"
+
+[[field]]
+key = "max_boost_db"
+apply = "live"
+summary = "Largest boost at any frequency (dB)."
+description = """
+Limits the boost per frequency: wherever the compensation would raise the level by more than this, it is clipped to it. Protects the output and the speakers at very low volumes, where the unclipped boost is largest.
+
+`0` allows no boost, so only the cut remains. Values above the default are accepted.
+"""
+default_text = "30"

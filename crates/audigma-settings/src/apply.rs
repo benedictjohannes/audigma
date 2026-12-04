@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     DEFAULT_MAX_CLOCK_DRIFT_PPM, DsdInputConfig, EqConfig, GainConfig, InputConfig, LoggingConfig,
-    OfflineConfig, OutputConfig, ResamplerConfig, RuntimeConfig, Settings, SettingsError,
-    TargetConfig,
+    LoudnessConfig, OfflineConfig, OutputConfig, ResamplerConfig, RuntimeConfig, Settings,
+    SettingsError, TargetConfig,
 };
 use audigma_dsp::EqSlot;
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,7 @@ impl Settings {
             output: None,
             target: None,
             gain: None,
+            loudness: None,
             eq: None,
             resampler: None,
             offline: None,
@@ -221,6 +222,7 @@ fn walk(o: &Settings, n: &Settings, w: &mut Walk) {
         output: _,
         target: _,
         gain: _,
+        loudness: _,
         eq: _,
         resampler: _,
         offline: _,
@@ -230,7 +232,7 @@ fn walk(o: &Settings, n: &Settings, w: &mut Walk) {
     let (input_d, output_d) = (InputConfig::default(), OutputConfig::default());
     let (gain_d, resampler_d) = (GainConfig::default(), ResamplerConfig::default());
     let (offline_d, logging_d) = (OfflineConfig::default(), LoggingConfig::default());
-    let runtime_d = RuntimeConfig::default();
+    let (runtime_d, loudness_d) = (RuntimeConfig::default(), LoudnessConfig::default());
     input(
         o.input.as_ref().unwrap_or(&input_d),
         n.input.as_ref().unwrap_or(&input_d),
@@ -245,6 +247,11 @@ fn walk(o: &Settings, n: &Settings, w: &mut Walk) {
     gain(
         o.gain.as_ref().unwrap_or(&gain_d),
         n.gain.as_ref().unwrap_or(&gain_d),
+        w,
+    );
+    loudness(
+        o.loudness.as_ref().unwrap_or(&loudness_d),
+        n.loudness.as_ref().unwrap_or(&loudness_d),
         w,
     );
     eq(o.eq_config(), n.eq_config(), w);
@@ -499,6 +506,39 @@ fn gain(o: &GainConfig, n: &GainConfig, w: &mut Walk) {
     );
 }
 
+/// Every `[loudness]` key is published to the running pipeline, which slews to the new settings.
+/// `reference_volume` compares by the form given: a percent resolves only against the active
+/// volume curve, which is unknown here, so `"70%"` and `-18` differ even if they coincide on
+/// some DAC. The cap compares resolved, so an absent key and the documented default are no change.
+fn loudness(o: &LoudnessConfig, n: &LoudnessConfig, w: &mut Walk) {
+    use ApplyTier::*;
+    let LoudnessConfig {
+        enabled: _,
+        reference_volume: _,
+        strength: _,
+        max_boost_db: _,
+    } = o;
+    w.key("loudness.enabled", Live, o.enabled, n.enabled);
+    w.key(
+        "loudness.reference_volume",
+        Live,
+        o.reference_volume,
+        n.reference_volume,
+    );
+    w.key("loudness.strength", Live, o.strength, n.strength);
+    let cap = |c: &LoudnessConfig| {
+        c.max_boost_db
+            .unwrap_or(audigma_dsp::loudness::MAX_BOOST_DB)
+    };
+    w.key_by(
+        "loudness.max_boost_db",
+        Live,
+        cap(o) == cap(n),
+        o.max_boost_db,
+        n.max_boost_db,
+    );
+}
+
 /// Every `[eq]` key is published to the running pipeline, which crossfades to the new chain.
 /// The slots compare by the preset they select, so `"off"` and a missing key are no change.
 fn eq(o: &EqConfig, n: &EqConfig, w: &mut Walk) {
@@ -703,6 +743,19 @@ dsd_rate = "dsd256"
         let base = with("");
         let cases: &[(&str, &[(&str, ApplyTier)])] = &[
             ("[gain]\npreamp_db = -3.0", &[("gain.preamp_db", Live)]),
+            ("[loudness]\nenabled = true", &[("loudness.enabled", Live)]),
+            (
+                "[loudness]\nreference_volume = -18",
+                &[("loudness.reference_volume", Live)],
+            ),
+            (
+                "[loudness]\nstrength = \"50%\"",
+                &[("loudness.strength", Live)],
+            ),
+            (
+                "[loudness]\nmax_boost_db = 12",
+                &[("loudness.max_boost_db", Live)],
+            ),
             ("[input.dsd]\ngain_db = 2.0", &[("input.dsd.gain_db", Live)]),
             (
                 "[resampler]\napodization = \"gentle\"",

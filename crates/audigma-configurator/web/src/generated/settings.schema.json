@@ -42,6 +42,16 @@
         }
       ]
     },
+    "loudness": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LoudnessConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "offline": {
       "anyOf": [
         {
@@ -524,6 +534,31 @@
       },
       "additionalProperties": false
     },
+    "LoudnessConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "max_boost_db": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "reference_volume": {
+          "$ref": "#/$defs/ReferenceVolume",
+          "default": "70%"
+        },
+        "strength": {
+          "$ref": "#/$defs/StrengthPercent",
+          "default": "100%"
+        }
+      },
+      "additionalProperties": false
+    },
     "ModulatorNtf": {
       "type": "string",
       "enum": [
@@ -734,6 +769,19 @@
         "off"
       ]
     },
+    "ReferenceVolume": {
+      "anyOf": [
+        {
+          "type": "number",
+          "maximum": 12.0,
+          "minimum": -120.0
+        },
+        {
+          "type": "string",
+          "pattern": "^[0-9]+(\\.[0-9]+)?%$"
+        }
+      ]
+    },
     "ResamplerConfig": {
       "type": "object",
       "properties": {
@@ -846,6 +894,10 @@
         "avoid",
         "never"
       ]
+    },
+    "StrengthPercent": {
+      "type": "string",
+      "pattern": "^[0-9]+(\\.[0-9]+)?%$"
     },
     "SystrayMode": {
       "type": "string",

@@ -63,7 +63,7 @@ fn typescript_outputs_match_committed_files() {
 fn meta_json_matches_its_schema_shape() {
     let meta = audigma_configurator::schema::meta_json();
     let sections = meta["sections"].as_array().unwrap();
-    assert_eq!(sections.len(), 9);
+    assert_eq!(sections.len(), 10);
     assert_eq!(sections[0]["name"], "input");
     assert!(sections[0]["fields"].as_array().unwrap().len() > 5);
     assert!(

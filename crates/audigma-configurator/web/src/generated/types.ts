@@ -23,6 +23,7 @@ eq?: (EqConfig | null)
 gain?: (GainConfig | null)
 input?: (InputConfig | null)
 logging?: (LoggingConfig | null)
+loudness?: (LoudnessConfig | null)
 offline?: (OfflineConfig | null)
 output?: (OutputConfig | null)
 resampler?: (ResamplerConfig | null)
@@ -78,6 +79,12 @@ export interface LoggingConfig {
 format?: (string | null)
 level?: (string | null)
 rt_report_interval_ms?: (number | null)
+}
+export interface LoudnessConfig {
+enabled?: boolean
+max_boost_db?: (number | null)
+reference_volume?: (number | string)
+strength?: string
 }
 export interface OfflineConfig {
 dsf_pad_mode?: ("spec-zero" | "dsd-silence")

@@ -1,7 +1,7 @@
  audigma configure  new file · use case: not set · mode: all
 ┌ Settings ──────────────────────────┐┌ Help ──────────────────────────────────┐
-│?backend             -              ││Filter phase response.                  │
-│ volume_control      hardware-softw…││                                        │
+│▾ Target                            ││Filter phase response.                  │
+│?format              -              ││                                        │
 ┌ phase ───────────────────────────────────────────────────────────────────────┐
 │Filter phase response.                                                        │
 │                                                                              │
