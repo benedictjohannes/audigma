@@ -2,6 +2,7 @@
 //! phase; the coordinator supplies shared frame controls. Input decimation is not here: it runs on
 //! the caller's thread before the hand-off ([`crate::decimator::ChannelInputDecimator`]).
 
+use crate::crossfeed_slew::CrossfeedControls;
 use crate::gain_slew::GainRamp;
 use crate::lifecycle::FrameGain;
 use crate::loudness_slew::LoudnessControls;
@@ -46,6 +47,11 @@ pub struct InputTileControls<'a> {
     /// after the EQ and before the DC blocker; `None` runs no stage, bit-identical to a pipeline
     /// without it. The same value for every channel.
     pub loudness: Option<LoudnessControls>,
+    /// The crossfeed stage of this block, run on the caller's thread after decimation and before the
+    /// dispatch (stereo pools only, at the pool's
+    /// [`input_baseband_rate`](super::ChannelWorkerPool::input_baseband_rate)); `None` runs no stage,
+    /// bit-identical to a pipeline without it. The workers never see it.
+    pub crossfeed: Option<CrossfeedControls>,
 }
 
 /// The parametric EQ of one dispatch. The chain runs per channel at the cascade input rate, after the

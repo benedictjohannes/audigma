@@ -20,11 +20,13 @@ use std::hint::black_box;
 use std::io::Write;
 use std::time::Instant;
 
+use audigma_dsp::crossfeed::{CrossfeedParams, CrossfeedState};
 use audigma_dsp::{
     Apodization, CompiledEq, DitherType, DsdBitRateHz, EQ_MAX_FILTERS_PER_PRESET,
     EQ_MAX_SECTIONS_PER_CHANNEL, EqFilter, EqFilterType, FilterPhase, ModulatorNtf, OverloadPolicy,
     PcmRateHz, PreampMode, SampleFormat, ScopedFtzDaz, TargetRateSpec,
 };
+use audigma_engine::CrossfeedSlew;
 use audigma_engine::{
     ChannelInputDecimator, DsdDecodeConfig, EqControls, FrameGain, GainRamp, InputDspConfig,
     InputResampling, InputTileControls, LoudnessSlew, LoudnessTarget, PipelineTopology,
@@ -422,6 +424,7 @@ fn run(a: &Args) {
                     drift_ppm: 0.0,
                     eq,
                     loudness,
+                    crossfeed: None,
                 };
                 processor
                     .process_input_pcm(&[black_box(block)], controls)
@@ -436,6 +439,7 @@ fn run(a: &Args) {
                     drift_ppm: 0.0,
                     eq,
                     loudness,
+                    crossfeed: None,
                 };
                 processor
                     .process_input_dsd(&[black_box(block)], controls)
@@ -563,11 +567,45 @@ fn run(a: &Args) {
     }
 }
 
+/// Crossfeed load of the timed `benchmark-decimation` tiles (`--crossfeed`): the controller and the
+/// stereo stage the pool runs after decimation, timed apart from the decimation.
+#[derive(Clone, Copy, PartialEq)]
+enum CrossfeedLoad {
+    /// No stage: the production path without crossfeed.
+    Off,
+    /// A settled static stage (Bauer, 700 Hz, 4.5 dB): two one-pole paths per channel per sample.
+    Static,
+    /// The target flips every two tiles between the widest designs (Bauer 300 Hz / 1 dB and Meier
+    /// 2 kHz / 15 dB), so the stage glides in every tile: the worst case, one blend and one peak
+    /// search per sub-block on top of the static stage.
+    Glide,
+}
+
+impl CrossfeedLoad {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Static => "static",
+            Self::Glide => "glide",
+        }
+    }
+
+    /// The target of tile `tile`.
+    fn target(self, tile: usize) -> CrossfeedParams {
+        match self {
+            Self::Glide if (tile / 2) % 2 == 1 => CrossfeedParams::meier(2000.0, 15.0),
+            Self::Glide => CrossfeedParams::bauer(300.0, 1.0),
+            _ => CrossfeedParams::BAUER_DEFAULT,
+        }
+    }
+}
+
 struct DecimationArgs {
     input: String,
     blocks: usize,
     pin: bool,
     out_json: Option<String>,
+    crossfeed: CrossfeedLoad,
 }
 
 fn parse_decimation(args: &[String]) -> DecimationArgs {
@@ -576,6 +614,7 @@ fn parse_decimation(args: &[String]) -> DecimationArgs {
         blocks: crate::DEFAULT_BENCH_BLOCKS,
         pin: false,
         out_json: None,
+        crossfeed: CrossfeedLoad::Off,
     };
     let mut i = 1;
     while i < args.len() {
@@ -591,6 +630,15 @@ fn parse_decimation(args: &[String]) -> DecimationArgs {
                 assert!(a.blocks > 0, "--blocks must be positive");
             }
             "--pin" => a.pin = true,
+            "--crossfeed" => {
+                i += 1;
+                a.crossfeed = match args[i].as_str() {
+                    "off" => CrossfeedLoad::Off,
+                    "static" => CrossfeedLoad::Static,
+                    "glide" => CrossfeedLoad::Glide,
+                    other => panic!("Unknown crossfeed load: {other} (off|static|glide)"),
+                };
+            }
             "--out-json" => {
                 i += 1;
                 a.out_json = Some(args[i].clone());
@@ -609,6 +657,10 @@ fn parse_decimation(args: &[String]) -> DecimationArgs {
 /// the decoder to the rate `AudioStreamInfo::new_dsd` advertises (176.4 kHz for DSD64, 352.8 kHz
 /// above); `pcm192` runs the PCM decimator from 192 kHz to the 48 kHz tier (2 stages). The budget
 /// is the input time one tile spans.
+///
+/// `--crossfeed static|glide` adds the stereo crossfeed stage after the decimation (the controller and
+/// [`audigma_engine::CrossfeedControls::process`] on two copies of the tile, at the baseband rate) and
+/// reports its own time apart (`crossfeed_*_micros`); the block times then cover both.
 fn run_decimation(a: &DecimationArgs) {
     let pin_desc = if a.pin {
         crate::pin_like_runtime()
@@ -646,9 +698,14 @@ fn run_decimation(a: &DecimationArgs) {
         }
         Some(bit_rate) => (Vec::new(), dsd_stimulus(bit_rate, dsd_bytes)),
     };
+    let baseband_rate = PcmRateHz::new(input_rate.get() >> pcm_stages).expect("baseband rate");
+    let mut crossfeed_slew = CrossfeedSlew::new(baseband_rate);
+    let mut crossfeed_state = CrossfeedState::ZERO;
     let mut out = vec![0.0f64; TILE_BASEBAND_FRAMES];
-    let mut process_tile = |tile: usize| {
-        let tile = tile % LOOP_TILES;
+    let mut out_right = vec![0.0f64; TILE_BASEBAND_FRAMES];
+    // Returns the nanoseconds the crossfeed controller and stage took (0 without one).
+    let mut process_tile = |tile_index: usize| -> u64 {
+        let tile = tile_index % LOOP_TILES;
         let produced = if dsd.is_some() {
             let block = &dsd_in[tile * dsd_bytes..][..dsd_bytes];
             decimator.process_dsd(black_box(block), &mut out)
@@ -658,7 +715,21 @@ fn run_decimation(a: &DecimationArgs) {
         }
         .unwrap();
         assert_eq!(produced, TILE_BASEBAND_FRAMES);
+        let stage_ns = if a.crossfeed == CrossfeedLoad::Off {
+            0
+        } else {
+            // The second channel carries the same decimated tile.
+            out_right.copy_from_slice(&out);
+            let start = Instant::now();
+            let target = a.crossfeed.target(tile_index);
+            if let Some(controls) = crossfeed_slew.next(Some(&target), TILE_BASEBAND_FRAMES) {
+                controls.process(&mut crossfeed_state, &mut out, &mut out_right);
+            }
+            start.elapsed().as_nanos() as u64
+        };
         black_box(&out);
+        black_box(&out_right);
+        stage_ns
     };
 
     // The live loop's thread runs with flush-to-zero while it decimates.
@@ -667,11 +738,13 @@ fn run_decimation(a: &DecimationArgs) {
         process_tile(tile);
     }
     let mut block_times_ns = Vec::with_capacity(a.blocks);
+    let mut stage_times_ns = Vec::with_capacity(a.blocks);
     let total_start = Instant::now();
     for tile in 0..a.blocks {
         let block_start = Instant::now();
-        process_tile(tile);
+        let stage_ns = process_tile(WARMUP_TILES + tile);
         block_times_ns.push(block_start.elapsed().as_nanos() as u64);
+        stage_times_ns.push(stage_ns);
     }
     let total_elapsed = total_start.elapsed();
 
@@ -684,6 +757,11 @@ fn run_decimation(a: &DecimationArgs) {
     let p99_ns = block_times_ns[blocks * 99 / 100];
     let p999_ns = block_times_ns[blocks * 999 / 1000];
     let avg_ns = block_times_ns.iter().sum::<u64>() / blocks as u64;
+    stage_times_ns.sort_unstable();
+    let stage_avg_ns = stage_times_ns.iter().sum::<u64>() / blocks as u64;
+    let stage_p99_ns = stage_times_ns[blocks * 99 / 100];
+    let stage_p999_ns = stage_times_ns[blocks * 999 / 1000];
+    let stage_max_ns = stage_times_ns[blocks - 1];
 
     // Budget: the input time one tile spans.
     let audio_block_duration_sec = match dsd_bit_rate {
@@ -714,6 +792,11 @@ fn run_decimation(a: &DecimationArgs) {
   "max_micros": {:.3},
   "p99_percent_of_budget": {:.2},
   "p999_percent_of_budget": {:.2},
+  "crossfeed": "{}",
+  "crossfeed_avg_micros": {:.3},
+  "crossfeed_p99_micros": {:.3},
+  "crossfeed_p999_micros": {:.3},
+  "crossfeed_max_micros": {:.3},
   "placement": "{}"
 }}"#,
             a.input,
@@ -731,6 +814,11 @@ fn run_decimation(a: &DecimationArgs) {
             max_ns as f64 / 1000.0,
             percent_of_budget(p99_ns),
             percent_of_budget(p999_ns),
+            a.crossfeed.name(),
+            stage_avg_ns as f64 / 1000.0,
+            stage_p99_ns as f64 / 1000.0,
+            stage_p999_ns as f64 / 1000.0,
+            stage_max_ns as f64 / 1000.0,
             pin_desc,
         );
         let mut f = File::create(path).unwrap();

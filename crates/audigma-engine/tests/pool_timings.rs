@@ -109,6 +109,7 @@ fn interpolated_dsd_input_tiles_are_timed() {
                     drift_ppm: 0.0,
                     eq: EqControls::none(),
                     loudness: None,
+                    crossfeed: None,
                 },
             )
             .unwrap();

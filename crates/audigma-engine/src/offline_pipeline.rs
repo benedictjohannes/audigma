@@ -9,6 +9,7 @@
 //! - Tail management (`trim-to-duration` vs `preserve-tail`)
 //! - Container and transport packing (DSF, WAV, FLAC, Native DSD, DoP, Raw)
 
+use crate::crossfeed_slew::{CrossfeedControls, CrossfeedSlew};
 use crate::loudness_slew::{LoudnessControls, LoudnessSettings, LoudnessSlew, LoudnessTarget};
 use crate::offline_feed::InputFeeder;
 use crate::peak::measure_true_peak_pass1;
@@ -20,6 +21,7 @@ use crate::worker::{InputDspConfig, InputResampling};
 use audigma_dsp::DSD_IDLE_BYTE;
 use audigma_dsp::PcmQuantizer;
 use audigma_dsp::config::{DspConfiguration, SampleFormat, TargetFormat, TargetRateSpec};
+use audigma_dsp::crossfeed::CrossfeedParams;
 use audigma_dsp::ftz::ScopedFtzDaz;
 use audigma_dsp::rates::PcmRateHz;
 use audigma_dsp::{CompiledEq, PreampMode};
@@ -475,6 +477,8 @@ pub struct OfflinePipeline {
     eq: Option<CompiledEq>,
     /// Loudness compensation of the conversion (static: the user volume does not move offline).
     loudness: Option<LoudnessSettings>,
+    /// Crossfeed of the conversion (static; validated, at a rate the stage supports).
+    crossfeed: Option<CrossfeedParams>,
 }
 
 impl OfflinePipeline {
@@ -576,6 +580,7 @@ impl OfflinePipeline {
             container: None,
             eq,
             loudness: None,
+            crossfeed: None,
         })
     }
 
@@ -636,6 +641,36 @@ impl OfflinePipeline {
         self
     }
 
+    /// Runs the stereo crossfeed on the decimated input, static for the whole conversion (offline is
+    /// always stereo). The two-pass peak measurement runs the same stage, so the calibrated gain sees
+    /// its (at most 0 dB) preamp. A glide never happens offline: the stage starts at its design.
+    ///
+    /// # Errors
+    /// If the parameters are out of range, or the decimated input runs below the stage's lowest rate
+    /// ([`audigma_dsp::CROSSFEED_MIN_RATE_HZ`]).
+    pub fn with_crossfeed(mut self, params: CrossfeedParams) -> Result<Self, EngineError> {
+        params
+            .validate()
+            .map_err(|e| EngineError::Pipeline(format!("crossfeed: {e}")))?;
+        let rate = self.processor.crossfeed_rate();
+        if rate.get() < audigma_dsp::CROSSFEED_MIN_RATE_HZ {
+            return Err(EngineError::Pipeline(format!(
+                "crossfeed needs a decimated input rate of at least {} Hz; this conversion runs at {} Hz",
+                audigma_dsp::CROSSFEED_MIN_RATE_HZ,
+                rate.get()
+            )));
+        }
+        self.crossfeed = Some(params);
+        Ok(self)
+    }
+
+    /// The static controls of the crossfeed stage for this conversion.
+    fn crossfeed_controls(&self) -> Option<CrossfeedControls> {
+        let params = self.crossfeed?;
+        // The first call of the controller starts at its target: a static stage, no glide.
+        CrossfeedSlew::new(self.processor.crossfeed_rate()).next(Some(&params), 1)
+    }
+
     /// The static controls of the loudness stage for this conversion, `None` when it is off or the
     /// level is at or above the reference.
     fn loudness_controls(&self) -> Option<LoudnessControls> {
@@ -671,6 +706,7 @@ impl OfflinePipeline {
         // Held outside `self` so the feeder can borrow it while `self` is borrowed mutably.
         let eq = self.eq.take();
         let loudness = self.loudness_controls();
+        let crossfeed = self.crossfeed_controls();
         let target_spec = self.plan.stream_spec.target;
         let is_dsd = matches!(target_spec, TargetRateSpec::Dsd { .. });
 
@@ -690,6 +726,7 @@ impl OfflinePipeline {
                     self.raw_dsd,
                     eq.as_ref(),
                     loudness,
+                    crossfeed,
                     &self.plan.dsp_config,
                 )?;
                 (peak_result.calibrated_gain_db, Some(peak_result.peak_dbfs))
@@ -736,7 +773,13 @@ impl OfflinePipeline {
             input.metadata().cloned(),
         )?;
 
-        let mut feeder = InputFeeder::new(&self.processor, self.raw_dsd, eq.as_ref(), loudness);
+        let mut feeder = InputFeeder::new(
+            &self.processor,
+            self.raw_dsd,
+            eq.as_ref(),
+            loudness,
+            crossfeed,
+        );
         let mut total_input_frames = 0u64;
 
         // Step 3: Stream Processing Loop. Decimation, the pre-modulator gain, rational

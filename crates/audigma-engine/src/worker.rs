@@ -22,6 +22,7 @@ pub use input::{
 pub use waiter::{WaitFn, Waiter, WakeFn};
 
 use crate::cpu::ThreadPlacement;
+use crate::crossfeed_slew::CrossfeedControls;
 use crate::decimator::ChannelInputDecimator;
 use crate::gain_slew::GainRamp;
 use crate::lifecycle::FrameGain;
@@ -31,6 +32,7 @@ use crate::traits::EngineError;
 use audigma_dsp::config::{
     AppliedApodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy,
 };
+use audigma_dsp::crossfeed::CrossfeedState;
 use audigma_dsp::fir::HalfBandCascade;
 use audigma_dsp::ftz::ScopedFtzDaz;
 use audigma_dsp::modulator::Modulator;
@@ -487,6 +489,7 @@ impl InputControlBuffer {
             drift_ppm: f64::from_bits(self.drift_ppm.load(Ordering::Relaxed)),
             eq: EqControls { current, fade },
             loudness: unsafe { *self.loudness.get() },
+            crossfeed: None,
         }
     }
 }
@@ -897,6 +900,9 @@ pub struct ChannelWorkerPool {
     /// ([`PoolTimings`]) exclude it; the caller's timed wrapper covers it.
     input_decimators: Vec<ChannelInputDecimator>,
     pcm_residue_frames: usize,
+    /// Integrator states of the crossfeed stage, which runs on the caller's thread after decimation
+    /// ([`InputTileControls::crossfeed`]); zero whenever the stage did not run.
+    crossfeed_state: CrossfeedState,
     dsd_residue_bytes: usize,
     coordinator_spin: bool,
     timings: Arc<PoolTimings>,
@@ -1112,6 +1118,7 @@ impl ChannelWorkerPool {
             input_bounds: shape.input_bounds,
             input_controls: shape.input_controls,
             input_decimators: shape.input_decimators,
+            crossfeed_state: CrossfeedState::ZERO,
             pcm_residue_frames: 0,
             dsd_residue_bytes: 0,
             coordinator_spin,
@@ -1205,6 +1212,7 @@ impl ChannelWorkerPool {
         self.input_bounds = shape.input_bounds;
         self.input_controls = shape.input_controls;
         self.input_decimators = shape.input_decimators;
+        self.crossfeed_state.reset();
         self.pcm_residue_frames = 0;
         self.dsd_residue_bytes = 0;
         self.last_frames = 0;
@@ -1308,6 +1316,20 @@ impl ChannelWorkerPool {
     #[inline]
     pub fn cascade_input_rate(&self) -> PcmRateHz {
         self.cascade_input_rate
+    }
+
+    /// Rate of the decimated input, ahead of the SRC: the rate the crossfeed stage runs at and the
+    /// [`CrossfeedControls`] must be designed for ([`crate::PipelineTopology::baseband_rate`]).
+    /// The SRC's input rate with an SRC, else [`cascade_input_rate`](Self::cascade_input_rate).
+    #[inline]
+    pub fn input_baseband_rate(&self) -> PcmRateHz {
+        match self.input_config.map(|config| config.resampling) {
+            Some(
+                InputResampling::Rational { input_rate, .. }
+                | InputResampling::Adaptive { input_rate, .. },
+            ) => input_rate,
+            _ => self.cascade_input_rate,
+        }
     }
 
     /// Length in EQ-site samples of the crossfade between two EQ chains at this pool's cascade input
@@ -1567,6 +1589,21 @@ impl ChannelWorkerPool {
                 )));
             }
         }
+        if let Some(crossfeed) = controls.crossfeed {
+            if self.channels() != 2 {
+                return Err(EngineError::Pipeline(format!(
+                    "crossfeed needs 2 channels; the pool runs {}",
+                    self.channels()
+                )));
+            }
+            if crossfeed.rate != self.input_baseband_rate() {
+                return Err(EngineError::Pipeline(format!(
+                    "crossfeed designed for {} Hz; the pool's decimated input runs at {} Hz",
+                    crossfeed.rate.get(),
+                    self.input_baseband_rate().get()
+                )));
+            }
+        }
         // The synchronous dispatch API guarantees the previous job is complete.
         unsafe { self.input_controls.as_ref().unwrap().publish(controls) };
         Ok(())
@@ -1617,6 +1654,7 @@ impl ChannelWorkerPool {
         &mut self,
         inputs: &[&[T]],
         baseband_frames: usize,
+        crossfeed: Option<&CrossfeedControls>,
         decimate: impl Fn(&mut ChannelInputDecimator, &[T], &mut [f64]) -> Result<usize, EngineError>,
     ) -> Result<(), EngineError> {
         let _ftz = ScopedFtzDaz::new();
@@ -1635,6 +1673,17 @@ impl ChannelWorkerPool {
                 });
             }
         }
+        match crossfeed {
+            Some(controls) => {
+                // SAFETY: as above; the two channels' buffers are distinct allocations, and the
+                // control check guarantees exactly two channels.
+                let left = unsafe { &mut *self.channel_buffers[0].in_buf.get() };
+                let right = unsafe { &mut *self.channel_buffers[1].in_buf.get() };
+                let (left, right) = (&mut left[..baseband_frames], &mut right[..baseband_frames]);
+                controls.process(&mut self.crossfeed_state, left, right);
+            }
+            None => self.crossfeed_state.reset(),
+        }
         Ok(())
     }
 
@@ -1646,10 +1695,11 @@ impl ChannelWorkerPool {
         cmd: u32,
         inputs: &[&[T]],
         baseband_frames: usize,
+        crossfeed: Option<&CrossfeedControls>,
         decimate: impl Fn(&mut ChannelInputDecimator, &[T], &mut [f64]) -> Result<usize, EngineError>,
         advance: impl FnOnce(&mut Self),
     ) -> Result<usize, EngineError> {
-        let decimated = self.decimate_inputs(inputs, baseband_frames, decimate);
+        let decimated = self.decimate_inputs(inputs, baseband_frames, crossfeed, decimate);
         advance(self);
         if let Err(err) = decimated {
             // SAFETY: nothing was dispatched, so no worker holds the published controls.
@@ -1671,10 +1721,12 @@ impl ChannelWorkerPool {
         let baseband_frames = self.pcm_baseband_frames(frames)?;
         self.publish_input_controls(controls, baseband_frames)?;
         let divider = self.input_bounds.unwrap().pcm_divider;
+        let crossfeed = controls.crossfeed;
         self.decimate_and_dispatch(
             cmd,
             inputs,
             baseband_frames,
+            crossfeed.as_ref(),
             |decimator, input, out| decimator.process_pcm(input, out),
             |pool| pool.pcm_residue_frames = (pool.pcm_residue_frames + frames) % divider,
         )
@@ -1716,10 +1768,12 @@ impl ChannelWorkerPool {
         let baseband_frames = self.dsd_baseband_frames(bytes)?;
         self.publish_input_controls(controls, baseband_frames)?;
         let bounds = self.input_bounds.unwrap();
+        let crossfeed = controls.crossfeed;
         self.decimate_and_dispatch(
             cmd,
             inputs,
             baseband_frames,
+            crossfeed.as_ref(),
             |decimator, input, out| decimator.process_dsd(input, out),
             |pool| {
                 pool.pcm_residue_frames =
@@ -1756,6 +1810,7 @@ impl ChannelWorkerPool {
         for decimator in &mut self.input_decimators {
             decimator.reset();
         }
+        self.crossfeed_state.reset();
         self.pcm_residue_frames = 0;
         self.dsd_residue_bytes = 0;
         Ok(())

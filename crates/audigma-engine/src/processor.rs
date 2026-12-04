@@ -335,6 +335,13 @@ impl TileProcessor {
         self.tile_baseband_frames
     }
 
+    /// Rate of the decimated input, ahead of the SRC: what a [`crate::CrossfeedSlew`] must design at
+    /// ([`ChannelWorkerPool::input_baseband_rate`]).
+    #[inline]
+    pub fn crossfeed_rate(&self) -> audigma_dsp::rates::PcmRateHz {
+        self.worker_pool.input_baseband_rate()
+    }
+
     /// Returns the real-time deadline budget for a full baseband tile, or `None` in offline mode.
     #[inline]
     pub fn tile_budget(&self) -> Option<Duration> {

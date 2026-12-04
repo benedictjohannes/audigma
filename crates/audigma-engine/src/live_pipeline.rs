@@ -15,6 +15,7 @@
 //! - Monitored live telemetry exported via shared state.
 
 use crate::asrc::{ClockDriftConfig, ClockDriftController, ClockDriftError, DriftMode};
+use crate::crossfeed_slew::CrossfeedSlew;
 use crate::eq_resolver::{EqResolver, EqSlot};
 use crate::gain_slew::GainSlew;
 use crate::late::{HeadroomSource, LateCounterSource, LateCounters, LateTileMonitor};
@@ -32,6 +33,7 @@ use crate::worker::{
 };
 use audigma_dsp::VolumeLevel;
 use audigma_dsp::config::{SampleFormat, TargetRateSpec};
+use audigma_dsp::crossfeed::{CrossfeedParams, CrossfeedProblem, CrossfeedVariant};
 use audigma_dsp::ftz::ScopedFtzDaz;
 use audigma_dsp::rates::PcmRateHz;
 use audigma_dsp::{CompiledEq, PcmQuantizer, PreampMode};
@@ -273,6 +275,20 @@ pub struct EqStatus {
     pub preamp_db: Option<f64>,
 }
 
+/// What the crossfeed stage does ([`DaemonControlHandle::crossfeed_status`]).
+///
+/// The values describe the stage at the end of the most recent dispatch of the streaming loop; they are
+/// inactive and 0 dB while no stream runs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrossfeedStatus {
+    /// The stage ran (or glided, also out to the bypass) in the most recent dispatch.
+    pub active: bool,
+    /// The target parameters; `None` when the stage is switched off.
+    pub params: Option<CrossfeedParams>,
+    /// Preamp of the design the stage ends the most recent dispatch with, dB, at most 0.
+    pub preamp_db: f64,
+}
+
 /// Loudness compensation state of the running stage (`None` in [`DaemonTelemetry::loudness`] when the
 /// stage is off and fully dropped out).
 ///
@@ -502,6 +518,7 @@ pub struct DaemonControlHandle {
     daemon_start: Instant,
     eq: Arc<EqChannel>,
     loudness: Arc<LoudnessChannel>,
+    crossfeed: Arc<CrossfeedChannel>,
 }
 
 /// [`LoudnessSettings`] as atomics: the apply thread stores, the streaming loop loads once per tile.
@@ -609,6 +626,85 @@ impl LoudnessChannel {
 struct LoudnessRun<'a>(&'a LoudnessChannel);
 
 impl Drop for LoudnessRun<'_> {
+    fn drop(&mut self) {
+        self.0.clear_published();
+    }
+}
+
+/// The crossfeed target as atomics: the apply thread stores ([`DaemonControlHandle::set_crossfeed`]), the
+/// streaming loop loads once per tile and glides toward it ([`CrossfeedSlew`]). The fields are
+/// independent: a torn read mixes two adjacent valid settings (each value was validated alone and the
+/// ranges do not depend on one another), and the stage glides toward whatever it reads.
+///
+/// The `published_*` fields run the other way: the streaming loop stores once per tile
+/// ([`Self::publish`]) and [`DaemonControlHandle::crossfeed_status`] reads them.
+struct CrossfeedChannel {
+    enabled: AtomicBool,
+    variant: AtomicU8,
+    cutoff_hz: AtomicU64,
+    feed_db: AtomicU64,
+    /// The stage ran (or glided) in the last published tile.
+    published_active: AtomicBool,
+    /// Preamp of the design at the end of the last published tile, dB.
+    published_preamp_db: AtomicU64,
+}
+
+impl CrossfeedChannel {
+    fn new() -> Self {
+        let d = CrossfeedParams::default();
+        Self {
+            enabled: AtomicBool::new(false),
+            variant: AtomicU8::new(Self::variant_bits(d.variant)),
+            cutoff_hz: AtomicU64::new(d.cutoff_hz.to_bits()),
+            feed_db: AtomicU64::new(d.feed_db.to_bits()),
+            published_active: AtomicBool::new(false),
+            published_preamp_db: AtomicU64::new(0.0f64.to_bits()),
+        }
+    }
+
+    fn variant_bits(variant: CrossfeedVariant) -> u8 {
+        match variant {
+            CrossfeedVariant::Bauer => 0,
+            CrossfeedVariant::Meier => 1,
+        }
+    }
+
+    fn variant_from_bits(bits: u8) -> CrossfeedVariant {
+        match bits {
+            1 => CrossfeedVariant::Meier,
+            _ => CrossfeedVariant::Bauer,
+        }
+    }
+
+    /// The target: `None` while the stage is switched off.
+    fn target(&self) -> Option<CrossfeedParams> {
+        self.enabled
+            .load(Ordering::Acquire)
+            .then(|| CrossfeedParams {
+                variant: Self::variant_from_bits(self.variant.load(Ordering::Relaxed)),
+                cutoff_hz: load_f64(&self.cutoff_hz),
+                feed_db: load_f64(&self.feed_db),
+            })
+    }
+
+    /// Publishes the controller's state at the end of the tile the loop just dispatched. No allocation.
+    fn publish(&self, slew: &CrossfeedSlew) {
+        store_f64(&self.published_preamp_db, slew.preamp_db());
+        self.published_active
+            .store(slew.active(), Ordering::Release);
+    }
+
+    /// Forgets the published values (a run ended).
+    fn clear_published(&self) {
+        self.published_active.store(false, Ordering::Release);
+        store_f64(&self.published_preamp_db, 0.0);
+    }
+}
+
+/// Clears the published crossfeed status when a streaming run ends, on every exit path.
+struct CrossfeedRun<'a>(&'a CrossfeedChannel);
+
+impl Drop for CrossfeedRun<'_> {
     fn drop(&mut self) {
         self.0.clear_published();
     }
@@ -772,6 +868,7 @@ impl DaemonControlHandle {
             daemon_start: Instant::now(),
             eq: Arc::new(EqChannel::new()),
             loudness: Arc::new(LoudnessChannel::new()),
+            crossfeed: Arc::new(CrossfeedChannel::new()),
         }
     }
 
@@ -996,6 +1093,47 @@ impl DaemonControlHandle {
         store_f64(&l.strength, settings.strength);
         store_f64(&l.cap_db, settings.cap_db);
         l.enabled.store(settings.enabled, Ordering::Release);
+    }
+
+    /// Publishes the crossfeed target: `Some` switches the stage on with these parameters, `None`
+    /// switches it off. The streaming loop reads it every tile; a change is a 20 ms glide
+    /// ([`CrossfeedSlew`]), never a step. The parameters are validated first and a refusal leaves
+    /// the target as it was. A stereo stream is the caller's concern: the stage refuses another
+    /// channel count before dispatch, which ends the run like any other control error.
+    ///
+    /// `None` keeps the last parameters, so a later `Some` with the same values needs no re-set.
+    pub fn set_crossfeed(&self, params: Option<CrossfeedParams>) -> Result<(), CrossfeedProblem> {
+        let c = &self.crossfeed;
+        match params {
+            Some(p) => {
+                p.validate()?;
+                c.variant
+                    .store(CrossfeedChannel::variant_bits(p.variant), Ordering::Relaxed);
+                store_f64(&c.cutoff_hz, p.cutoff_hz);
+                store_f64(&c.feed_db, p.feed_db);
+                c.enabled.store(true, Ordering::Release);
+            }
+            None => c.enabled.store(false, Ordering::Release),
+        }
+        Ok(())
+    }
+
+    /// The crossfeed target as last published: `None` while off (also before the first set).
+    #[inline]
+    pub fn crossfeed(&self) -> Option<CrossfeedParams> {
+        self.crossfeed.target()
+    }
+
+    /// What the crossfeed stage does now, for telemetry: it runs (or glides) in the most recent
+    /// dispatch of the streaming loop, the target, and the preamp of its design at the end of that
+    /// dispatch. Inactive with 0 dB while no stream runs.
+    pub fn crossfeed_status(&self) -> CrossfeedStatus {
+        let c = &self.crossfeed;
+        CrossfeedStatus {
+            active: c.published_active.load(Ordering::Acquire),
+            params: c.target(),
+            preamp_db: load_f64(&c.published_preamp_db),
+        }
     }
 
     /// The loudness settings as last published ([`LoudnessSettings::default`] before the first).
@@ -1650,6 +1788,8 @@ impl LivePipeline {
 
         // The loudness status describes this run only: `_loudness_run` clears it on every exit.
         let _loudness_run = LoudnessRun(&control.loudness);
+        // The crossfeed status describes this run only: `_crossfeed_run` clears it on every exit.
+        let _crossfeed_run = CrossfeedRun(&control.crossfeed);
 
         // The EQ site is live from here to every exit of this run; `eq_run` hands the return queue's
         // producer back and clears the site on drop.
@@ -1841,6 +1981,8 @@ impl LivePipeline {
         let mut gain_slew = GainSlew::new();
         // The loudness stage's loop side, designing at the EQ-site rate; allocation-free per tile.
         let mut loudness_slew = LoudnessSlew::new(self.topology.intermediate_rate);
+        // The crossfeed stage's loop side, designing at the decimated-input rate (where the stage runs).
+        let mut crossfeed_slew = CrossfeedSlew::new(self.topology.baseband_rate());
         let mut pending_rebuild = false;
         if !control
             .telemetry
@@ -2123,6 +2265,9 @@ impl LivePipeline {
             control
                 .loudness
                 .publish(loudness.is_some(), reference_db, &loudness_slew);
+            let crossfeed_target = control.crossfeed();
+            let crossfeed = crossfeed_slew.next(crossfeed_target.as_ref(), baseband_frames);
+            control.crossfeed.publish(&crossfeed_slew);
             let controls = InputTileControls {
                 frame_gains: &frame_gains[..baseband_frames],
                 gain: gain_slew.next(
@@ -2134,6 +2279,7 @@ impl LivePipeline {
                 drift_ppm: current_drift_ppm,
                 eq: eq_resolver.begin(&control.eq.slot, &control.eq.generation, eq_returns),
                 loudness,
+                crossfeed,
             };
             let t_dsp0 = Instant::now();
             let proc_len = if read_raw_dsd {

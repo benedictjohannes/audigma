@@ -11,6 +11,7 @@
 
 pub mod asrc;
 pub mod cpu;
+pub mod crossfeed_slew;
 pub mod decimator;
 pub mod eq_resolver;
 pub mod gain_slew;
@@ -36,6 +37,7 @@ pub use asrc::{ClockDriftConfig, ClockDriftController, ClockDriftError, DriftMod
 pub use cpu::{
     CpuInfo, CpuTopology, Placement, PlacementError, ThreadPlacement, resolve as resolve_placement,
 };
+pub use crossfeed_slew::{CROSSFEED_GLIDE_SECS, CrossfeedControls, CrossfeedSlew};
 pub use decimator::{ChannelDecimatorPool, ChannelInputDecimator};
 pub use gain_slew::{GAIN_SLEW_DB_PER_SEC, GainRamp, GainSlew, MUTE_FADE_SECS};
 pub use late::{
@@ -46,9 +48,9 @@ pub use lifecycle::{
     BlockAction, FrameGain, IdleCarrierFormat, LifecycleController, LifecycleState,
 };
 pub use live_pipeline::{
-    ConfigState, ConfigStatus, DaemonControlHandle, DaemonOutputFormat, DaemonState,
-    DaemonTelemetry, DaemonVolumeMode, DspSession, EqSelection, EqStatus, LivePipeline,
-    LoudnessStatus, PauseReason, StreamExitReason,
+    ConfigState, ConfigStatus, CrossfeedStatus, DaemonControlHandle, DaemonOutputFormat,
+    DaemonState, DaemonTelemetry, DaemonVolumeMode, DspSession, EqSelection, EqStatus,
+    LivePipeline, LoudnessStatus, PauseReason, StreamExitReason,
 };
 pub use loudness_slew::{
     LoudnessBank, LoudnessControls, LoudnessSettings, LoudnessSlew, LoudnessTarget,

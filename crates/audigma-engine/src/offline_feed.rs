@@ -1,12 +1,14 @@
 //! Coordinator-side feeding for offline conversion.
 //!
 //! Offline reuses the live worker input stage (`process_input_pcm` / `process_input_dsd`):
-//! DSD decoding, PCM decimation, the constant pre-modulator gain, rational SRC and the EQ all
-//! run inside the channel workers, exactly as in the live loop. The feeder only reads stereo
+//! DSD decoding, PCM decimation, the crossfeed (on the caller's thread, after decimation), the
+//! constant pre-modulator gain, rational SRC and the EQ all run exactly as in the live loop. The
+//! feeder only reads stereo
 //! blocks from the input and dispatches them with a constant [`FrameGain::Preserve`]
 //! envelope (no lifecycle ramps offline) and the same EQ chain in every block (no fades
 //! offline).
 
+use crate::crossfeed_slew::CrossfeedControls;
 use crate::gain_slew::GainRamp;
 use crate::lifecycle::FrameGain;
 use crate::loudness_slew::LoudnessControls;
@@ -29,17 +31,20 @@ pub(crate) struct InputFeeder<'e> {
     raw_dsd: bool,
     eq: Option<&'e CompiledEq>,
     loudness: Option<LoudnessControls>,
+    crossfeed: Option<CrossfeedControls>,
 }
 
 impl<'e> InputFeeder<'e> {
     /// `raw_dsd`: read raw DSD bytes (`read_dsd_bytes`) instead of decoded PCM. The
     /// processor must have been built with a matching `InputDspConfig::dsd`. `eq` runs in
-    /// every block, including the silence flush, and so does the static `loudness` stage.
+    /// every block, including the silence flush, and so does the static `loudness` and `crossfeed`
+    /// stage.
     pub(crate) fn new(
         processor: &TileProcessor,
         raw_dsd: bool,
         eq: Option<&'e CompiledEq>,
         loudness: Option<LoudnessControls>,
+        crossfeed: Option<CrossfeedControls>,
     ) -> Self {
         let capacity = processor.input_frame_capacity();
         let dsd_capacity = if raw_dsd {
@@ -59,6 +64,7 @@ impl<'e> InputFeeder<'e> {
             raw_dsd,
             eq,
             loudness,
+            crossfeed,
         }
     }
 
@@ -155,6 +161,7 @@ impl<'e> InputFeeder<'e> {
             drift_ppm: 0.0,
             eq: EqControls::current(self.eq),
             loudness: self.loudness,
+            crossfeed: self.crossfeed,
         }
     }
 }

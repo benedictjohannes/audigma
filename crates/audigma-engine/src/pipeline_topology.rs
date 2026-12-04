@@ -129,6 +129,17 @@ impl PipelineTopology {
         1 << self.decimation_stages
     }
 
+    /// Rate of the decimated input, where the SRC (when any) starts and the crossfeed stage runs:
+    /// the intermediate rate after decimation, else the input rate.
+    #[inline]
+    pub const fn baseband_rate(&self) -> PcmRateHz {
+        if self.decimation_stages > 0 {
+            self.intermediate_rate
+        } else {
+            self.input_rate
+        }
+    }
+
     /// Rate stage 0 of the interpolation cascade runs from, or `None` without interpolation stages;
     /// it decides which stage-0 filter an apodization setting runs (`Design.md §4.2`).
     #[inline]

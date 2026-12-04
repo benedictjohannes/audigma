@@ -506,6 +506,7 @@ fn dispatch(
         drift_ppm: 0.0,
         eq,
         loudness: None,
+        crossfeed: None,
     };
     if signals.raw_dsd {
         let inputs = [&signals.dsd[0][..size], &signals.dsd[1][..size]];
@@ -947,6 +948,7 @@ fn incoming_chain_must_match_the_pool_channels_and_rate() {
                 drift_ppm: 0.0,
                 eq,
                 loudness: None,
+                crossfeed: None,
             },
         )
     };

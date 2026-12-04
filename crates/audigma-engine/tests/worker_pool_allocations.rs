@@ -155,6 +155,7 @@ fn check_input_dsp_allocations() {
                     drift_ppm: 0.0,
                     eq: eq(0),
                     loudness: None,
+                    crossfeed: None,
                 },
             )
             .unwrap();
@@ -171,6 +172,7 @@ fn check_input_dsp_allocations() {
                     drift_ppm: -500.0,
                     eq: eq(n),
                     loudness: None,
+                    crossfeed: None,
                 },
             )
             .unwrap();
@@ -185,6 +187,7 @@ fn check_input_dsp_allocations() {
                     drift_ppm: 500.0,
                     eq: eq(n),
                     loudness: None,
+                    crossfeed: None,
                 },
             )
             .unwrap();
@@ -214,6 +217,7 @@ fn check_input_dsp_allocations() {
                     drift_ppm: 0.0,
                     eq,
                     loudness: None,
+                    crossfeed: None,
                 },
             )
             .unwrap();
@@ -227,6 +231,7 @@ fn check_input_dsp_allocations() {
                 drift_ppm: 0.0,
                 eq: eq(2),
                 loudness: None,
+                crossfeed: None,
             },
         )
         .unwrap();

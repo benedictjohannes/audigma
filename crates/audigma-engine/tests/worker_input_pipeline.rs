@@ -326,6 +326,7 @@ fn pcm_input_workers_match_serial_decimation_gain_and_src() {
                             drift_ppm: [-500.0, 0.0, 500.0][block % 3],
                             eq: EqControls::none(),
                             loudness: None,
+                            crossfeed: None,
                         };
                         let frames = pool
                             .process_input_pcm(
@@ -429,6 +430,7 @@ fn dsd64_to_dsd512_workers_match_serial_pipeline_bit_exactly() {
                             drift_ppm: [-500.0, 0.0, 500.0][block % 3],
                             eq: EqControls::none(),
                             loudness: None,
+                            crossfeed: None,
                         };
                         let frames = pool
                             .process_input_dsd(&[&left[..bytes], &right[..bytes]], controls)
@@ -520,6 +522,7 @@ fn raw_dsd_pcm_downsampling_and_synthetic_drains_preserve_both_residues() {
             drift_ppm: 500.0,
             eq: EqControls::none(),
             loudness: None,
+            crossfeed: None,
         };
         let frames = pool
             .process_input_dsd(&[&input[..bytes], &input[..bytes]], controls)
@@ -542,6 +545,7 @@ fn raw_dsd_pcm_downsampling_and_synthetic_drains_preserve_both_residues() {
             drift_ppm: 500.0,
             eq: EqControls::none(),
             loudness: None,
+            crossfeed: None,
         };
         let frames = pool.process_input_pcm(&[&zeros, &zeros], controls).unwrap();
         for (ch, channel) in serial.iter_mut().enumerate() {
@@ -582,6 +586,7 @@ fn input_job_validation_does_not_consume_residue_or_change_phase() {
         drift_ppm: 0.0,
         eq: EqControls::none(),
         loudness: None,
+        crossfeed: None,
     };
     assert!(pool.process_input_dsd(&[&[0x69]], controls).is_err());
     assert!(pool.process_input_dsd(&[&[0x69], &[]], controls).is_err());
@@ -739,6 +744,7 @@ fn modulation_errors_still_account_for_consumed_input_residue() {
                 drift_ppm: 0.0,
                 eq: EqControls::none(),
                 loudness: None,
+                crossfeed: None,
             },
         ),
         Err(audigma_engine::EngineError::Modulator(_))
@@ -757,6 +763,7 @@ fn modulation_errors_still_account_for_consumed_input_residue() {
                 drift_ppm: 0.0,
                 eq: EqControls::none(),
                 loudness: None,
+                crossfeed: None,
             },
         ),
         Err(audigma_engine::EngineError::Modulator(_))
@@ -811,6 +818,7 @@ fn early_dispatch_reuses_exactly_one_thread_per_channel() {
             drift_ppm: 0.0,
             eq: EqControls::none(),
             loudness: None,
+            crossfeed: None,
         },
     )
     .unwrap();
@@ -855,6 +863,7 @@ fn worker_termination_completes_surviving_jobs_and_rejects_reuse() {
         drift_ppm: 0.0,
         eq: EqControls::none(),
         loudness: None,
+        crossfeed: None,
     };
     assert!(matches!(
         pool.process_input_pcm(&[&input, &input], controls),
@@ -919,6 +928,7 @@ fn input_dsp_timing_counts_one_job_and_uses_pre_src_duration() {
                 drift_ppm: 0.0,
                 eq: EqControls::none(),
                 loudness: None,
+                crossfeed: None,
             },
         )
         .unwrap();
@@ -954,6 +964,7 @@ fn eq_controls<'a>(gains: &'a [FrameGain], chain: Option<&'a CompiledEq>) -> Inp
         drift_ppm: 0.0,
         eq: EqControls::current(chain),
         loudness: None,
+        crossfeed: None,
     }
 }
 

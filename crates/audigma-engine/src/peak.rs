@@ -8,6 +8,7 @@
 //! are part of the measurement) to measure the true inter-sample peak `P` in dBFS, solving
 //! `gain_db = min(configured_gain_db, L - M - P)` per Design.md §4.4.
 
+use crate::crossfeed_slew::CrossfeedControls;
 use crate::loudness_slew::LoudnessControls;
 use crate::offline_feed::InputFeeder;
 use crate::processor::TileProcessor;
@@ -32,8 +33,9 @@ pub struct Pass1PeakResult {
 
 /// Measures the true inter-sample peak across the LTI interpolation cascade.
 ///
-/// Runs the processor's own input stage (decimation, SRC) at unity gain, then `eq` and the static
-/// `loudness` stage (what pass 2 runs, so the measured peak includes them), and stops after the cascade, before any modulator. The
+/// Runs the processor's own input stage (decimation, then the static `crossfeed`, SRC) at unity gain,
+/// then `eq` and the static `loudness` stage (what pass 2 runs, so the measured peak includes them),
+/// and stops after the cascade, before any modulator. The
 /// processor must be configured with an input stage (`TileProcessor::new_with_input`); `raw_dsd`
 /// selects raw DSD reads when that stage decodes DSD. It is reset afterwards and `input` is rewound.
 pub fn measure_true_peak_pass1(
@@ -42,6 +44,7 @@ pub fn measure_true_peak_pass1(
     raw_dsd: bool,
     eq: Option<&CompiledEq>,
     loudness: Option<LoudnessControls>,
+    crossfeed: Option<CrossfeedControls>,
     dsp_config: &DspConfiguration,
 ) -> Result<Pass1PeakResult, EngineError> {
     if !input.can_rewind() {
@@ -49,7 +52,7 @@ pub fn measure_true_peak_pass1(
     }
 
     let mult = processor.rate_multiplier();
-    let mut feeder = InputFeeder::new(processor, raw_dsd, eq, loudness);
+    let mut feeder = InputFeeder::new(processor, raw_dsd, eq, loudness, crossfeed);
     let mut max_peak = 0.0f64;
     let mut total_frames = 0u64;
 

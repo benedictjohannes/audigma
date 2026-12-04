@@ -144,6 +144,7 @@ fn pass1_peak_and_gain_include_a_boosting_eq() {
         false,
         None,
         None,
+        None,
         &plan.dsp_config,
     )
     .unwrap();
@@ -152,6 +153,7 @@ fn pass1_peak_and_gain_include_a_boosting_eq() {
         &mut processor,
         false,
         Some(&chain),
+        None,
         None,
         &plan.dsp_config,
     )
@@ -316,6 +318,7 @@ fn pass1_peak_includes_the_loudness_stage() {
                 false,
                 None,
                 loudness,
+                None,
                 &plan.dsp_config,
             )
             .unwrap()

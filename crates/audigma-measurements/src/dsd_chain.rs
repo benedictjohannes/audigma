@@ -543,6 +543,7 @@ fn run(a: &Args) {
                         drift_ppm: 0.0,
                         eq: EqControls::current(eq.as_ref()),
                         loudness: None,
+                        crossfeed: None,
                     },
                 )
                 .unwrap();
@@ -561,6 +562,7 @@ fn run(a: &Args) {
                         drift_ppm: 0.0,
                         eq: EqControls::current(eq.as_ref()),
                         loudness: None,
+                        crossfeed: None,
                     },
                 )
                 .unwrap();

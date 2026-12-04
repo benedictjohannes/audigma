@@ -100,6 +100,7 @@ fn moving_loudness_allocates_nothing_in_steady_state() {
                 drift_ppm: 0.0,
                 eq: EqControls::none(),
                 loudness,
+                crossfeed: None,
             },
         )
         .unwrap();

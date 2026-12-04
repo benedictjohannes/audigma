@@ -92,6 +92,7 @@ fn run_with_gain(
             drift_ppm: 0.0,
             eq: EqControls::none(),
             loudness,
+            crossfeed: None,
         };
         processor
             .process_input_pcm_interpolated(&[block], controls)
