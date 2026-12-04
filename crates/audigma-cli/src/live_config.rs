@@ -22,13 +22,13 @@ use audigma_configurator::live::{
 };
 use audigma_configurator::writer::{self, CommentLevel, WriteOptions};
 use audigma_dsp::rates::PcmRateHz;
-use audigma_dsp::{CompiledEq, EqFilter, EqSlot, PreampMode};
+use audigma_dsp::{CompiledEq, EqFilter, EqSlot, PreampMode, VolumeLevel};
 use audigma_engine::{ConfigStatus, DaemonControlHandle, DaemonState, EqSelection, LivePipeline};
 use audigma_settings::{ApplyTier, Change, EqPreset, Settings, SettingsError};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CliError;
-use crate::ipc::Instance;
+use crate::ipc::{Instance, LoudnessReference};
 
 /// How long an apply waits for the supervisor or the loop thread to take a rebuild or session
 /// restart (they normally take it within one drain).
@@ -378,8 +378,67 @@ impl DaemonConfig {
         slot: EqSlot,
         preset: Option<String>,
     ) -> Result<ApplyReport, ConfigError> {
+        self.apply_edited(|new| new.set_eq_slot(slot, preset))
+    }
+
+    /// Applies the desired configuration with `loudness.enabled` set, like [`Self::set_eq`]
+    /// (`audigma set loudness`, the tray).
+    pub fn set_loudness(&self, enabled: bool) -> Result<ApplyReport, ConfigError> {
+        let _serial = lock(&self.apply_lock);
+        let result = self.apply_edited(|new| new.set_loudness_enabled(enabled));
+        if let Err(e) = &result {
+            log_apply_failed(e);
+        }
+        result
+    }
+
+    /// Applies the desired configuration with `loudness.reference_volume` set, like
+    /// [`Self::set_eq`]. [`LoudnessReference::Current`] is resolved here, under the apply lock,
+    /// to the live volume in the unit it is held in (a percent stays a percent). A volume the
+    /// reference cannot hold is refused by validation, not clamped.
+    pub fn set_loudness_reference(
+        &self,
+        reference: LoudnessReference,
+    ) -> Result<ApplyReport, ConfigError> {
+        let _serial = lock(&self.apply_lock);
+        let level = match reference {
+            LoudnessReference::Db(db) => VolumeLevel::Db(db),
+            LoudnessReference::Percent(p) => VolumeLevel::Percent(p),
+            LoudnessReference::Current => self
+                .control
+                .get_volume_percent()
+                .map(VolumeLevel::Percent)
+                .unwrap_or_else(|| VolumeLevel::Db(self.control.get_volume())),
+        };
+        let result = self
+            .apply_edited(|new| new.set_loudness_reference(level))
+            .map_err(|e| match (reference, e) {
+                (
+                    LoudnessReference::Current,
+                    ConfigError::Invalid {
+                        path: path @ Some(_),
+                        message,
+                    },
+                ) if path.as_deref() == Some("loudness.reference_volume") => ConfigError::Invalid {
+                    path,
+                    message: format!(
+                        "the current volume ({}) cannot be the reference: {message}",
+                        crate::commands::loudness::reference_given(level)
+                    ),
+                },
+                (_, e) => e,
+            });
+        if let Err(e) = &result {
+            log_apply_failed(e);
+        }
+        result
+    }
+
+    /// Applies a copy of the desired settings after `edit`: validated, revision bumped when it
+    /// changes something, the file untouched. The caller holds `apply_lock`.
+    fn apply_edited(&self, edit: impl FnOnce(&mut Settings)) -> Result<ApplyReport, ConfigError> {
         let mut new = lock(&self.state).desired.clone();
-        new.set_eq_slot(slot, preset);
+        edit(&mut new);
         new.validate()?;
         log_warnings(&new);
         self.apply_locked(new, None, false)

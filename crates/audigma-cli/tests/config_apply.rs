@@ -2,10 +2,12 @@
 //! that mirror `run_run` / `run_session` (no devices involved): sessions end on a session
 //! restart request, a rebuild request is answered like `prepare_current` does.
 
-use audigma_cli::ipc::{ControlClient, ControlServer, Instance, IpcRequest, IpcResponse};
+use audigma_cli::ipc::{
+    ControlClient, ControlServer, Instance, IpcRequest, IpcResponse, LoudnessReference,
+};
 use audigma_cli::live_config::{ApplySource, DaemonConfig, build_id};
 use audigma_configurator::live::{ApplyReport, ConfigDocument, ConfigError};
-use audigma_dsp::EqSlot;
+use audigma_dsp::{EqSlot, VolumeLevel};
 use audigma_engine::{ConfigState, DaemonControlHandle, DaemonOutputFormat, DaemonState};
 use audigma_settings::{ApplyTier, Settings};
 use std::path::PathBuf;
@@ -553,6 +555,112 @@ fn save_writes_the_selected_slot() {
     save(&f, false).unwrap();
     let text = std::fs::read_to_string(&f.path).unwrap();
     assert!(text.contains("primary = \"off\""), "{text}");
+}
+
+fn set_loudness(f: &Fixture, enabled: bool) -> Result<ApplyReport, ConfigError> {
+    applied(send(f, IpcRequest::SetLoudness { enabled }))
+}
+
+fn set_reference(f: &Fixture, reference: LoudnessReference) -> Result<ApplyReport, ConfigError> {
+    applied(send(f, IpcRequest::SetLoudnessReference { reference }))
+}
+
+fn applied(response: IpcResponse) -> Result<ApplyReport, ConfigError> {
+    match response {
+        IpcResponse::ConfigApplied(r) => Ok(*r),
+        IpcResponse::ConfigError(e) => Err(e),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn set_loudness_applies_live_and_leaves_the_file_alone() {
+    let f = fixture("setloud");
+    wait_running(&f);
+    let revision = get(&f).revision;
+    let file = std::fs::read(&f.path).unwrap();
+
+    let report = set_loudness(&f, true).unwrap();
+    assert_eq!(change_keys(&report), ["loudness.enabled"]);
+    assert_eq!(report.applied, Some(ApplyTier::Live));
+    assert_eq!(report.revision, revision + 1);
+    assert_eq!(status(&f).config_state, Some(ConfigState::Unsaved));
+    assert!(f.control.loudness().enabled);
+    assert_eq!(std::fs::read(&f.path).unwrap(), file, "file untouched");
+
+    let again = set_loudness(&f, true).unwrap();
+    assert!(again.changes.is_empty());
+    assert_eq!(again.revision, revision + 1);
+    assert_eq!(get(&f).revision, revision + 1);
+
+    set_loudness(&f, false).unwrap();
+    assert!(!f.control.loudness().enabled);
+}
+
+#[test]
+fn set_loudness_reference_current_keeps_the_unit_of_the_volume() {
+    let f = fixture("setloud-current");
+    wait_running(&f);
+
+    f.control.set_volume_percent(63.0);
+    let report = set_reference(&f, LoudnessReference::Current).unwrap();
+    assert_eq!(change_keys(&report), ["loudness.reference_volume"]);
+    assert_eq!(report.applied, Some(ApplyTier::Live));
+    assert_eq!(f.control.loudness().reference, VolumeLevel::Percent(63.0));
+    assert!(
+        set_reference(&f, LoudnessReference::Current)
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+
+    assert!(matches!(
+        send(&f, IpcRequest::SetVolume { volume_db: -24.0 }),
+        IpcResponse::Ok
+    ));
+    set_reference(&f, LoudnessReference::Current).unwrap();
+    assert_eq!(f.control.loudness().reference, VolumeLevel::Db(-24.0));
+}
+
+#[test]
+fn set_loudness_reference_current_above_full_scale_is_refused() {
+    let f = fixture("setloud-over");
+    wait_running(&f);
+    let revision = get(&f).revision;
+
+    f.control.set_volume_percent(150.0);
+    match set_reference(&f, LoudnessReference::Current) {
+        Err(ConfigError::Invalid { path, message }) => {
+            assert_eq!(path.as_deref(), Some("loudness.reference_volume"));
+            assert!(message.contains("current volume (150%)"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(get(&f).revision, revision);
+}
+
+#[test]
+fn set_loudness_reference_takes_an_explicit_volume_and_save_keeps_it() {
+    let f = fixture("setloud-explicit");
+    wait_running(&f);
+
+    set_reference(&f, LoudnessReference::Db(-18.0)).unwrap();
+    assert_eq!(f.control.loudness().reference, VolumeLevel::Db(-18.0));
+    set_reference(&f, LoudnessReference::Percent(55.0)).unwrap();
+    assert_eq!(f.control.loudness().reference, VolumeLevel::Percent(55.0));
+    match set_reference(&f, LoudnessReference::Percent(120.0)) {
+        Err(ConfigError::Invalid { path, .. }) => {
+            assert_eq!(path.as_deref(), Some("loudness.reference_volume"));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    set_loudness(&f, true).unwrap();
+    save(&f, false).unwrap();
+    let saved = Settings::from_toml_str(&std::fs::read_to_string(&f.path).unwrap()).unwrap();
+    let l = saved.loudness();
+    assert!(l.enabled);
+    assert_eq!(l.reference, VolumeLevel::Percent(55.0));
 }
 
 #[test]

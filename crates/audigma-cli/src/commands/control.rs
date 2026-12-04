@@ -3,11 +3,16 @@
 use clap::{Args, Subcommand};
 use serde_json::json;
 
-use audigma_dsp::EqSlot;
+use audigma_configurator::live::ApplyReport;
+use audigma_dsp::{EqSlot, VolumeLevel};
 
 use super::InstanceArgs;
+use super::loudness::reference_given;
 use crate::error::CliError;
-use crate::ipc::{ControlClient, Instance, IpcError, IpcRequest, IpcResponse, list_live_instances};
+use crate::ipc::{
+    ControlClient, Instance, IpcError, IpcRequest, IpcResponse, LoudnessReference,
+    list_live_instances,
+};
 use crate::volume::{VolumeArg, parse_volume_arg, validate_volume_db};
 
 #[derive(Args, Debug)]
@@ -62,6 +67,21 @@ pub enum SetCommands {
     Eq { preset: String },
     /// Select the overlay EQ preset, or `off`; applied live, not saved to the config file
     EqOverlay { preset: String },
+    /// Switch loudness compensation on or off; applied live, not saved to the config file
+    Loudness { state: OnOff },
+    /// Set the loudness reference: `current` (the live volume, in the unit it is held in), a
+    /// dB number (e.g. -18) or a percentage (e.g. 70%); applied live, not saved to the config file
+    LoudnessReference {
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+    },
+}
+
+/// `on` / `off` argument.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnOff {
+    On,
+    Off,
 }
 
 /// Picks the instance a control command targets.
@@ -410,29 +430,61 @@ pub fn run_status(args: StatusArgs) -> Result<(), CliError> {
 fn set_eq(target: &Instance, slot: EqSlot, preset: &str) -> Result<(), CliError> {
     let name = (preset != "off").then(|| preset.to_string());
     let request = IpcRequest::SetEq { slot, preset: name };
+    let report = send_set_apply(target, request)?;
+    print!("{}", eq_set_message(slot, preset, &report));
+    Ok(())
+}
+
+/// What `audigma set eq` prints for the daemon's report.
+fn eq_set_message(slot: EqSlot, preset: &str, report: &ApplyReport) -> String {
+    if report.changes.is_empty() {
+        return format!("EQ {slot} is already {preset}.\n");
+    }
+    applied_suffix(&format!("EQ {slot} set to {preset}"), report)
+}
+
+/// Sends `SetLoudness` and reports what the daemon did.
+fn set_loudness(target: &Instance, enabled: bool) -> Result<(), CliError> {
+    let report = send_set_apply(target, IpcRequest::SetLoudness { enabled })?;
+    print!("{}", loudness_set_message(enabled, &report));
+    Ok(())
+}
+
+/// Sends `SetLoudnessReference` for `value` (`current` or a volume as `set volume` takes it).
+fn set_loudness_reference(target: &Instance, value: &str) -> Result<(), CliError> {
+    let (reference, given) = if value == "current" {
+        (LoudnessReference::Current, None)
+    } else {
+        let level = match parse_volume_arg(value).map_err(CliError::Volume)? {
+            VolumeArg::Percent(p) => VolumeLevel::Percent(p),
+            VolumeArg::Db(db) => VolumeLevel::Db(validate_volume_db(db).map_err(CliError::Volume)?),
+        };
+        let reference = match level {
+            VolumeLevel::Percent(p) => LoudnessReference::Percent(p),
+            VolumeLevel::Db(db) => LoudnessReference::Db(db),
+        };
+        (reference, Some(reference_given(level)))
+    };
+    let report = send_set_apply(target, IpcRequest::SetLoudnessReference { reference })?;
+    print!("{}", loudness_reference_message(given, &report));
+    Ok(())
+}
+
+/// Sends an apply-only `set` request and returns the daemon's report.
+fn send_set_apply(target: &Instance, request: IpcRequest) -> Result<ApplyReport, CliError> {
     match ControlClient::send(target, request) {
-        Ok(IpcResponse::ConfigApplied(report)) => {
-            print!("{}", eq_set_message(slot, preset, &report));
-            Ok(())
-        }
+        Ok(IpcResponse::ConfigApplied(report)) => Ok(*report),
         Ok(IpcResponse::ConfigError(e)) => Err(CliError::Daemon(e.to_string())),
         Ok(IpcResponse::Error(msg)) => Err(CliError::Daemon(msg)),
-        Ok(_) => Ok(()),
+        Ok(_) => Err(CliError::Daemon("unexpected reply from the daemon".into())),
         Err(e) => Err(CliError::Ipc(e)),
     }
 }
 
-/// What `audigma set eq` prints for the daemon's report.
-fn eq_set_message(
-    slot: EqSlot,
-    preset: &str,
-    report: &audigma_configurator::live::ApplyReport,
-) -> String {
-    if report.changes.is_empty() {
-        return format!("EQ {slot} is already {preset}.\n");
-    }
+/// The trailing lines of every apply-only `set` message.
+fn applied_suffix(what: &str, report: &ApplyReport) -> String {
     let mut text = format!(
-        "EQ {slot} set to {preset} (revision {}). Run `audigma config save` to keep it.\n",
+        "{what} (revision {}). Run `audigma config save` to keep it.\n",
         report.revision
     );
     if report.deferred {
@@ -441,11 +493,50 @@ fn eq_set_message(
     text
 }
 
+/// What `audigma set loudness` prints for the daemon's report.
+fn loudness_set_message(enabled: bool, report: &ApplyReport) -> String {
+    let state = if enabled { "on" } else { "off" };
+    if report.changes.is_empty() {
+        return format!("Loudness is already {state}.\n");
+    }
+    applied_suffix(&format!("Loudness {state}"), report)
+}
+
+/// What `audigma set loudness-reference` prints. `given` is the reference as requested; for
+/// `current` it is `None` and the stored value is read from the report's change entry (which
+/// holds the value as written to the config: `"63%"` or a dB number). With no change there is
+/// no entry, and the message says the reference already is the current volume.
+fn loudness_reference_message(given: Option<String>, report: &ApplyReport) -> String {
+    let stored = report
+        .changes
+        .iter()
+        .find(|c| c.key == "loudness.reference_volume")
+        .and_then(|c| match c.new.as_ref()? {
+            toml::Value::String(s) => Some(s.clone()),
+            toml::Value::Float(db) => Some(format!("{db} dB")),
+            _ => None,
+        });
+    if report.changes.is_empty() {
+        return match given {
+            Some(r) => format!("Loudness reference is already {r}.\n"),
+            None => "Loudness reference is already the current volume.\n".to_string(),
+        };
+    }
+    let shown = given
+        .or(stored)
+        .unwrap_or_else(|| "the current volume".into());
+    applied_suffix(&format!("Loudness reference set to {shown}"), report)
+}
+
 pub fn run_set(args: SetArgs) -> Result<(), CliError> {
     let target = resolve_target(args.instance.instance.as_deref())?;
     let req = match args.command {
         SetCommands::Eq { preset } => return set_eq(&target, EqSlot::Primary, &preset),
         SetCommands::EqOverlay { preset } => return set_eq(&target, EqSlot::Overlay, &preset),
+        SetCommands::Loudness { state } => return set_loudness(&target, state == OnOff::On),
+        SetCommands::LoudnessReference { value } => {
+            return set_loudness_reference(&target, &value);
+        }
         SetCommands::Volume { value } => {
             match parse_volume_arg(&value).map_err(CliError::Volume)? {
                 VolumeArg::Percent(percent) => IpcRequest::SetVolumePercent { percent },
@@ -530,5 +621,46 @@ mod tests {
             "disabled (primary hd650)"
         );
         assert_eq!(line(status(true, None, None, false, None)), "off");
+    }
+
+    fn report(changes: Vec<audigma_settings::Change>, deferred: bool) -> ApplyReport {
+        ApplyReport {
+            dry_run: false,
+            changes,
+            applied: None,
+            deferred,
+            pending_restart: Vec::new(),
+            revision: 7,
+        }
+    }
+
+    fn reference_change(new: toml::Value) -> audigma_settings::Change {
+        audigma_settings::Change {
+            key: "loudness.reference_volume".into(),
+            tier: audigma_settings::ApplyTier::Live,
+            old: None,
+            new: Some(new),
+        }
+    }
+
+    #[test]
+    fn the_loudness_reference_message_reads_current_back_from_the_report() {
+        let percent = report(vec![reference_change("63%".into())], false);
+        assert_eq!(
+            loudness_reference_message(None, &percent),
+            "Loudness reference set to 63% (revision 7). Run `audigma config save` to keep it.\n"
+        );
+        let db = report(vec![reference_change(toml::Value::Float(-24.5))], true);
+        let text = loudness_reference_message(None, &db);
+        assert!(text.starts_with("Loudness reference set to -24.5 dB (revision 7)."));
+        assert!(text.ends_with("The daemon is paused: it takes effect at resume.\n"));
+        assert_eq!(
+            loudness_reference_message(Some("70%".into()), &report(Vec::new(), false)),
+            "Loudness reference is already 70%.\n"
+        );
+        assert_eq!(
+            loudness_reference_message(None, &report(Vec::new(), false)),
+            "Loudness reference is already the current volume.\n"
+        );
     }
 }

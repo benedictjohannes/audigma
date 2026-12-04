@@ -10,7 +10,9 @@ use ksni::Orientation;
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 
-use super::model::{EqMenu, MenuEntry, ScrollAccumulator, TrayAction, TrayModel, step_percent};
+use super::model::{
+    EqMenu, LoudnessMenu, MenuEntry, ScrollAccumulator, TrayAction, TrayModel, step_percent,
+};
 use super::{REFRESH_INTERVAL, TrayContext, perform};
 use crate::live_config::DaemonConfig;
 
@@ -23,6 +25,8 @@ struct DaemonTray {
     file_changed: bool,
     /// EQ presets and selection; refreshed each time the menu opens.
     eq: EqMenu,
+    /// Loudness switch and reference; refreshed each time the menu opens.
+    loudness: LoudnessMenu,
     /// False while no StatusNotifierWatcher (tray host) is reachable.
     host_available: Arc<AtomicBool>,
     scroll: ScrollAccumulator,
@@ -103,11 +107,13 @@ impl ksni::Tray for DaemonTray {
     fn menu_about_to_show(&mut self) {
         // A small file read, so it is cheap enough for the tray's executor.
         self.file_changed = self.ctx.config.file_changed_on_disk();
-        self.eq = EqMenu::from_settings(&self.ctx.config.effective());
+        let effective = self.ctx.config.effective();
+        self.eq = EqMenu::from_settings(&effective);
+        self.loudness = LoudnessMenu::from_settings(&effective);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        menu_items(self.model.menu(self.file_changed, &self.eq))
+        menu_items(self.model.menu(self.file_changed, &self.eq, &self.loudness))
     }
 }
 
@@ -219,6 +225,7 @@ impl LinuxTray {
             control: control.clone(),
             file_changed: false,
             eq: EqMenu::from_settings(&config.effective()),
+            loudness: LoudnessMenu::from_settings(&config.effective()),
             ctx: TrayContext {
                 control: control.clone(),
                 config: Arc::clone(config),

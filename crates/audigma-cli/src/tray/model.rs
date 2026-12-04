@@ -1,11 +1,13 @@
 //! Platform-neutral tray model: what the tray shows and offers, independent of the host
 //! protocol (`Design.md` §7 `[runtime] systray`).
 
-use audigma_dsp::{DsdBitRateHz, EqSlot};
+use audigma_dsp::{DsdBitRateHz, EqSlot, VolumeLevel};
 use audigma_engine::{
     ConfigState, DaemonOutputFormat, DaemonState, DaemonTelemetry, DaemonVolumeMode, PauseReason,
 };
 use audigma_settings::Settings;
+
+use crate::commands::loudness::reference_given;
 
 /// An action the user can trigger from the tray menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +30,10 @@ pub enum TrayAction {
         slot: EqSlot,
         preset: Option<String>,
     },
+    /// Switch loudness compensation on or off; applied live, not saved.
+    SetLoudness(bool),
+    /// Make the current volume the loudness reference; applied live, not saved.
+    SetLoudnessReferenceCurrent,
 }
 
 /// One entry of the neutral tray menu.
@@ -143,6 +149,57 @@ impl EqMenu {
                 selected,
                 enabled,
             }],
+            enabled,
+        }
+    }
+}
+
+/// The loudness switch and reference the tray offers, read from the running configuration when
+/// the menu opens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoudnessMenu {
+    pub enabled: bool,
+    /// The reference as stored (`audigma_settings::ReferenceVolume`).
+    pub reference: VolumeLevel,
+}
+
+impl LoudnessMenu {
+    pub fn from_settings(settings: &Settings) -> Self {
+        let loudness = settings.loudness();
+        Self {
+            enabled: loudness.enabled,
+            reference: loudness.reference,
+        }
+    }
+
+    /// The *Loudness* submenu: *Enable* while off; *Disable* and *Set current volume as
+    /// reference* while on.
+    fn submenu(&self, enabled: bool) -> MenuEntry {
+        let action = |label: &str, action: TrayAction| MenuEntry::Action {
+            label: label.into(),
+            action,
+            enabled,
+        };
+        let (label, entries) = if self.enabled {
+            (
+                format!("Loudness (on, ref {})", reference_given(self.reference)),
+                vec![
+                    action("Disable", TrayAction::SetLoudness(false)),
+                    action(
+                        "Set current volume as reference",
+                        TrayAction::SetLoudnessReferenceCurrent,
+                    ),
+                ],
+            )
+        } else {
+            (
+                "Loudness (off)".to_string(),
+                vec![action("Enable", TrayAction::SetLoudness(true))],
+            )
+        };
+        MenuEntry::SubMenu {
+            label,
+            entries,
             enabled,
         }
     }
@@ -300,11 +357,12 @@ impl TrayModel {
     }
 
     /// Menu: status line, Mute or Unmute, Pause or Resume (by state), Stop, then (when `eq` has
-    /// presets) the *EQ* and *EQ overlay* submenus, then *Configure (Web)*
+    /// presets) the *EQ* and *EQ overlay* submenus, then the *Loudness* submenu, then
+    /// *Configure (Web)*
     /// and, while the running configuration is unsaved, *Save configuration*. When the config
     /// file changed on disk (`file_changed`, checked when the menu opens) a save would be
     /// refused, so the user chooses between overwriting the file and loading it instead.
-    pub fn menu(&self, file_changed: bool, eq: &EqMenu) -> Vec<MenuEntry> {
+    pub fn menu(&self, file_changed: bool, eq: &EqMenu, loudness: &LoudnessMenu) -> Vec<MenuEntry> {
         let stopped = self.state == DaemonState::Stopped;
         let mute = if self.muted {
             MenuEntry::Action {
@@ -343,12 +401,13 @@ impl TrayModel {
                 enabled: !stopped,
             },
         ];
+        entries.push(MenuEntry::Separator);
         if !eq.presets.is_empty() {
-            entries.push(MenuEntry::Separator);
             for slot in [EqSlot::Primary, EqSlot::Overlay] {
                 entries.push(eq.submenu(slot, !stopped));
             }
         }
+        entries.push(loudness.submenu(!stopped));
         // The web page is the live editor's only graphical frontend; a build without it
         // has nothing to open.
         if cfg!(feature = "web") {
@@ -500,7 +559,7 @@ mod tests {
     #[test]
     fn menu_offers_pause_while_running_and_resume_while_paused() {
         let m = running();
-        let menu = m.menu(false, &EqMenu::default());
+        let menu = m.menu(false, &EqMenu::default(), &off());
         assert_eq!(menu[0], MenuEntry::Status(m.status_line()));
         assert_eq!(menu[1], MenuEntry::Separator);
         assert_eq!(
@@ -531,7 +590,7 @@ mod tests {
         let mut p = running();
         p.state = DaemonState::Paused;
         assert_eq!(
-            p.menu(false, &EqMenu::default())[3],
+            p.menu(false, &EqMenu::default(), &off())[3],
             MenuEntry::Action {
                 label: "Resume".into(),
                 action: TrayAction::Resume,
@@ -550,7 +609,7 @@ mod tests {
         };
         let m = running();
         assert_eq!(
-            m.menu(false, &EqMenu::default())[5..],
+            m.menu(false, &EqMenu::default(), &off())[7..],
             [MenuEntry::Separator, configure.clone()]
         );
 
@@ -561,7 +620,7 @@ mod tests {
             "k17: Running - 96 kHz -> DSD256 - -12 dB (85%) - unsaved"
         );
         assert_eq!(
-            u.menu(false, &EqMenu::default())[5..],
+            u.menu(false, &EqMenu::default(), &off())[7..],
             [
                 MenuEntry::Separator,
                 configure,
@@ -579,7 +638,7 @@ mod tests {
     fn changed_file_replaces_save_with_overwrite_or_load() {
         let mut m = running();
         m.unsaved = true;
-        let labels: Vec<_> = m.menu(true, &EqMenu::default())[5..]
+        let labels: Vec<_> = m.menu(true, &EqMenu::default(), &off())[7..]
             .iter()
             .filter_map(|e| match e {
                 MenuEntry::Action { action, .. } => Some(action.clone()),
@@ -601,7 +660,7 @@ mod tests {
         let mut m = running();
         m.muted = true;
         assert_eq!(
-            m.menu(false, &EqMenu::default())[2],
+            m.menu(false, &EqMenu::default(), &off())[2],
             MenuEntry::Action {
                 label: "Unmute".into(),
                 action: TrayAction::Unmute,
@@ -614,7 +673,7 @@ mod tests {
     fn stopped_disables_actions() {
         let mut m = running();
         m.state = DaemonState::Stopped;
-        for e in m.menu(false, &EqMenu::default()) {
+        for e in m.menu(false, &EqMenu::default(), &off()) {
             if let MenuEntry::Action { enabled, .. } = e {
                 assert!(!enabled);
             }
@@ -630,6 +689,114 @@ mod tests {
         }
     }
 
+    fn off() -> LoudnessMenu {
+        LoudnessMenu {
+            enabled: false,
+            reference: VolumeLevel::Percent(70.0),
+        }
+    }
+
+    fn on(reference: VolumeLevel) -> LoudnessMenu {
+        LoudnessMenu {
+            enabled: true,
+            reference,
+        }
+    }
+
+    /// `(label, entries, enabled)` of the *Loudness* submenu.
+    fn loudness_submenu(menu: &[MenuEntry]) -> (&str, &[MenuEntry], bool) {
+        menu.iter()
+            .find_map(|e| match e {
+                MenuEntry::SubMenu {
+                    label,
+                    entries,
+                    enabled,
+                } if label.starts_with("Loudness") => {
+                    Some((label.as_str(), entries.as_slice(), *enabled))
+                }
+                _ => None,
+            })
+            .expect("a Loudness submenu")
+    }
+
+    fn plain(label: &str, action: TrayAction, enabled: bool) -> MenuEntry {
+        MenuEntry::Action {
+            label: label.into(),
+            action,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn loudness_submenu_is_offered_without_eq_presets() {
+        let menu = running().menu(false, &EqMenu::default(), &off());
+        assert!(eq_submenus(&menu).is_empty());
+        assert_eq!(menu[5], MenuEntry::Separator);
+        let (label, entries, enabled) = loudness_submenu(&menu);
+        assert_eq!(label, "Loudness (off)");
+        assert!(enabled);
+        assert_eq!(
+            entries,
+            [plain("Enable", TrayAction::SetLoudness(true), true)]
+        );
+    }
+
+    #[test]
+    fn loudness_submenu_when_on_shows_the_reference_as_stored() {
+        let m = running();
+        let menu = m.menu(false, &eq_menu(), &on(VolumeLevel::Percent(70.0)));
+        let (label, entries, _) = loudness_submenu(&menu);
+        assert_eq!(label, "Loudness (on, ref 70%)");
+        assert_eq!(
+            entries,
+            [
+                plain("Disable", TrayAction::SetLoudness(false), true),
+                plain(
+                    "Set current volume as reference",
+                    TrayAction::SetLoudnessReferenceCurrent,
+                    true
+                ),
+            ]
+        );
+
+        let menu = m.menu(false, &eq_menu(), &on(VolumeLevel::Db(-18.0)));
+        assert_eq!(loudness_submenu(&menu).0, "Loudness (on, ref -18 dB)");
+    }
+
+    #[test]
+    fn stopped_disables_the_loudness_submenu() {
+        let mut m = running();
+        m.state = DaemonState::Stopped;
+        let menu = m.menu(false, &EqMenu::default(), &on(VolumeLevel::Db(-18.0)));
+        let (_, entries, enabled) = loudness_submenu(&menu);
+        assert!(!enabled);
+        assert!(
+            entries
+                .iter()
+                .all(|e| matches!(e, MenuEntry::Action { enabled: false, .. }))
+        );
+    }
+
+    #[test]
+    fn loudness_menu_reads_the_running_configuration() {
+        let settings = Settings::from_toml_str(
+            r#"schema_version = 1
+[target]
+format = "pcm"
+pcm_rate_hz = 96000
+
+[loudness]
+enabled = true
+reference_volume = -18
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            LoudnessMenu::from_settings(&settings),
+            on(VolumeLevel::Db(-18.0))
+        );
+    }
+
     /// The `(label, entries, enabled)` of the EQ and EQ overlay submenus.
     fn eq_submenus(menu: &[MenuEntry]) -> Vec<(&str, &[MenuEntry], bool)> {
         menu.iter()
@@ -638,7 +805,9 @@ mod tests {
                     label,
                     entries,
                     enabled,
-                } => Some((label.as_str(), entries.as_slice(), *enabled)),
+                } if label.starts_with("EQ") => {
+                    Some((label.as_str(), entries.as_slice(), *enabled))
+                }
                 _ => None,
             })
             .collect()
@@ -661,18 +830,18 @@ mod tests {
     #[test]
     fn no_presets_means_no_eq_submenus() {
         let m = running();
-        let menu = m.menu(false, &EqMenu::default());
+        let menu = m.menu(false, &EqMenu::default(), &off());
         assert!(eq_submenus(&menu).is_empty());
         let with_selection = EqMenu {
             primary: Some("a".into()),
             ..EqMenu::default()
         };
-        assert_eq!(m.menu(false, &with_selection), menu);
+        assert_eq!(m.menu(false, &with_selection, &off()), menu);
     }
 
     #[test]
     fn eq_submenus_follow_the_presets_and_selection() {
-        let menu = running().menu(false, &eq_menu());
+        let menu = running().menu(false, &eq_menu(), &off());
         assert_eq!(menu[5], MenuEntry::Separator);
         let subs = eq_submenus(&menu);
         assert_eq!(subs.len(), 2);
@@ -709,12 +878,12 @@ mod tests {
     fn eq_labels_flag_inactive_overlay_and_disabled_eq() {
         let mut eq = eq_menu();
         eq.overlay = Some("b".into());
-        let menu = running().menu(false, &eq);
+        let menu = running().menu(false, &eq, &off());
         assert_eq!(eq_submenus(&menu)[1].0, "EQ overlay: b (inactive)");
 
         eq.overlay = None;
         eq.enabled = false;
-        let menu = running().menu(false, &eq);
+        let menu = running().menu(false, &eq, &off());
         let subs = eq_submenus(&menu);
         assert!(subs[0].0.ends_with(" (disabled)"), "{}", subs[0].0);
         assert!(subs[1].0.ends_with(" (disabled)"), "{}", subs[1].0);
@@ -724,7 +893,7 @@ mod tests {
     fn stopped_disables_eq_submenus() {
         let mut m = running();
         m.state = DaemonState::Stopped;
-        let menu = m.menu(false, &eq_menu());
+        let menu = m.menu(false, &eq_menu(), &off());
         let subs = eq_submenus(&menu);
         assert_eq!(subs.len(), 2);
         for (_, entries, enabled) in subs {
@@ -769,7 +938,7 @@ description = "Alpha"
         let mut eq = eq_menu();
         eq.select(EqSlot::Primary, Some("a".into()));
         eq.select(EqSlot::Overlay, Some("b".into()));
-        let menu = running().menu(false, &eq);
+        let menu = running().menu(false, &eq, &off());
         let subs = eq_submenus(&menu);
         assert_eq!(subs[0].0, "EQ: Alpha");
         assert_eq!(radio(subs[0].1).1, 1);
@@ -777,7 +946,7 @@ description = "Alpha"
         assert_eq!(subs[1].0, "EQ overlay: b");
 
         eq.select(EqSlot::Primary, None);
-        let menu = running().menu(false, &eq);
+        let menu = running().menu(false, &eq, &off());
         assert_eq!(radio(eq_submenus(&menu)[0].1).1, 0);
     }
 

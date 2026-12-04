@@ -9,7 +9,7 @@
 //! - `SetVolume` / `SetVolumePercent` /  `SetMute` / `Stop` -> `Ok`
 //! - `ConfigGet` -> `ConfigDocument`; `ConfigApply` -> `ConfigApplied`; `ConfigSave` ->
 //!   `ConfigSaved`; any of them may answer `ConfigError`
-//! - `SetEq` -> `ConfigApplied` (or `ConfigError`)
+//! - `SetEq` / `SetLoudness` / `SetLoudnessReference` -> `ConfigApplied` (or `ConfigError`)
 //! - `ConfigWait` -> `ConfigDocument` once the revision differs from the one given, else
 //!   `ConfigUnchanged` after the (capped) timeout
 //!
@@ -84,6 +84,14 @@ pub enum IpcRequest {
         slot: EqSlot,
         preset: Option<String>,
     },
+    /// Switch loudness compensation on or off; applied like `ConfigApply`, never saved.
+    SetLoudness {
+        enabled: bool,
+    },
+    /// Set the loudness reference volume; applied like `ConfigApply`, never saved.
+    SetLoudnessReference {
+        reference: LoudnessReference,
+    },
     /// Write the desired configuration to the daemon's config file. `base_revision` and
     /// `build_id` come from an editor's `ConfigGet`; the CLI sends neither.
     ConfigSave {
@@ -91,6 +99,16 @@ pub enum IpcRequest {
         build_id: Option<String>,
         force: bool,
     },
+}
+
+/// The loudness reference a client asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoudnessReference {
+    /// The live volume, in the unit it is held in (percent or dB), resolved by the daemon.
+    Current,
+    Db(f64),
+    Percent(f64),
 }
 
 /// IPC response sent back over the Unix control socket.
@@ -355,6 +373,16 @@ fn handle_client(
                 Ok(report) => IpcResponse::ConfigApplied(Box::new(report)),
                 Err(e) => IpcResponse::ConfigError(e),
             },
+            Ok(IpcRequest::SetLoudness { enabled }) => match config.set_loudness(enabled) {
+                Ok(report) => IpcResponse::ConfigApplied(Box::new(report)),
+                Err(e) => IpcResponse::ConfigError(e),
+            },
+            Ok(IpcRequest::SetLoudnessReference { reference }) => {
+                match config.set_loudness_reference(reference) {
+                    Ok(report) => IpcResponse::ConfigApplied(Box::new(report)),
+                    Err(e) => IpcResponse::ConfigError(e),
+                }
+            }
             Ok(IpcRequest::ConfigSave {
                 base_revision,
                 build_id,

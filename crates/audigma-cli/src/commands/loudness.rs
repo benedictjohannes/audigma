@@ -25,7 +25,7 @@ pub fn engine_settings(settings: &Settings) -> LoudnessSettings {
 }
 
 /// The reference as the user wrote it: `70%` or `-18 dB`.
-fn reference_given(reference: VolumeLevel) -> String {
+pub(crate) fn reference_given(reference: VolumeLevel) -> String {
     match reference {
         VolumeLevel::Percent(p) => format!("{p}%"),
         VolumeLevel::Db(db) => format!("{db} dB"),

@@ -17,7 +17,7 @@ use audigma_engine::DaemonControlHandle;
 use audigma_settings::SystrayMode;
 
 use crate::error::CliError;
-use crate::ipc::Instance;
+use crate::ipc::{Instance, LoudnessReference};
 use crate::live_config::DaemonConfig;
 
 pub use model::{MenuEntry, TrayAction, TrayModel};
@@ -66,6 +66,16 @@ pub(crate) fn perform(ctx: &TrayContext, action: TrayAction) {
         TrayAction::SetEq { slot, preset } => ctx
             .config
             .set_eq(*slot, preset.clone())
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        TrayAction::SetLoudness(enabled) => ctx
+            .config
+            .set_loudness(*enabled)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        TrayAction::SetLoudnessReferenceCurrent => ctx
+            .config
+            .set_loudness_reference(LoudnessReference::Current)
             .map(|_| ())
             .map_err(|e| e.to_string()),
         TrayAction::ReloadConfig => ctx
