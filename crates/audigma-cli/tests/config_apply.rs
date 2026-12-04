@@ -796,3 +796,171 @@ fn a_waiting_client_is_released_when_the_daemon_stops() {
         started.elapsed()
     );
 }
+
+/// `[crossfeed]` is live: an apply publishes it to the running loop without a new session, the
+/// variant's defaults fill what the file leaves out, and removing the section switches it off.
+#[test]
+fn crossfeed_edits_are_live_and_published() {
+    use audigma_dsp::{CrossfeedParams, CrossfeedVariant};
+    let f = fixture("crossfeed");
+    wait_running(&f);
+    assert_eq!(f.control.crossfeed(), None);
+
+    let r = apply_file(&f, "\n[crossfeed]\nenabled = true\n", false).unwrap();
+    assert_eq!(r.applied, Some(ApplyTier::Live));
+    assert_eq!(change_keys(&r), ["crossfeed.enabled"]);
+    assert_eq!(f.control.crossfeed(), Some(CrossfeedParams::BAUER_DEFAULT));
+
+    let r = apply_file(
+        &f,
+        "\n[crossfeed]\nenabled = true\nvariant = \"meier\"\n",
+        false,
+    )
+    .unwrap();
+    assert_eq!(r.applied, Some(ApplyTier::Live));
+    assert_eq!(change_keys(&r), ["crossfeed.variant"]);
+    assert_eq!(
+        f.control.crossfeed(),
+        Some(CrossfeedParams::new(CrossfeedVariant::Meier, None, None))
+    );
+
+    let r = apply_file(
+        &f,
+        "\n[crossfeed]\nenabled = true\nvariant = \"meier\"\ncutoff_hz = 500\n",
+        false,
+    )
+    .unwrap();
+    assert_eq!(change_keys(&r), ["crossfeed.cutoff_hz"]);
+    assert_eq!(
+        f.control.crossfeed(),
+        Some(CrossfeedParams::meier(500.0, 10.0))
+    );
+
+    let r = apply_file(
+        &f,
+        "\n[crossfeed]\nenabled = true\nvariant = \"meier\"\ncutoff_hz = 500\nfeed_db = 6\n",
+        false,
+    )
+    .unwrap();
+    assert_eq!(change_keys(&r), ["crossfeed.feed_db"]);
+    assert_eq!(
+        f.control.crossfeed(),
+        Some(CrossfeedParams::meier(500.0, 6.0))
+    );
+    assert_eq!(f.sessions.load(Ordering::SeqCst), 1, "live: no new session");
+
+    apply_file(&f, "", false).unwrap();
+    assert_eq!(f.control.crossfeed(), None);
+}
+
+/// Out-of-range values and a non-stereo input are validation errors, also in a dry run.
+#[test]
+fn crossfeed_validation_errors_name_the_key() {
+    let f = fixture("crossfeed-invalid");
+    wait_running(&f);
+    for (extra, key) in [
+        ("\n[crossfeed]\ncutoff_hz = 100\n", "crossfeed.cutoff_hz"),
+        ("\n[crossfeed]\nfeed_db = 40\n", "crossfeed.feed_db"),
+        (
+            "\n[input]\nchannels = 6\n[crossfeed]\nenabled = true\n",
+            "crossfeed.enabled",
+        ),
+    ] {
+        match apply_file(&f, extra, true) {
+            Err(ConfigError::Invalid { path, .. }) => assert_eq!(path.as_deref(), Some(key)),
+            other => panic!("{extra:?}: {other:?}"),
+        }
+    }
+    assert_eq!(f.control.crossfeed(), None);
+}
+
+fn set_crossfeed(
+    f: &Fixture,
+    enabled: bool,
+    variant: Option<audigma_dsp::CrossfeedVariant>,
+) -> Result<ApplyReport, ConfigError> {
+    applied(send(f, IpcRequest::SetCrossfeed { enabled, variant }))
+}
+
+#[test]
+fn set_crossfeed_applies_live_and_leaves_the_file_alone() {
+    use audigma_dsp::{CrossfeedParams, CrossfeedVariant};
+    let f = fixture("setcrossfeed");
+    wait_running(&f);
+    let revision = get(&f).revision;
+    let file = std::fs::read(&f.path).unwrap();
+
+    let report = set_crossfeed(&f, true, None).unwrap();
+    assert_eq!(change_keys(&report), ["crossfeed.enabled"]);
+    assert_eq!(report.applied, Some(ApplyTier::Live));
+    assert_eq!(report.revision, revision + 1);
+    assert_eq!(status(&f).config_state, Some(ConfigState::Unsaved));
+    assert_eq!(f.control.crossfeed(), Some(CrossfeedParams::BAUER_DEFAULT));
+    assert_eq!(std::fs::read(&f.path).unwrap(), file, "file untouched");
+    let telemetry = status(&f).crossfeed.expect("a crossfeed status");
+    assert!(telemetry.enabled);
+    assert_eq!(telemetry.variant, Some(CrossfeedVariant::Bauer));
+    assert_eq!(telemetry.cutoff_hz, Some(700.0));
+    assert_eq!(telemetry.feed_db, Some(4.5));
+    let json = serde_json::to_value(&*status(&f)).unwrap();
+    let c = &json["crossfeed"];
+    assert_eq!(c["enabled"], true);
+    assert_eq!(c["active"], false, "no stream runs in this fixture");
+    assert_eq!(c["variant"], "bauer");
+    assert_eq!(c["cutoff_hz"], 700.0);
+    assert_eq!(c["feed_db"], 4.5);
+    assert_eq!(c["preamp_db"], 0.0);
+
+    let again = set_crossfeed(&f, true, None).unwrap();
+    assert!(again.changes.is_empty());
+    assert_eq!(get(&f).revision, revision + 1);
+
+    let report = set_crossfeed(&f, true, Some(CrossfeedVariant::Meier)).unwrap();
+    assert_eq!(change_keys(&report), ["crossfeed.variant"]);
+    assert_eq!(
+        f.control.crossfeed(),
+        Some(CrossfeedParams::new(CrossfeedVariant::Meier, None, None))
+    );
+
+    // `off` keeps the variant; `on` brings the same one back.
+    set_crossfeed(&f, false, None).unwrap();
+    assert_eq!(f.control.crossfeed(), None);
+    assert!(status(&f).crossfeed.is_none());
+    set_crossfeed(&f, true, None).unwrap();
+    assert_eq!(
+        f.control.crossfeed().map(|p| p.variant),
+        Some(CrossfeedVariant::Meier)
+    );
+
+    // Cutoff and feed overrides of the configuration survive the switch.
+    apply_file(
+        &f,
+        "\n[crossfeed]\nenabled = false\ncutoff_hz = 500\nfeed_db = 6\n",
+        false,
+    )
+    .unwrap();
+    set_crossfeed(&f, true, Some(CrossfeedVariant::Bauer)).unwrap();
+    assert_eq!(
+        f.control.crossfeed(),
+        Some(CrossfeedParams::bauer(500.0, 6.0))
+    );
+}
+
+#[test]
+fn set_crossfeed_is_refused_for_a_non_stereo_input() {
+    let f = fixture("setcrossfeed-mono");
+    wait_running(&f);
+    apply_file(&f, "\n[input]\nchannels = 1\n", false).unwrap();
+    let revision = get(&f).revision;
+    match set_crossfeed(&f, true, None) {
+        Err(ConfigError::Invalid { path, message }) => {
+            assert_eq!(path.as_deref(), Some("crossfeed.enabled"));
+            assert!(message.contains("stereo"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(get(&f).revision, revision);
+    assert_eq!(f.control.crossfeed(), None);
+    // Switching it off is always possible.
+    assert!(set_crossfeed(&f, false, None).unwrap().changes.is_empty());
+}

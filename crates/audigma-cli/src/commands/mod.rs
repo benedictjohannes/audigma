@@ -5,6 +5,7 @@ pub mod config;
 pub mod configure;
 pub mod control;
 pub mod convert;
+pub mod crossfeed;
 pub mod docs;
 pub mod eq;
 pub mod loudness;

@@ -9,7 +9,8 @@
 //! - `SetVolume` / `SetVolumePercent` /  `SetMute` / `Stop` -> `Ok`
 //! - `ConfigGet` -> `ConfigDocument`; `ConfigApply` -> `ConfigApplied`; `ConfigSave` ->
 //!   `ConfigSaved`; any of them may answer `ConfigError`
-//! - `SetEq` / `SetLoudness` / `SetLoudnessReference` -> `ConfigApplied` (or `ConfigError`)
+//! - `SetEq` / `SetLoudness` / `SetLoudnessReference` / `SetCrossfeed` -> `ConfigApplied` (or
+//!   `ConfigError`)
 //! - `ConfigWait` -> `ConfigDocument` once the revision differs from the one given, else
 //!   `ConfigUnchanged` after the (capped) timeout
 //!
@@ -19,7 +20,7 @@
 
 use crate::live_config::{ApplySource, DaemonConfig};
 use audigma_configurator::live::{ApplyReport, ConfigDocument, ConfigError, SaveOutcome};
-use audigma_dsp::EqSlot;
+use audigma_dsp::{CrossfeedVariant, EqSlot};
 use audigma_engine::DaemonControlHandle;
 use audigma_settings::is_valid_instance_name;
 use serde::{Deserialize, Serialize};
@@ -91,6 +92,12 @@ pub enum IpcRequest {
     /// Set the loudness reference volume; applied like `ConfigApply`, never saved.
     SetLoudnessReference {
         reference: LoudnessReference,
+    },
+    /// Switch the crossfeed on or off, and set its variant when one is given; applied like
+    /// `ConfigApply`, never saved. The cutoff and feed in the configuration stay.
+    SetCrossfeed {
+        enabled: bool,
+        variant: Option<CrossfeedVariant>,
     },
     /// Write the desired configuration to the daemon's config file. `base_revision` and
     /// `build_id` come from an editor's `ConfigGet`; the CLI sends neither.
@@ -379,6 +386,12 @@ fn handle_client(
             },
             Ok(IpcRequest::SetLoudnessReference { reference }) => {
                 match config.set_loudness_reference(reference) {
+                    Ok(report) => IpcResponse::ConfigApplied(Box::new(report)),
+                    Err(e) => IpcResponse::ConfigError(e),
+                }
+            }
+            Ok(IpcRequest::SetCrossfeed { enabled, variant }) => {
+                match config.set_crossfeed(enabled, variant) {
                     Ok(report) => IpcResponse::ConfigApplied(Box::new(report)),
                     Err(e) => IpcResponse::ConfigError(e),
                 }

@@ -16,6 +16,7 @@ use audigma_settings::{OutputBackend, OutputContainer, OutputTransport, Settings
 use clap::Args;
 use serde_json::json;
 
+use super::crossfeed::{CrossfeedArgs, CrossfeedReport};
 use super::eq::{EqArgs, eq_lines, validate_offline};
 use crate::error::CliError;
 use crate::overrides::apply_toml_override;
@@ -51,6 +52,9 @@ pub struct PlayArgs {
 
     #[command(flatten)]
     pub eq: EqArgs,
+
+    #[command(flatten)]
+    pub crossfeed: CrossfeedArgs,
 }
 
 pub fn run_play(args: PlayArgs) -> Result<(), CliError> {
@@ -118,6 +122,7 @@ pub fn run_play(args: PlayArgs) -> Result<(), CliError> {
         gain.peak_analysis = audigma_settings::PeakAnalysisMode::SinglePass;
     }
     args.eq.apply(&mut settings);
+    args.crossfeed.apply(&mut settings);
     // Before the input file or the device is opened.
     validate_offline(&settings)?;
 
@@ -169,23 +174,37 @@ pub fn run_play(args: PlayArgs) -> Result<(), CliError> {
         Some(db) => pipeline.with_user_volume_db(db),
         None => pipeline,
     };
+    let mut stage_lines = Vec::new();
+    // Static for the whole playback; offline is always stereo.
+    let pipeline = match settings.crossfeed() {
+        Some(params) => {
+            let pipeline = pipeline.with_crossfeed(params)?;
+            let report = CrossfeedReport::new(
+                settings.crossfeed.as_ref(),
+                pipeline.topology().baseband_rate(),
+            );
+            stage_lines.extend(report.map(|r| r.line()));
+            pipeline
+        }
+        None => pipeline,
+    };
     // Static for the whole playback: the user volume is `-v`, 0 dB without it.
     let loudness = super::loudness::engine_settings(&settings);
-    let (pipeline, loudness_line) = if loudness.enabled {
+    let pipeline = if loudness.enabled {
         let volume_db = user_volume_db.unwrap_or(0.0);
-        let line = super::loudness::OfflineLoudness::new(&loudness, volume_db).line();
-        (pipeline.with_loudness(loudness), Some(line))
+        stage_lines.push(super::loudness::OfflineLoudness::new(&loudness, volume_db).line());
+        pipeline.with_loudness(loudness)
     } else {
-        (pipeline, None)
+        pipeline
     };
     // Live sinks are raw streams (not seekable); the engine would otherwise default to WAV/DSF.
     let pipeline = pipeline.with_container(OutputContainer::Raw);
     match backend {
         OutputBackend::Alsa => {
-            play_alsa(&args, &settings, input, input_rate, pipeline, loudness_line)
+            play_alsa(&args, &settings, input, input_rate, pipeline, stage_lines)
         }
         OutputBackend::Pipewire => {
-            play_pipewire(&args, &settings, input, input_rate, pipeline, loudness_line)
+            play_pipewire(&args, &settings, input, input_rate, pipeline, stage_lines)
         }
     }
 }
@@ -267,10 +286,10 @@ fn apply_live_output_defaults(
     Ok(backend)
 }
 
-/// The playback banner's EQ lines (as `config explain` prints them), when a chain runs, and the
-/// loudness line when `[loudness]` is enabled.
-fn print_eq(pipeline: &OfflinePipeline, loudness_line: Option<&str>) {
-    if let Some(line) = loudness_line {
+/// The playback banner's stage lines (crossfeed, loudness: static for the playback) and EQ lines
+/// (as `config explain` prints them), when a chain runs.
+fn print_eq(pipeline: &OfflinePipeline, stage_lines: &[String]) {
+    for line in stage_lines {
         eprintln!("  {line}");
     }
     if let Some(eq) = pipeline.eq_explain() {
@@ -287,7 +306,7 @@ fn play_alsa(
     mut input: Box<dyn AudioInput>,
     input_rate: PcmRateHz,
     pipeline: OfflinePipeline,
-    loudness_line: Option<String>,
+    stage_lines: Vec<String>,
 ) -> Result<(), CliError> {
     let plan = pipeline.plan().clone();
     let target_spec = plan.stream_spec.target;
@@ -342,7 +361,7 @@ fn play_alsa(
             "  Filter:        {}",
             pipeline.topology().filter_description(&plan.dsp_config)
         );
-        print_eq(&pipeline, loudness_line.as_deref());
+        print_eq(&pipeline, &stage_lines);
         eprintln!(
             "  Gain:          preamp {:.2} dB + volume {:.2} dB + headroom {:.2} dB = {:.2} dB",
             plan.dsp_config.preamp_db,
@@ -414,7 +433,7 @@ fn play_pipewire(
     mut input: Box<dyn AudioInput>,
     input_rate: PcmRateHz,
     pipeline: OfflinePipeline,
-    loudness_line: Option<String>,
+    stage_lines: Vec<String>,
 ) -> Result<(), CliError> {
     let plan = pipeline.plan().clone();
     let TargetRateSpec::Pcm { rate, .. } = plan.stream_spec.target else {
@@ -462,7 +481,7 @@ fn play_pipewire(
             "  Filter:        {}",
             pipeline.topology().filter_description(&plan.dsp_config)
         );
-        print_eq(&pipeline, loudness_line.as_deref());
+        print_eq(&pipeline, &stage_lines);
         eprintln!(
             "  Gain:          preamp {:.2} dB + volume {:.2} dB + headroom {:.2} dB = {:.2} dB",
             plan.dsp_config.preamp_db,
@@ -516,7 +535,7 @@ fn play_pipewire(
     _input: Box<dyn AudioInput>,
     _input_rate: PcmRateHz,
     _pipeline: OfflinePipeline,
-    _loudness_line: Option<String>,
+    _stage_lines: Vec<String>,
 ) -> Result<(), CliError> {
     Err(CliError::Config(
         "PipeWire feature is disabled in this build".into(),

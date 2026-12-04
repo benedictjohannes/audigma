@@ -9,6 +9,7 @@ use clap::{Args, Subcommand};
 use serde_json::json;
 
 use super::control::resolve_target;
+use super::crossfeed::{CrossfeedReport, report_json, report_line};
 use super::eq::{eq_json, eq_lines};
 use super::loudness::{ExplainLoudness, explain_lines};
 use super::{InstanceArgs, resolve_config_path};
@@ -119,6 +120,9 @@ pub fn run_config(args: ConfigArgs) -> Result<(), CliError> {
             // The EQ runs at the cascade input rate.
             let eq = settings.explain_eq(topology.intermediate_rate)?;
             let loudness = ExplainLoudness::new(&settings);
+            // The crossfeed runs on the decimated input, ahead of the SRC.
+            let crossfeed =
+                CrossfeedReport::new(settings.crossfeed.as_ref(), topology.baseband_rate());
 
             if json {
                 let json_val = json!({
@@ -138,6 +142,7 @@ pub fn run_config(args: ConfigArgs) -> Result<(), CliError> {
                     "loudness": loudness
                         .as_ref()
                         .map_or_else(|| json!({"enabled": false}), ExplainLoudness::json),
+                    "crossfeed": report_json(crossfeed.as_ref()),
                 });
                 println!("{}", serde_json::to_string_pretty(&json_val).unwrap());
             } else {
@@ -149,6 +154,7 @@ pub fn run_config(args: ConfigArgs) -> Result<(), CliError> {
                 for line in explain_lines(loudness.as_ref()) {
                     println!("{line}");
                 }
+                println!("{}", report_line(crossfeed.as_ref()));
                 println!(
                     "Filter:        {}",
                     topology.filter_description(&plan.dsp_config)

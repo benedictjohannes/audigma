@@ -1,20 +1,20 @@
  audigma configure  existing file · use case: not set · mode: all
 ┌ Settings ──────────────────────────┐┌ Help ──────────────────────────────────┐
-│▾ Target                            ││Name of the preset in the overlay slot, │
-│*format              pcm            ││applied on top of the primary.          │
-│*rate_family         source         ││                                        │
-│*pcm_rate_hz         192000         ││The name of one of the presets defined  │
-│ sample_format       s32le          ││in this section, or off. A missing key  │
-│ dither              tpdf           ││also means off.                         │
-│ dither┌ Replace preset ──────────────────────────────────────────────┐       │
-│▾ Gain │A preset named b already exists.                              │eset   │
-│ preamp│                                                              │       │
-│ peak_a│  Replace b                                                   │       │
-│▾ Loudn│    Takes the new filters and description and stays in its    │       │
+│ dither              tpdf           ││Name of the preset in the overlay slot, │
+│ dither_tpdf_seed    12345          ││applied on top of the primary.          │
+│▾ Gain                              ││                                        │
+│ preamp_db           0.0            ││The name of one of the presets defined  │
+│ peak_analysis       single-pass    ││in this section, or off. A missing key  │
+│▾ Loudness                          ││also means off.                         │
+│ enable┌ Replace preset ──────────────────────────────────────────────┐       │
+│ refere│A preset named b already exists.                              │eset   │
+│ streng│                                                              │       │
+│ max_bo│  Replace b                                                   │       │
+│▾ Cross│    Takes the new filters and description and stays in its    │       │
 │ enable│    slots.                                                    │ff)    │
-│ refere│> Choose another name                                         │       │
-│ streng└──────────────────────────────────────────────────────────────┘e;     │
-│ max_boost_db        (auto)         ││audigma config save writes the change.  │
+│ varian│> Choose another name                                         │       │
+│ cutoff└──────────────────────────────────────────────────────────────┘e;     │
+│ feed_db             (auto)         ││audigma config save writes the change.  │
 │▾ Equalizer                         ││                                        │
 │ enabled             true           ││Default: off.                           │
 │*primary             b              ││                                        │

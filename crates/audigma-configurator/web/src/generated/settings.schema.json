@@ -2,6 +2,16 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
+    "crossfeed": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CrossfeedConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "eq": {
       "anyOf": [
         {
@@ -129,6 +139,41 @@
         "performance",
         "efficient",
         "os"
+      ]
+    },
+    "CrossfeedConfig": {
+      "type": "object",
+      "properties": {
+        "cutoff_hz": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "feed_db": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "variant": {
+          "$ref": "#/$defs/CrossfeedVariant",
+          "default": "bauer"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CrossfeedVariant": {
+      "type": "string",
+      "enum": [
+        "bauer",
+        "meier"
       ]
     },
     "DeviceWaitExpiry": {

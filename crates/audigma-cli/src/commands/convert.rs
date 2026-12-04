@@ -11,6 +11,7 @@ use audigma_settings::{OutputContainer, Settings};
 use clap::Args;
 use serde_json::json;
 
+use super::crossfeed::{CrossfeedArgs, CrossfeedReport, report_json};
 use super::eq::{EqArgs, eq_json, eq_lines, validate_offline};
 use crate::error::CliError;
 
@@ -34,6 +35,9 @@ pub struct ConvertArgs {
 
     #[command(flatten)]
     pub eq: EqArgs,
+
+    #[command(flatten)]
+    pub crossfeed: CrossfeedArgs,
 }
 
 pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
@@ -56,6 +60,7 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
         Settings::default_offline(container)
     };
     args.eq.apply(&mut settings);
+    args.crossfeed.apply(&mut settings);
     if let Some(target) = settings.target.as_ref() {
         container.check_target(target)?;
     }
@@ -133,6 +138,8 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
         .and_then(|o| o.write_report)
         .unwrap_or(false);
     let loudness_enabled = settings.loudness().enabled;
+    let crossfeed_config = settings.crossfeed.clone();
+    let crossfeed_params = settings.crossfeed();
     let pipeline = {
         let placement = crate::runtime::resolve(&settings, 2, true)?;
         crate::runtime::apply_housekeeping(&placement);
@@ -143,7 +150,15 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
         )?
         .with_container(container)
     };
+    let pipeline = match crossfeed_params {
+        Some(params) => pipeline.with_crossfeed(params)?,
+        None => pipeline,
+    };
     let eq = pipeline.eq_explain();
+    let crossfeed = CrossfeedReport::new(
+        crossfeed_config.as_ref(),
+        pipeline.topology().baseband_rate(),
+    );
     let report = pipeline.run(&mut *input, output)?;
 
     // 5. Output Report
@@ -162,6 +177,7 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
             "elapsed_ms": report.elapsed_ms,
             "eq": eq.as_ref().map(eq_json),
             "loudness": super::loudness::convert_json(loudness_enabled),
+            "crossfeed": report_json(crossfeed.as_ref()),
         });
         eprintln!("{}", serde_json::to_string_pretty(&json_val).unwrap());
     } else {
@@ -179,6 +195,9 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
             for line in eq_lines(Some(eq)) {
                 eprintln!("  {line}");
             }
+        }
+        if let Some(crossfeed) = &crossfeed {
+            eprintln!("  {}", crossfeed.line());
         }
         if loudness_enabled {
             eprintln!("  {}", super::loudness::CONVERT_NOT_APPLIED);

@@ -19,6 +19,7 @@ export type DsdMultiplier = ("dsd64" | "dsd128" | "dsd256" | "dsd512")
 export type TargetFormat = ("pcm" | "dsd")
 
 export interface Settings {
+crossfeed?: (CrossfeedConfig | null)
 eq?: (EqConfig | null)
 gain?: (GainConfig | null)
 input?: (InputConfig | null)
@@ -30,6 +31,12 @@ resampler?: (ResamplerConfig | null)
 runtime?: (RuntimeConfig | null)
 schema_version: number
 target?: (TargetConfig | null)
+}
+export interface CrossfeedConfig {
+cutoff_hz?: (number | null)
+enabled?: boolean
+feed_db?: (number | null)
+variant?: ("bauer" | "meier")
 }
 export interface EqConfig {
 enabled?: (boolean | null)

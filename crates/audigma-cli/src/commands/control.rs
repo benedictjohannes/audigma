@@ -7,6 +7,7 @@ use audigma_configurator::live::ApplyReport;
 use audigma_dsp::{EqSlot, VolumeLevel};
 
 use super::InstanceArgs;
+use super::crossfeed::{CrossfeedChoice, variant_label};
 use super::loudness::reference_given;
 use crate::error::CliError;
 use crate::ipc::{
@@ -75,6 +76,9 @@ pub enum SetCommands {
         #[arg(allow_hyphen_values = true)]
         value: String,
     },
+    /// Switch the stereo crossfeed: `on` (the configured variant), `off`, `bauer` or `meier`
+    /// (switch it on with that variant); applied live, not saved to the config file
+    Crossfeed { state: CrossfeedChoice },
 }
 
 /// `on` / `off` argument.
@@ -195,6 +199,9 @@ fn print_telemetry(telem: &audigma_engine::DaemonTelemetry) {
     if let Some(loudness) = &telem.loudness {
         println!("  Loudness:            {}", loudness_line(loudness));
     }
+    if let Some(crossfeed) = &telem.crossfeed {
+        println!("  Crossfeed:           {}", crossfeed_line(crossfeed));
+    }
     println!(
         "  Frames In / Out:     {} / {}",
         telem.total_input_frames, telem.total_output_frames
@@ -250,6 +257,21 @@ fn loudness_line(l: &audigma_engine::LoudnessStatus) -> String {
         r(l.peak_boost_db),
         r(l.preamp_db)
     )
+}
+
+/// The `status` line of the crossfeed: the target and the preamp of the realised design. The
+/// parameters are those of the target, so they are absent while the stage glides out.
+fn crossfeed_line(c: &audigma_engine::CrossfeedTelemetry) -> String {
+    // `+ 0.0` turns a rounded `-0.0` into `0.0`.
+    let preamp = (c.preamp_db * 10.0).round() / 10.0 + 0.0;
+    match (c.enabled, c.variant, c.cutoff_hz, c.feed_db) {
+        (true, Some(variant), Some(cutoff), Some(feed)) => format!(
+            "on, {}, cutoff {cutoff} Hz, feed {feed} dB, preamp {preamp:.1} dB",
+            variant_label(variant)
+        ),
+        (true, ..) => format!("on, preamp {preamp:.1} dB"),
+        (false, ..) => format!("off (gliding out), preamp {preamp:.1} dB"),
+    }
 }
 
 /// The `status` line of the EQ.
@@ -528,12 +550,37 @@ fn loudness_reference_message(given: Option<String>, report: &ApplyReport) -> St
     applied_suffix(&format!("Loudness reference set to {shown}"), report)
 }
 
+/// Sends `SetCrossfeed` for `choice` and reports what the daemon did.
+fn set_crossfeed(target: &Instance, choice: CrossfeedChoice) -> Result<(), CliError> {
+    let (enabled, variant) = choice.edit();
+    let report = send_set_apply(target, IpcRequest::SetCrossfeed { enabled, variant })?;
+    print!("{}", crossfeed_set_message(choice, &report));
+    Ok(())
+}
+
+/// What `audigma set crossfeed` prints for the daemon's report.
+fn crossfeed_set_message(choice: CrossfeedChoice, report: &ApplyReport) -> String {
+    let what = match choice {
+        CrossfeedChoice::Off => "off".to_string(),
+        CrossfeedChoice::On => "on".to_string(),
+        CrossfeedChoice::Bauer | CrossfeedChoice::Meier => {
+            let (_, variant) = choice.edit();
+            format!("on ({})", variant_label(variant.expect("a variant choice")))
+        }
+    };
+    if report.changes.is_empty() {
+        return format!("Crossfeed is already {what}.\n");
+    }
+    applied_suffix(&format!("Crossfeed {what}"), report)
+}
+
 pub fn run_set(args: SetArgs) -> Result<(), CliError> {
     let target = resolve_target(args.instance.instance.as_deref())?;
     let req = match args.command {
         SetCommands::Eq { preset } => return set_eq(&target, EqSlot::Primary, &preset),
         SetCommands::EqOverlay { preset } => return set_eq(&target, EqSlot::Overlay, &preset),
         SetCommands::Loudness { state } => return set_loudness(&target, state == OnOff::On),
+        SetCommands::Crossfeed { state } => return set_crossfeed(&target, state),
         SetCommands::LoudnessReference { value } => {
             return set_loudness_reference(&target, &value);
         }
@@ -595,6 +642,55 @@ mod tests {
         l.enabled = false;
         l.level_db = -0.01;
         assert!(loudness_line(&l).starts_with("off (gliding out), ref -8.2 dB, level 0.0 dB"));
+    }
+
+    #[test]
+    fn the_crossfeed_line_reports_the_target_and_the_preamp() {
+        let mut c = audigma_engine::CrossfeedTelemetry {
+            enabled: true,
+            active: true,
+            variant: Some(audigma_dsp::CrossfeedVariant::Meier),
+            cutoff_hz: Some(650.0),
+            feed_db: Some(10.0),
+            preamp_db: -3.456,
+        };
+        assert_eq!(
+            crossfeed_line(&c),
+            "on, Meier, cutoff 650 Hz, feed 10 dB, preamp -3.5 dB"
+        );
+        c.enabled = false;
+        c.variant = None;
+        c.cutoff_hz = None;
+        c.feed_db = None;
+        assert_eq!(crossfeed_line(&c), "off (gliding out), preamp -3.5 dB");
+    }
+
+    #[test]
+    fn the_crossfeed_set_message_names_the_choice() {
+        let changed = report(
+            vec![audigma_settings::Change {
+                key: "crossfeed.enabled".into(),
+                tier: audigma_settings::ApplyTier::Live,
+                old: None,
+                new: Some(true.into()),
+            }],
+            false,
+        );
+        assert_eq!(
+            crossfeed_set_message(CrossfeedChoice::Meier, &changed),
+            "Crossfeed on (Meier) (revision 7). Run `audigma config save` to keep it.\n"
+        );
+        assert!(
+            crossfeed_set_message(CrossfeedChoice::Off, &changed).starts_with("Crossfeed off (")
+        );
+        assert_eq!(
+            crossfeed_set_message(CrossfeedChoice::On, &report(Vec::new(), false)),
+            "Crossfeed is already on.\n"
+        );
+        assert_eq!(
+            crossfeed_set_message(CrossfeedChoice::Bauer, &report(Vec::new(), false)),
+            "Crossfeed is already on (Bauer).\n"
+        );
     }
 
     #[test]

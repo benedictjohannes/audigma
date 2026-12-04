@@ -861,3 +861,183 @@ fn test_cli_convert_reports_loudness_not_applied() {
         serde_json::json!({"enabled": true, "applied": false})
     );
 }
+
+/// `config explain` reports `Crossfeed: off` and `{"enabled": false}` with the section off, and
+/// the resolved variant, parameters (marking defaults) and preamp with it on.
+#[test]
+fn test_cli_config_explain_reports_crossfeed() {
+    let base = "schema_version = 1\n\n[target]\nformat = \"pcm\"\npcm_rate_hz = 96000\n";
+    assert!(explain_config(base, false).contains("Crossfeed:     off"));
+    let v: serde_json::Value = serde_json::from_str(&explain_config(base, true)).unwrap();
+    assert_eq!(v["crossfeed"], serde_json::json!({"enabled": false}));
+
+    let on = format!("{base}\n[crossfeed]\nenabled = true\nvariant = \"meier\"\nfeed_db = 8\n");
+    let v: serde_json::Value = serde_json::from_str(&explain_config(&on, true)).unwrap();
+    let c = &v["crossfeed"];
+    assert_eq!(c["enabled"], true);
+    assert_eq!(c["variant"], "meier");
+    assert_eq!(c["cutoff_hz"], 650.0);
+    assert_eq!(c["cutoff_is_default"], true);
+    assert_eq!(c["feed_db"], 8.0);
+    assert_eq!(c["feed_is_default"], false);
+    assert_eq!(c["running_rate_hz"], 44100);
+    let expected = audigma_dsp::Crossfeed::realise(
+        &audigma_dsp::CrossfeedParams::meier(650.0, 8.0),
+        audigma_dsp::PcmRateHz::PCM_44100,
+    )
+    .preamp_db();
+    assert!(
+        (c["preamp_db"].as_f64().unwrap() - expected).abs() < 1e-12,
+        "{c}"
+    );
+    assert!(expected < 0.0);
+
+    let text = explain_config(&on, false);
+    assert!(
+        text.contains("Crossfeed:     Meier, cutoff 650 Hz (default), feed 8 dB, preamp -"),
+        "{text}"
+    );
+    assert!(text.contains(" dB at 44100 Hz"), "{text}");
+}
+
+/// `config check` refuses out-of-range crossfeed values and a non-stereo input with the stage on.
+#[test]
+fn test_cli_config_check_validates_crossfeed() {
+    let bin = env!("CARGO_BIN_EXE_audigma");
+    let dir = tempfile::tempdir().unwrap();
+    let base = "schema_version = 1\n\n[target]\nformat = \"pcm\"\npcm_rate_hz = 96000\n";
+    for (body, needle) in [
+        ("[crossfeed]\ncutoff_hz = 100\n", "cutoff_hz"),
+        ("[crossfeed]\nfeed_db = 20\n", "feed_db"),
+        (
+            "[input]\nchannels = 6\n[crossfeed]\nenabled = true\n",
+            "stereo",
+        ),
+    ] {
+        let cfg = dir.path().join("c.toml");
+        // `[input]` must precede `[target]` only by convention; TOML tables are unordered.
+        std::fs::write(&cfg, format!("{base}\n{body}")).unwrap();
+        let out = Command::new(bin)
+            .args(["config", "check", "-c"])
+            .arg(&cfg)
+            .output()
+            .expect("failed to run audigma config check");
+        assert!(!out.status.success(), "{body}");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains(needle), "{body}: {text}");
+    }
+}
+
+/// `convert --crossfeed`: the left-only input reaches the right channel, `off` leaves it silent,
+/// and the summary and JSON report the stage.
+#[test]
+fn test_cli_convert_crossfeed_changes_the_output() {
+    let bin = env!("CARGO_BIN_EXE_audigma");
+    let dir = tempfile::tempdir().unwrap();
+    let in_wav = dir.path().join("in.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 44100,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(&in_wav, spec).unwrap();
+    for i in 0..8820 {
+        let s = (0.2 * (2.0 * std::f64::consts::PI * 300.0 * i as f64 / 44100.0).sin() * 32767.0)
+            as i16;
+        writer.write_sample(s).unwrap();
+        writer.write_sample(0i16).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let cfg = dir.path().join("c.toml");
+    std::fs::write(
+        &cfg,
+        "schema_version = 1\n\n[target]\nformat = \"pcm\"\npcm_rate_hz = 44100\nsample_format = \"s16le\"\n\n[offline]\nwrite_report = true\n",
+    )
+    .unwrap();
+    // `(right channel peak, stderr)` of a conversion with `flag`.
+    let run = |flag: &[&str]| {
+        let out_wav = dir.path().join("out.wav");
+        let out = Command::new(bin)
+            .args(["convert", "-i"])
+            .arg(&in_wav)
+            .arg("-o")
+            .arg(&out_wav)
+            .arg("-c")
+            .arg(&cfg)
+            .args(flag)
+            .output()
+            .expect("failed to run audigma convert");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let samples: Vec<i16> = hound::WavReader::open(&out_wav)
+            .unwrap()
+            .into_samples::<i16>()
+            .map(Result::unwrap)
+            .collect();
+        let right_peak = samples
+            .chunks(2)
+            .map(|f| i32::from(f[1]).abs())
+            .max()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out.stderr).expect("the JSON report");
+        (right_peak, json)
+    };
+
+    let (off_peak, off) = run(&[]);
+    assert_eq!(off_peak, 0, "no crossfeed: the right channel stays silent");
+    assert_eq!(off["crossfeed"], serde_json::json!({"enabled": false}));
+    let (explicit_off, _) = run(&["--crossfeed", "off"]);
+    assert_eq!(explicit_off, 0);
+
+    let mut peaks = Vec::new();
+    for (flag, variant) in [("on", "bauer"), ("bauer", "bauer"), ("meier", "meier")] {
+        let (peak, report) = run(&["--crossfeed", flag]);
+        assert!(
+            peak > 100,
+            "{flag}: crossfeed reaches the right channel ({peak})"
+        );
+        let c = &report["crossfeed"];
+        assert_eq!(c["enabled"], true, "{flag}");
+        assert_eq!(c["variant"], variant, "{flag}");
+        assert!(c["preamp_db"].as_f64().unwrap() < 0.0, "{flag}: {c}");
+        assert_eq!(c["running_rate_hz"], 44100);
+        peaks.push(peak);
+    }
+    assert_eq!(peaks[0], peaks[1], "`on` is the configured variant: Bauer");
+    assert_ne!(peaks[1], peaks[2], "the variants differ");
+
+    // The configured variant is what `on` uses.
+    std::fs::write(
+        &cfg,
+        "schema_version = 1\n\n[target]\nformat = \"pcm\"\npcm_rate_hz = 44100\nsample_format = \"s16le\"\n\n[crossfeed]\nvariant = \"meier\"\n",
+    )
+    .unwrap();
+    let out_wav = dir.path().join("out.wav");
+    let out = Command::new(bin)
+        .args(["convert", "-i"])
+        .arg(&in_wav)
+        .arg("-o")
+        .arg(&out_wav)
+        .arg("-c")
+        .arg(&cfg)
+        .args(["--crossfeed", "on"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        text.contains(
+            "  Crossfeed:     Meier, cutoff 650 Hz (default), feed 10 dB (default), preamp -"
+        ),
+        "{text}"
+    );
+}

@@ -201,3 +201,64 @@ fn test_cli_play_accepts_loudness_config() {
         );
     }
 }
+
+/// `play --crossfeed` takes `off|on|bauer|meier`, validates the whole configuration before the
+/// input is opened, and refuses anything else.
+#[test]
+fn test_cli_play_crossfeed_flag() {
+    let bin = env!("CARGO_BIN_EXE_audigma");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("crossfeed.toml");
+    std::fs::write(
+        &cfg,
+        "schema_version = 1\n\n[target]\nformat = \"pcm\"\npcm_rate_hz = 96000\n\n[crossfeed]\nvariant = \"meier\"\n",
+    )
+    .unwrap();
+    let play = |cfg: &std::path::Path, flag: &[&str]| {
+        Command::new(bin)
+            .args([
+                "play",
+                "-i",
+                "non_existent_file.wav",
+                "-d",
+                "hw:CARD=Test,DEV=0",
+                "-c",
+            ])
+            .arg(cfg)
+            .args(flag)
+            .output()
+            .expect("failed to run audigma play")
+    };
+
+    for value in ["off", "on", "bauer", "meier"] {
+        let output = play(&cfg, &["--crossfeed", value]);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("failed to open input file"),
+            "{value}: {stderr}"
+        );
+    }
+
+    let output = play(&cfg, &["--crossfeed", "nope"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--crossfeed"), "{stderr}");
+    assert!(stderr.contains("bauer"), "{stderr}");
+
+    // A non-stereo input is refused before the input file is opened.
+    let six = dir.path().join("six.toml");
+    std::fs::write(
+        &six,
+        "schema_version = 1\n\n[input]\nchannels = 6\n\n[target]\nformat = \"pcm\"\npcm_rate_hz = 96000\n",
+    )
+    .unwrap();
+    let output = play(&six, &["--crossfeed", "on"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("crossfeed.enabled"), "{stderr}");
+    assert!(!stderr.contains("failed to open input file"), "{stderr}");
+    // Off is fine on any channel count.
+    let output = play(&six, &["--crossfeed", "off"]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("failed to open input file"));
+}

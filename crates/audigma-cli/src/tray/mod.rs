@@ -78,6 +78,11 @@ pub(crate) fn perform(ctx: &TrayContext, action: TrayAction) {
             .set_loudness_reference(LoudnessReference::Current)
             .map(|_| ())
             .map_err(|e| e.to_string()),
+        TrayAction::SetCrossfeed { enabled, variant } => ctx
+            .config
+            .set_crossfeed(*enabled, *variant)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
         TrayAction::ReloadConfig => ctx
             .config
             .apply(crate::live_config::ApplySource::File, false)

@@ -22,7 +22,7 @@ use audigma_configurator::live::{
 };
 use audigma_configurator::writer::{self, CommentLevel, WriteOptions};
 use audigma_dsp::rates::PcmRateHz;
-use audigma_dsp::{CompiledEq, EqFilter, EqSlot, PreampMode, VolumeLevel};
+use audigma_dsp::{CompiledEq, CrossfeedVariant, EqFilter, EqSlot, PreampMode, VolumeLevel};
 use audigma_engine::{ConfigStatus, DaemonControlHandle, DaemonState, EqSelection, LivePipeline};
 use audigma_settings::{ApplyTier, Change, EqPreset, Settings, SettingsError};
 use serde::{Deserialize, Serialize};
@@ -219,8 +219,8 @@ impl DaemonConfig {
     }
 
     /// Publishes the live-tier values of `settings` to the running pipeline: the configured
-    /// gains (the streaming loop slews to them), the loudness compensation, the log level and
-    /// the EQ.
+    /// gains (the streaming loop slews to them), the loudness compensation, the crossfeed, the
+    /// log level and the EQ.
     ///
     /// The EQ is compiled here, off the real-time thread, for the running rate, only when its source
     /// (the `[eq]` section and the channel positions) differs from the last published one, so a
@@ -238,6 +238,9 @@ impl DaemonConfig {
         );
         self.control
             .set_loudness(crate::commands::loudness::engine_settings(settings));
+        self.control
+            .set_crossfeed(settings.crossfeed())
+            .map_err(|e| format!("crossfeed: {e}"))?;
         let level = settings.logging.as_ref().and_then(|l| l.level.as_deref());
         audigma_log::apply_settings_level(level).map_err(|e| e.to_string())?;
         self.publish_eq(settings)
@@ -386,6 +389,22 @@ impl DaemonConfig {
     pub fn set_loudness(&self, enabled: bool) -> Result<ApplyReport, ConfigError> {
         let _serial = lock(&self.apply_lock);
         let result = self.apply_edited(|new| new.set_loudness_enabled(enabled));
+        if let Err(e) = &result {
+            log_apply_failed(e);
+        }
+        result
+    }
+
+    /// Applies the desired configuration with `[crossfeed]` switched on or off, and its variant
+    /// set when given, like [`Self::set_eq`] (`audigma set crossfeed`, the tray). The cutoff and
+    /// feed overrides stay. Validation refuses it for a non-stereo input.
+    pub fn set_crossfeed(
+        &self,
+        enabled: bool,
+        variant: Option<CrossfeedVariant>,
+    ) -> Result<ApplyReport, ConfigError> {
+        let _serial = lock(&self.apply_lock);
+        let result = self.apply_edited(|new| new.set_crossfeed(enabled, variant));
         if let Err(e) = &result {
             log_apply_failed(e);
         }
