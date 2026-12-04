@@ -48,9 +48,9 @@ pub use lifecycle::{
     BlockAction, FrameGain, IdleCarrierFormat, LifecycleController, LifecycleState,
 };
 pub use live_pipeline::{
-    ConfigState, ConfigStatus, CrossfeedStatus, DaemonControlHandle, DaemonOutputFormat,
-    DaemonState, DaemonTelemetry, DaemonVolumeMode, DspSession, EqSelection, EqStatus,
-    LivePipeline, LoudnessStatus, PauseReason, StreamExitReason,
+    ConfigState, ConfigStatus, CrossfeedStatus, CrossfeedTelemetry, DaemonControlHandle,
+    DaemonOutputFormat, DaemonState, DaemonTelemetry, DaemonVolumeMode, DspSession, EqSelection,
+    EqStatus, LivePipeline, LoudnessStatus, PauseReason, StreamExitReason,
 };
 pub use loudness_slew::{
     LoudnessBank, LoudnessControls, LoudnessSettings, LoudnessSlew, LoudnessTarget,

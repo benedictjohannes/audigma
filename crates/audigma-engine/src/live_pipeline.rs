@@ -289,6 +289,40 @@ pub struct CrossfeedStatus {
     pub preamp_db: f64,
 }
 
+impl CrossfeedStatus {
+    /// The `status` view: `None` while the stage is off and not running (nothing to report).
+    pub fn telemetry(&self) -> Option<CrossfeedTelemetry> {
+        (self.params.is_some() || self.active).then(|| CrossfeedTelemetry {
+            enabled: self.params.is_some(),
+            active: self.active,
+            variant: self.params.map(|p| p.variant),
+            cutoff_hz: self.params.map(|p| p.cutoff_hz),
+            feed_db: self.params.map(|p| p.feed_db),
+            preamp_db: self.preamp_db,
+        })
+    }
+}
+
+/// `status` view of the crossfeed stage ([`DaemonTelemetry::crossfeed`]).
+///
+/// The parameters are those of the target ([`CrossfeedStatus::params`]), so they are absent while
+/// the stage glides out after being switched off.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CrossfeedTelemetry {
+    /// The stage is switched on.
+    pub enabled: bool,
+    /// The stage ran (or glided) in the most recent dispatch.
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<CrossfeedVariant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff_hz: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_db: Option<f64>,
+    /// Preamp of the realised design, dB, at most 0.
+    pub preamp_db: f64,
+}
+
 /// Loudness compensation state of the running stage (`None` in [`DaemonTelemetry::loudness`] when the
 /// stage is off and fully dropped out).
 ///
@@ -363,6 +397,9 @@ pub struct DaemonTelemetry {
     /// The loudness stage; `None` when it is off and fully dropped out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loudness: Option<LoudnessStatus>,
+    /// The crossfeed stage; `None` when it is off and fully glided out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossfeed: Option<CrossfeedTelemetry>,
     /// Revision of the desired settings; bumped by every change, whatever its source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
@@ -1322,6 +1359,7 @@ impl DaemonControlHandle {
                 .filter(|p| !p.is_nan()),
             }),
             loudness: self.loudness.status(),
+            crossfeed: self.crossfeed_status().telemetry(),
             revision: config_status.as_ref().map(|s| s.revision),
             config_state: config_status.as_ref().map(|s| s.state),
             pending_restart: config_status.map(|s| s.pending_restart).unwrap_or_default(),
@@ -2111,6 +2149,13 @@ impl LivePipeline {
                 // Emit continuous idle / silence frames to keep DAC clock locked and prevent ALSA XRuns.
                 idle_tiles_total = idle_tiles_total.saturating_add(1);
                 let idle_tile_frames = TILE_BASEBAND_FRAMES;
+                // The glide runs in wall-clock time, not in audio frames: an idle tile ends a
+                // glide the stream left unfinished, so a stage that glided in as the input ran
+                // dry still reports the design it settles on. The controls are dropped: the
+                // pool runs nothing while idle, and the first tile after resume starts from the
+                // settled design (the state it holds is the stale one the unchanged design resumes with).
+                let _ = crossfeed_slew.next(control.crossfeed().as_ref(), idle_tile_frames);
+                control.crossfeed.publish(&crossfeed_slew);
                 let idle_bytes = match carrier {
                     IdleCarrierFormat::NativeDsd => {
                         let dsd_u32_frames = (idle_tile_frames * mult) / 32;

@@ -2,7 +2,9 @@
 //! [`CrossfeedControls`] the pool runs (the design maths is [`audigma_dsp::crossfeed`]).
 //!
 //! The stage runs on the caller's thread inside `process_input_*`, right after input decimation and
-//! before the dispatch, at the post-decimation (pre-SRC) rate ([`crate::PipelineTopology::baseband_rate`]).
+//! before the dispatch, at the post-decimation (pre-SRC) rate ([`crate::PipelineTopology::baseband_rate`]);
+//! its position, headroom and live-change contract are `Design.md §3.4` and `docs/processing/Crossfeed.md`
+//! §1, §5 and §6.
 //! The caller owns one [`CrossfeedSlew`], calls [`next`](CrossfeedSlew::next) once per tile beside
 //! [`LoudnessSlew`](crate::LoudnessSlew) and decides when the target changes; the pool only runs what
 //! the controls say. One controller serves both channels (the stage is the symmetric 2x2 matrix, so
@@ -13,8 +15,9 @@
 //! Nothing crossfades. A changed target glides from the current design to the new one over
 //! [`CROSSFEED_GLIDE_SECS`] (20 ms, the equalizer's fade): the pool blends the two
 //! [`Crossfeed::shape`]s with [`Crossfeed::lerp`] once per sub-block and applies
-//! [`Crossfeed::auto_preamp`] to each blend, so the stage never adds level at any point of the glide
-//! (`audigma_dsp::crossfeed`, "Gliding"). Switching on glides from [`Crossfeed::BYPASS`], switching off
+//! [`Crossfeed::auto_preamp`] to each blend, so no blend adds level at any frequency (the measured transient
+//! above that, at most 0.05 dB, is in `docs/processing/Crossfeed.md` §6). Switching on glides from
+//! [`Crossfeed::BYPASS`], switching off
 //! glides to it, and a retarget in mid-glide starts from the blend reached so far. The first call
 //! starts at its target (a new stream, or a static offline conversion).
 //!
@@ -104,9 +107,10 @@ impl CrossfeedControls {
     /// Crossfeeds `left` and `right` (the dispatch's decimated frames, equal lengths) in place,
     /// carrying `state`. The pool calls this on the caller's thread after decimation; no allocation.
     ///
-    /// - **Sanitises first.** Decimation is per channel, so a NaN or infinity cannot cross channels
-    ///   before this stage, but the crossfeed mixes the channels and keeps recursive state: one bad
-    ///   sample would reach the other channel and stay in the state. Every non-finite sample of both
+    /// - **Sanitises first** (`docs/processing/Crossfeed.md` §7). Decimation is per channel, so a NaN
+    ///   or infinity cannot cross channels before this stage, but the crossfeed mixes the channels and
+    ///   keeps recursive state: one bad sample would reach the other channel and stay in the state.
+    ///   Every non-finite sample of both
     ///   channels is therefore replaced by 0 first. Lifecycle silence discards non-finite input only
     ///   after this stage, and `FrameGain::Preserve`/`Multiply` do not discard it at all, so this is
     ///   the one place that protects the state. When the stage does not run (no controls) nothing is
@@ -114,8 +118,8 @@ impl CrossfeedControls {
     /// - **Blends per sub-block, not per sample.** A glide blends two shapes ([`Crossfeed::lerp`]) and
     ///   folds in the exact preamp of the blend ([`Crossfeed::auto_preamp`], a peak search of a few
     ///   microseconds), so it runs once per sub-block and holds the blend inside it. The sub-block has a
-    ///   fixed duration, 32 samples at 44.1 kHz (0.73 ms) at every rate ([`subblock_samples`]): a 20 ms
-    ///   glide has about 28 steps, costing about 0.1 ms of peak searches, only while it runs. The
+    ///   fixed duration, 32 samples at 44.1 kHz (0.73 ms) at every rate (`subblock_samples`): a 20 ms
+    ///   glide has about 28 steps, paid only while it runs (`docs/processing/Crossfeed.md` §6 and §10). The
     ///   staircase against a per-sample blend is -50 dB re the signal's rms on full-band noise for the
     ///   widest glide the parameters allow (`tests/crossfeed_stage.rs`).
     /// - **Blends by position in the dispatch.** The position of a sub-block is the midpoint of its
