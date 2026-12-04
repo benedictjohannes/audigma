@@ -23,16 +23,16 @@ use std::time::Instant;
 use audigma_dsp::{
     Apodization, CompiledEq, DitherType, DsdBitRateHz, EQ_MAX_FILTERS_PER_PRESET,
     EQ_MAX_SECTIONS_PER_CHANNEL, EqFilter, EqFilterType, FilterPhase, ModulatorNtf, OverloadPolicy,
-    PcmRateHz, PreampMode, SampleFormat, TargetRateSpec,
+    PcmRateHz, PreampMode, SampleFormat, ScopedFtzDaz, TargetRateSpec,
 };
 use audigma_engine::{
-    DsdDecodeConfig, EqControls, FrameGain, GainRamp, InputDspConfig, InputResampling,
-    InputTileControls, LoudnessSlew, LoudnessTarget, PipelineTopology, TargetDsdConfig,
-    TileProcessor, WorkerSetup,
+    ChannelInputDecimator, DsdDecodeConfig, EqControls, FrameGain, GainRamp, InputDspConfig,
+    InputResampling, InputTileControls, LoudnessSlew, LoudnessTarget, PipelineTopology,
+    TargetDsdConfig, TileProcessor, WorkerSetup,
 };
 
 /// Modes handled by this module.
-pub const MODES: &[&str] = &["benchmark-pipeline"];
+pub const MODES: &[&str] = &["benchmark-pipeline", "benchmark-decimation"];
 
 /// Baseband tile of the live loop (`live_pipeline.rs`, `TILE_BASEBAND_FRAMES`).
 pub const TILE_BASEBAND_FRAMES: usize = 256;
@@ -229,7 +229,14 @@ pub fn dispatch(args: &[String]) -> bool {
     if !is_mine {
         return false;
     }
-    run(&parse(args));
+    if args
+        .windows(2)
+        .any(|w| w[0] == "--mode" && w[1] == "benchmark-decimation")
+    {
+        run_decimation(&parse_decimation(args));
+    } else {
+        run(&parse(args));
+    }
     true
 }
 
@@ -549,6 +556,182 @@ fn run(a: &Args) {
             update_micros(500),
             update_micros(990),
             update_micros(1000),
+        );
+        let mut f = File::create(path).unwrap();
+        f.write_all(json.as_bytes()).unwrap();
+        f.write_all(b"\n").unwrap();
+    }
+}
+
+struct DecimationArgs {
+    input: String,
+    blocks: usize,
+    pin: bool,
+    out_json: Option<String>,
+}
+
+fn parse_decimation(args: &[String]) -> DecimationArgs {
+    let mut a = DecimationArgs {
+        input: "dsd64".to_string(),
+        blocks: crate::DEFAULT_BENCH_BLOCKS,
+        pin: false,
+        out_json: None,
+    };
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" => i += 1,
+            "--input" => {
+                i += 1;
+                a.input = args[i].clone();
+            }
+            "--blocks" => {
+                i += 1;
+                a.blocks = args[i].parse().expect("Invalid blocks");
+                assert!(a.blocks > 0, "--blocks must be positive");
+            }
+            "--pin" => a.pin = true,
+            "--out-json" => {
+                i += 1;
+                a.out_json = Some(args[i].clone());
+            }
+            other => panic!("Unknown argument: {other}"),
+        }
+        i += 1;
+    }
+    a
+}
+
+/// `benchmark-decimation`: the caller-side input decimation of one channel
+/// (`ChannelInputDecimator`) timed per tile, with nothing else of the pipeline.
+///
+/// A tile is `TILE_BASEBAND_FRAMES` frames after decimation, the live loop's tile. DSD inputs run
+/// the decoder to the rate `AudioStreamInfo::new_dsd` advertises (176.4 kHz for DSD64, 352.8 kHz
+/// above); `pcm192` runs the PCM decimator from 192 kHz to the 48 kHz tier (2 stages). The budget
+/// is the input time one tile spans.
+fn run_decimation(a: &DecimationArgs) {
+    let pin_desc = if a.pin {
+        crate::pin_like_runtime()
+    } else {
+        "unpinned (not requested)".to_string()
+    };
+    // (DSD bit rate, decoded PCM rate, PCM decimation stages after the decode, input rate)
+    let (dsd_bit_rate, input_rate, pcm_stages) = match a.input.as_str() {
+        "pcm192" => (None, PcmRateHz::PCM_192000, 2usize),
+        "dsd64" => (Some(DsdBitRateHz::DSD64), PcmRateHz::PCM_176400, 0),
+        "dsd128" => (Some(DsdBitRateHz::DSD128), PcmRateHz::PCM_352800, 0),
+        "dsd256" => (Some(DsdBitRateHz::DSD256), PcmRateHz::PCM_352800, 0),
+        "dsd512" => (Some(DsdBitRateHz::DSD512), PcmRateHz::PCM_352800, 0),
+        other => panic!("Unknown input: {other} (pcm192|dsd64|dsd128|dsd256|dsd512)"),
+    };
+    let pcm_frames = TILE_BASEBAND_FRAMES << pcm_stages;
+    let dsd = dsd_bit_rate.map(|bit_rate| DsdDecodeConfig {
+        decimation_stages: bit_rate
+            .power_of_two_decimation_stages_to(input_rate)
+            .expect("DSD rate decimates to the decoded rate") as usize,
+        gain_db: 0.0,
+    });
+    let dsd_bytes = dsd.map_or(0, |dsd| (pcm_frames << dsd.decimation_stages) / 8);
+    let mut decimator = ChannelInputDecimator::new(pcm_stages, dsd, pcm_frames, dsd_bytes)
+        .unwrap_or_else(|e| panic!("Failed to build the decimator: {e}"));
+
+    let (pcm_in, dsd_in) = match dsd_bit_rate {
+        None => {
+            let frames = LOOP_TILES * pcm_frames;
+            let cycles = (TONE_HZ * frames as f64 / input_rate.get() as f64).round();
+            let tone: Vec<f64> = (0..frames)
+                .map(|n| TONE_AMPLITUDE * (TAU * cycles * n as f64 / frames as f64).sin())
+                .collect();
+            (tone, Vec::new())
+        }
+        Some(bit_rate) => (Vec::new(), dsd_stimulus(bit_rate, dsd_bytes)),
+    };
+    let mut out = vec![0.0f64; TILE_BASEBAND_FRAMES];
+    let mut process_tile = |tile: usize| {
+        let tile = tile % LOOP_TILES;
+        let produced = if dsd.is_some() {
+            let block = &dsd_in[tile * dsd_bytes..][..dsd_bytes];
+            decimator.process_dsd(black_box(block), &mut out)
+        } else {
+            let block = &pcm_in[tile * pcm_frames..][..pcm_frames];
+            decimator.process_pcm(black_box(block), &mut out)
+        }
+        .unwrap();
+        assert_eq!(produced, TILE_BASEBAND_FRAMES);
+        black_box(&out);
+    };
+
+    // The live loop's thread runs with flush-to-zero while it decimates.
+    let _ftz = ScopedFtzDaz::new();
+    for tile in 0..WARMUP_TILES {
+        process_tile(tile);
+    }
+    let mut block_times_ns = Vec::with_capacity(a.blocks);
+    let total_start = Instant::now();
+    for tile in 0..a.blocks {
+        let block_start = Instant::now();
+        process_tile(tile);
+        block_times_ns.push(block_start.elapsed().as_nanos() as u64);
+    }
+    let total_elapsed = total_start.elapsed();
+
+    block_times_ns.sort_unstable();
+    let blocks = a.blocks;
+    let min_ns = block_times_ns[0];
+    let max_ns = block_times_ns[blocks - 1];
+    let p50_ns = block_times_ns[blocks * 50 / 100];
+    let p90_ns = block_times_ns[blocks * 90 / 100];
+    let p99_ns = block_times_ns[blocks * 99 / 100];
+    let p999_ns = block_times_ns[blocks * 999 / 1000];
+    let avg_ns = block_times_ns.iter().sum::<u64>() / blocks as u64;
+
+    // Budget: the input time one tile spans.
+    let audio_block_duration_sec = match dsd_bit_rate {
+        Some(bit_rate) => (dsd_bytes * 8) as f64 / bit_rate.get() as f64,
+        None => pcm_frames as f64 / input_rate.get() as f64,
+    };
+    let audio_block_duration_micros = audio_block_duration_sec * 1_000_000.0;
+    let throughput_x_realtime =
+        blocks as f64 * audio_block_duration_sec / total_elapsed.as_secs_f64();
+    let percent_of_budget = |ns: u64| ns as f64 / 1_000.0 / audio_block_duration_micros * 100.0;
+
+    if let Some(path) = &a.out_json {
+        let json = format!(
+            r#"{{
+  "mode": "benchmark-decimation",
+  "input": "{}",
+  "pcm_decimation_stages": {},
+  "bench_blocks": {},
+  "baseband_block_frames": {},
+  "audio_block_duration_micros": {:.2},
+  "throughput_x_realtime": {:.2},
+  "min_micros": {:.3},
+  "avg_micros": {:.3},
+  "p50_micros": {:.3},
+  "p90_micros": {:.3},
+  "p99_micros": {:.3},
+  "p999_micros": {:.3},
+  "max_micros": {:.3},
+  "p99_percent_of_budget": {:.2},
+  "p999_percent_of_budget": {:.2},
+  "placement": "{}"
+}}"#,
+            a.input,
+            pcm_stages,
+            blocks,
+            TILE_BASEBAND_FRAMES,
+            audio_block_duration_micros,
+            throughput_x_realtime,
+            min_ns as f64 / 1000.0,
+            avg_ns as f64 / 1000.0,
+            p50_ns as f64 / 1000.0,
+            p90_ns as f64 / 1000.0,
+            p99_ns as f64 / 1000.0,
+            p999_ns as f64 / 1000.0,
+            max_ns as f64 / 1000.0,
+            percent_of_budget(p99_ns),
+            percent_of_budget(p999_ns),
+            pin_desc,
         );
         let mut f = File::create(path).unwrap();
         f.write_all(json.as_bytes()).unwrap();

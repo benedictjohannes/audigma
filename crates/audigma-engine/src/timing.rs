@@ -167,6 +167,10 @@ pub struct StageStats {
 }
 
 /// Histograms owned by a [`ChannelWorkerPool`](crate::worker::ChannelWorkerPool).
+///
+/// The worker and dispatch histograms time the dispatch only: input decimation runs on the
+/// calling thread before it and is not included. The caller's tile timing
+/// ([`TileProcessor`](crate::processor::TileProcessor)) covers decimation and the dispatch.
 pub struct PoolTimings {
     workers: Vec<TimingHistogram>,
     dispatch: TimingHistogram,

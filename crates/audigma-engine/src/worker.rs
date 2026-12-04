@@ -9,7 +9,8 @@
 //! - Zero heap allocation and zero lock contention during steady-state processing.
 //! - Isolated per-channel FIR cascade and CRFB modulator states.
 //! - Bounded internal DSD subtiles without additional worker synchronization.
-//! - Optional worker-local input decimation, gain, and SRC in the same dispatch.
+//! - Optional input decimation on the caller's thread, then worker-local gain and SRC in the same
+//!   dispatch.
 
 mod input;
 mod loudness;
@@ -21,6 +22,7 @@ pub use input::{
 pub use waiter::{WaitFn, Waiter, WakeFn};
 
 use crate::cpu::ThreadPlacement;
+use crate::decimator::ChannelInputDecimator;
 use crate::gain_slew::GainRamp;
 use crate::lifecycle::FrameGain;
 use crate::loudness_slew::LoudnessControls;
@@ -380,7 +382,6 @@ impl WorkerSync {
 /// Pre-allocated, zero-copy shared buffers for one channel worker.
 struct WorkerBuffers {
     in_buf: UnsafeCell<Vec<f64>>,
-    dsd_in_buf: UnsafeCell<Vec<u8>>,
     pcm_out_buf: UnsafeCell<Vec<f64>>,
     dsd_out_buf: UnsafeCell<Vec<u8>>,
     /// Modulator overload count of this channel (written by its worker).
@@ -581,14 +582,9 @@ impl ChannelState {
                     let controls = unsafe { control_buffer.controls() };
                     let eq = controls.eq;
                     let loudness = controls.loudness.as_ref();
-                    let in_len = input_len;
-                    let prepared = if matches!(cmd, CMD_INPUT_DSD | CMD_INPUT_DSD_INTERP) {
-                        let input = unsafe { &*self.buffers.dsd_in_buf.get() };
-                        processor.process_dsd(&input[..in_len], controls)?
-                    } else {
-                        let input = unsafe { &*self.buffers.in_buf.get() };
-                        processor.process_pcm(&input[..in_len], controls)?
-                    };
+                    // The caller decimated into `in_buf`; the gains and SRC run in place.
+                    let in_buf = unsafe { &mut *self.buffers.in_buf.get() };
+                    let prepared = processor.finish(&mut in_buf[..input_len], controls)?;
                     let frames = prepared.len();
                     output_frames = frames;
                     let pcm_buf = unsafe { &mut *self.buffers.pcm_out_buf.get() };
@@ -699,6 +695,7 @@ fn pretouch<T: Copy + Default>(buf: &mut [T]) {
 struct PoolShape {
     input_bounds: Option<InputBounds>,
     input_controls: Option<Arc<InputControlBuffer>>,
+    input_decimators: Vec<ChannelInputDecimator>,
     mult: usize,
     group_delay_output_samples: usize,
     input_stage_delay: InputStageDelay,
@@ -729,8 +726,6 @@ fn build_channel_states(
     let input_bounds = input_config
         .map(|config| config.bounds(tile_baseband_frames))
         .transpose()?;
-    let input_frames = input_bounds.map_or(tile_baseband_frames, |bounds| bounds.pcm_frames);
-    let input_dsd_bytes = input_bounds.map_or(0, |bounds| bounds.dsd_bytes);
     // Output-only commands remain valid on input-configured pools, even
     // when SRC downsampling produces fewer frames than the outer tile.
     let output_frames = input_bounds.map_or(tile_baseband_frames, |bounds| {
@@ -773,19 +768,18 @@ fn build_channel_states(
     let dsd_tile_bytes = cascade_tile_len / 8;
 
     let mut states = Vec::with_capacity(channels);
+    let mut input_decimators = Vec::new();
     for ch in 0..channels {
-        let mut in_buf = vec![0.0f64; input_frames];
-        let mut dsd_in_buf = vec![0u8; input_dsd_bytes];
+        // The input buffer holds the post-decimation baseband tile: the caller decimates into it.
+        let mut in_buf = vec![0.0f64; tile_baseband_frames];
         let mut pcm_out_buf = vec![0.0f64; cascade_tile_len];
         let mut dsd_out_buf = vec![0u8; dsd_tile_bytes.max(1)];
         // Zeroed allocations are lazily mapped; fault the pages in now, off the hot path.
         pretouch(&mut in_buf);
-        pretouch(&mut dsd_in_buf);
         pretouch(&mut pcm_out_buf);
         pretouch(&mut dsd_out_buf);
         let buffers = Arc::new(WorkerBuffers {
             in_buf: UnsafeCell::new(in_buf),
-            dsd_in_buf: UnsafeCell::new(dsd_in_buf),
             pcm_out_buf: UnsafeCell::new(pcm_out_buf),
             dsd_out_buf: UnsafeCell::new(dsd_out_buf),
             overload_count: AtomicU64::new(0),
@@ -806,8 +800,16 @@ fn build_channel_states(
         };
         let input_processor = input_config
             .zip(input_bounds)
-            .map(|(config, bounds)| InputProcessor::new(tile_baseband_frames, config, bounds))
+            .map(|(config, bounds)| InputProcessor::new(config, bounds))
             .transpose()?;
+        if let Some((config, bounds)) = input_config.zip(input_bounds) {
+            input_decimators.push(ChannelInputDecimator::new(
+                config.pcm_decimation_stages,
+                config.dsd,
+                bounds.pcm_frames,
+                bounds.dsd_bytes,
+            )?);
+        }
         let pre = PreCascade::new(ch, cascade_input_rate, target_dsd.is_some(), subtile_frames);
         states.push(ChannelState {
             cascade,
@@ -821,16 +823,17 @@ fn build_channel_states(
         });
     }
 
-    // Every channel runs the same input filters; read the delay off the ones that run.
-    let input_stage_delay = states[0]
-        .input_processor
-        .as_ref()
-        .map_or(InputStageDelay::ZERO, InputProcessor::delay);
+    // Every channel runs the same input filters; read the delay off the first.
+    let input_stage_delay = match (&states[0].input_processor, input_decimators.first()) {
+        (Some(processor), Some(decimator)) => processor.delay(decimator.group_delay_baseband()),
+        _ => InputStageDelay::ZERO,
+    };
     Ok((
         states,
         PoolShape {
             input_bounds,
             input_controls,
+            input_decimators,
             mult,
             group_delay_output_samples,
             input_stage_delay,
@@ -889,6 +892,10 @@ pub struct ChannelWorkerPool {
     input_config: Option<InputDspConfig>,
     input_bounds: Option<InputBounds>,
     input_controls: Option<Arc<InputControlBuffer>>,
+    /// Per-channel input decimation, run on the thread that calls `process_input_*` (workers
+    /// receive PCM at the baseband rate). Timings recorded for the workers and the dispatch
+    /// ([`PoolTimings`]) exclude it; the caller's timed wrapper covers it.
+    input_decimators: Vec<ChannelInputDecimator>,
     pcm_residue_frames: usize,
     dsd_residue_bytes: usize,
     coordinator_spin: bool,
@@ -1104,6 +1111,7 @@ impl ChannelWorkerPool {
             input_config,
             input_bounds: shape.input_bounds,
             input_controls: shape.input_controls,
+            input_decimators: shape.input_decimators,
             pcm_residue_frames: 0,
             dsd_residue_bytes: 0,
             coordinator_spin,
@@ -1196,6 +1204,7 @@ impl ChannelWorkerPool {
         self.input_config = input_config;
         self.input_bounds = shape.input_bounds;
         self.input_controls = shape.input_controls;
+        self.input_decimators = shape.input_decimators;
         self.pcm_residue_frames = 0;
         self.dsd_residue_bytes = 0;
         self.last_frames = 0;
@@ -1572,7 +1581,7 @@ impl ChannelWorkerPool {
         result
     }
 
-    /// Processes raw PCM through decimation, lifecycle gain, SRC, the EQ chain of
+    /// Processes raw PCM through decimation (on the calling thread), lifecycle gain, SRC, the EQ chain of
     /// `controls.eq` and output DSP in one dispatch. Returns the common post-SRC frame count.
     /// The workers borrow the chain only for this call; a chain compiled for another channel
     /// count or rate than the pool's is rejected before dispatch.
@@ -1597,6 +1606,60 @@ impl ChannelWorkerPool {
         self.process_input_pcm_cmd(CMD_INPUT_PCM_INTERP, inputs, controls)
     }
 
+    /// Decimates every channel's `inputs` on the calling thread, straight into the workers' input
+    /// buffers (idle at the barrier), and checks each against the predicted `baseband_frames`.
+    ///
+    /// Subnormals are flushed for the span: the caller's thread is a DSP thread too (`Design.md
+    /// §4.1`), and the guard restores its floating-point environment on return. A channel that
+    /// fails leaves the decimators partly advanced, which is the same "full reset required"
+    /// state an input-stage error left before decimation moved off the workers.
+    fn decimate_inputs<T>(
+        &mut self,
+        inputs: &[&[T]],
+        baseband_frames: usize,
+        decimate: impl Fn(&mut ChannelInputDecimator, &[T], &mut [f64]) -> Result<usize, EngineError>,
+    ) -> Result<(), EngineError> {
+        let _ftz = ScopedFtzDaz::new();
+        for ((decimator, buffers), input) in self
+            .input_decimators
+            .iter_mut()
+            .zip(&self.channel_buffers)
+            .zip(inputs)
+        {
+            // SAFETY: every worker has completed the preceding dispatch, so the coordinator owns
+            // the buffer until the next dispatch publishes.
+            let out = unsafe { &mut *buffers.in_buf.get() };
+            if decimate(decimator, input, out)? != baseband_frames {
+                return Err(EngineError::InvalidTopology {
+                    message: "channel worker's decimation residue lost alignment".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `decimated` (the caller-side decimation) and dispatches `cmd` over its result.
+    /// `advance` moves the residue counters once the decimators have run, whether or not the
+    /// dispatch then succeeds.
+    fn decimate_and_dispatch<T>(
+        &mut self,
+        cmd: u32,
+        inputs: &[&[T]],
+        baseband_frames: usize,
+        decimate: impl Fn(&mut ChannelInputDecimator, &[T], &mut [f64]) -> Result<usize, EngineError>,
+        advance: impl FnOnce(&mut Self),
+    ) -> Result<usize, EngineError> {
+        let decimated = self.decimate_inputs(inputs, baseband_frames, decimate);
+        advance(self);
+        if let Err(err) = decimated {
+            // SAFETY: nothing was dispatched, so no worker holds the published controls.
+            unsafe { self.input_controls.as_ref().unwrap().retire() };
+            return Err(err);
+        }
+        self.dispatch_input(cmd, baseband_frames)?;
+        Ok(self.last_frames)
+    }
+
     fn process_input_pcm_cmd(
         &mut self,
         cmd: u32,
@@ -1607,20 +1670,20 @@ impl ChannelWorkerPool {
         let frames = self.validate_input_channels(inputs, self.input_frame_capacity())?;
         let baseband_frames = self.pcm_baseband_frames(frames)?;
         self.publish_input_controls(controls, baseband_frames)?;
-        for (buffers, input) in self.channel_buffers.iter().zip(inputs) {
-            let buffer = unsafe { &mut *buffers.in_buf.get() };
-            buffer[..frames].copy_from_slice(input);
-        }
-        let result = self.dispatch_input(cmd, frames);
-        self.pcm_residue_frames =
-            (self.pcm_residue_frames + frames) % self.input_bounds.unwrap().pcm_divider;
-        result?;
-        Ok(self.last_frames)
+        let divider = self.input_bounds.unwrap().pcm_divider;
+        self.decimate_and_dispatch(
+            cmd,
+            inputs,
+            baseband_frames,
+            |decimator, input, out| decimator.process_pcm(input, out),
+            |pool| pool.pcm_residue_frames = (pool.pcm_residue_frames + frames) % divider,
+        )
     }
 
     /// Processes raw MSB-first DSD through unpacking/decimation, lifecycle gain,
-    /// SRC, and output DSP in one dispatch. Incomplete decimation groups are
-    /// retained by each worker, not discarded or padded at block boundaries.
+    /// SRC, and output DSP in one dispatch. The unpacking and decimation run on the calling
+    /// thread; incomplete decimation groups are retained per channel, not discarded or padded
+    /// at block boundaries.
     /// Dispatched input advances residue even if output modulation fails; input
     /// stage errors require a full reset before continuing.
     pub fn process_input_dsd(
@@ -1652,17 +1715,19 @@ impl ChannelWorkerPool {
         let decoded_frames = self.dsd_decoded_frames(bytes)?;
         let baseband_frames = self.dsd_baseband_frames(bytes)?;
         self.publish_input_controls(controls, baseband_frames)?;
-        for (buffers, input) in self.channel_buffers.iter().zip(inputs) {
-            let buffer = unsafe { &mut *buffers.dsd_in_buf.get() };
-            buffer[..bytes].copy_from_slice(input);
-        }
-        let result = self.dispatch_input(cmd, bytes);
-        self.pcm_residue_frames =
-            (self.pcm_residue_frames + decoded_frames) % self.input_bounds.unwrap().pcm_divider;
-        self.dsd_residue_bytes =
-            (self.dsd_residue_bytes + bytes) % self.input_bounds.unwrap().dsd_divider.div_ceil(8);
-        result?;
-        Ok(self.last_frames)
+        let bounds = self.input_bounds.unwrap();
+        self.decimate_and_dispatch(
+            cmd,
+            inputs,
+            baseband_frames,
+            |decimator, input, out| decimator.process_dsd(input, out),
+            |pool| {
+                pool.pcm_residue_frames =
+                    (pool.pcm_residue_frames + decoded_frames) % bounds.pcm_divider;
+                pool.dsd_residue_bytes =
+                    (pool.dsd_residue_bytes + bytes) % bounds.dsd_divider.div_ceil(8);
+            },
+        )
     }
 
     /// Returns the interpolated PCM output slice for a given channel from the last processed tile.
@@ -1688,6 +1753,9 @@ impl ChannelWorkerPool {
     /// Resets input residue, SRC phase, filter delay lines, and modulators together.
     pub fn reset(&mut self) -> Result<(), EngineError> {
         self.dispatch_command(CMD_RESET, 0)?;
+        for decimator in &mut self.input_decimators {
+            decimator.reset();
+        }
         self.pcm_residue_frames = 0;
         self.dsd_residue_bytes = 0;
         Ok(())

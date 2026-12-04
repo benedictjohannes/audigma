@@ -1,13 +1,13 @@
-//! Worker-local input DSP. Each channel retains its own decimation residue,
-//! FIR history, and SRC phase; the coordinator supplies shared frame controls.
+//! Worker-local input DSP: lifecycle gain, software gain and SRC. Each channel retains its own SRC
+//! phase; the coordinator supplies shared frame controls. Input decimation is not here: it runs on
+//! the caller's thread before the hand-off ([`crate::decimator::ChannelInputDecimator`]).
 
-use crate::decimator::ChannelDecimatorPool;
 use crate::gain_slew::GainRamp;
 use crate::lifecycle::FrameGain;
 use crate::loudness_slew::LoudnessControls;
 use crate::traits::{DsdDecodeConfig, EngineError};
 use audigma_dsp::CompiledEq;
-use audigma_dsp::fir::{HalfBandDecimationCascade, PolyphaseResampler};
+use audigma_dsp::fir::PolyphaseResampler;
 use audigma_dsp::rates::PcmRateHz;
 
 /// Resampling after input decimation, before the output interpolation cascade.
@@ -281,39 +281,15 @@ impl InputDspConfig {
     }
 }
 
+/// The worker-side input DSP of one channel: lifecycle gain, software gain and SRC over PCM the
+/// caller already decimated to the baseband rate (`ChannelInputDecimator`).
 pub(super) struct InputProcessor {
-    pcm_decimator: Option<ChannelDecimatorPool>,
-    dsd_decimator: Option<HalfBandDecimationCascade>,
-    dsd_alignment: usize,
-    dsd_residue: Vec<u8>,
-    dsd_scratch: Vec<u8>,
-    dsd_pcm: Vec<f64>,
-    baseband: Vec<f64>,
     resampler: Option<PolyphaseResampler>,
     resampled: Vec<f64>,
 }
 
 impl InputProcessor {
-    pub(super) fn new(
-        frames: usize,
-        config: InputDspConfig,
-        bounds: InputBounds,
-    ) -> Result<Self, EngineError> {
-        let pcm_decimator = (config.pcm_decimation_stages > 0)
-            .then(|| ChannelDecimatorPool::new(config.pcm_decimation_stages, 1, bounds.pcm_frames));
-        let dsd_decimator = config.dsd.map(|dsd| {
-            HalfBandDecimationCascade::new(dsd.decimation_stages, bounds.dsd_bytes * 8)
-                .with_gain_db(dsd.gain_db)
-        });
-        let dsd_alignment = bounds.dsd_divider.div_ceil(8);
-        let dsd_scratch_bytes = if config.dsd.is_some() {
-            bounds
-                .dsd_bytes
-                .checked_add(dsd_alignment - 1)
-                .ok_or_else(|| invalid("DSD residue capacity overflow"))?
-        } else {
-            0
-        };
+    pub(super) fn new(config: InputDspConfig, bounds: InputBounds) -> Result<Self, EngineError> {
         let resampler = match config.resampling {
             InputResampling::None => None,
             InputResampling::Rational {
@@ -331,59 +307,24 @@ impl InputProcessor {
         } else {
             0
         };
-        let dsd_pcm_frames = if config.dsd.is_some() && pcm_decimator.is_some() {
-            bounds.pcm_frames
-        } else {
-            0
-        };
         Ok(Self {
-            pcm_decimator,
-            dsd_decimator,
-            dsd_alignment,
-            dsd_residue: Vec::with_capacity(if config.dsd.is_some() {
-                dsd_alignment
-            } else {
-                0
-            }),
-            dsd_scratch: vec![0; dsd_scratch_bytes],
-            dsd_pcm: vec![0.0; dsd_pcm_frames],
-            baseband: vec![0.0; frames],
             resampler,
             resampled: vec![0.0; resampled_frames],
         })
     }
 
     pub(super) fn reset(&mut self) {
-        if let Some(decimator) = self.pcm_decimator.as_mut() {
-            decimator.reset();
-        }
-        if let Some(decimator) = self.dsd_decimator.as_mut() {
-            decimator.reset();
-        }
-        self.dsd_residue.clear();
         if let Some(resampler) = self.resampler.as_mut() {
             resampler.reset();
         }
     }
 
-    /// [`InputStageDelay`] of the filters this processor runs. Each FIR centres its output `j` on
-    /// input `j * divider - group_delay` (decimation) or `(j * in / out) - group_delay` (SRC), so the
-    /// delays add up in baseband samples (the SRC's input rate) and then scale by `out / in`.
-    pub(super) fn delay(&self) -> InputStageDelay {
-        let pcm_divider = self
-            .pcm_decimator
-            .as_ref()
-            .map_or(1, ChannelDecimatorPool::divider) as f64;
-        let pcm = self
-            .pcm_decimator
-            .as_ref()
-            .map_or(0, ChannelDecimatorPool::group_delay_input_samples) as f64
-            / pcm_divider;
-        let dsd = self.dsd_decimator.as_ref().map(|decoder| {
-            decoder.total_group_delay_input_samples() as f64
-                / (decoder.rate_divider() as f64 * pcm_divider)
-                + pcm
-        });
+    /// [`InputStageDelay`] of the input stage: `decimation` is the caller-side decimation's
+    /// delay in baseband samples (`(pcm, dsd)`, see
+    /// [`ChannelInputDecimator::group_delay_baseband`]). The SRC's FIR centres its output `j` on
+    /// input `(j * in / out) - group_delay`, so its delay adds to the decimation's in baseband
+    /// samples (the SRC's input rate) and then scales by `out / in`.
+    pub(super) fn delay(&self, decimation: (f64, Option<f64>)) -> InputStageDelay {
         // Built with no drift applied, so the ratio is the nominal one.
         let through_src = |baseband: f64| match &self.resampler {
             Some(src) => {
@@ -392,76 +333,31 @@ impl InputProcessor {
             None => baseband,
         };
         InputStageDelay {
-            pcm: through_src(pcm),
-            dsd: dsd.map(through_src),
+            pcm: through_src(decimation.0),
+            dsd: decimation.1.map(through_src),
         }
     }
 
-    pub(super) fn process_pcm(
-        &mut self,
-        input: &[f64],
+    /// Applies the lifecycle envelope, the software gain and the SRC to `baseband` (decimated
+    /// frames, in place) and returns the result, which is `baseband` itself without SRC.
+    pub(super) fn finish<'a>(
+        &'a mut self,
+        baseband: &'a mut [f64],
         controls: InputTileControls<'_>,
-    ) -> Result<&[f64], EngineError> {
-        let frames = if let Some(decimator) = self.pcm_decimator.as_mut() {
-            decimator.process(&[input], &mut [&mut self.baseband])?
-        } else {
-            self.baseband[..input.len()].copy_from_slice(input);
-            input.len()
-        };
-        self.finish(frames, controls)
-    }
-
-    pub(super) fn process_dsd(
-        &mut self,
-        input: &[u8],
-        controls: InputTileControls<'_>,
-    ) -> Result<&[f64], EngineError> {
-        let decimator = self
-            .dsd_decimator
-            .as_mut()
-            .ok_or_else(|| invalid("channel worker has no raw DSD input configuration"))?;
-        let residue = self.dsd_residue.len();
-        self.dsd_scratch[..residue].copy_from_slice(&self.dsd_residue);
-        self.dsd_scratch[residue..residue + input.len()].copy_from_slice(input);
-        let available = residue + input.len();
-        let aligned = available / self.dsd_alignment * self.dsd_alignment;
-        self.dsd_residue.clear();
-        self.dsd_residue
-            .extend_from_slice(&self.dsd_scratch[aligned..available]);
-        let frames = if let Some(pcm_decimator) = self.pcm_decimator.as_mut() {
-            // Preserve the two distinct FIR cascades: the DSD decoder protects
-            // its advertised PCM rate, then PCM downsampling protects the target.
-            let decoded =
-                decimator.process_dsd_bytes(&self.dsd_scratch[..aligned], &mut self.dsd_pcm)?;
-            pcm_decimator.process(&[&self.dsd_pcm[..decoded]], &mut [&mut self.baseband])?
-        } else {
-            decimator.process_dsd_bytes(&self.dsd_scratch[..aligned], &mut self.baseband)?
-        };
-        self.finish(frames, controls)
-    }
-
-    fn finish(
-        &mut self,
-        frames: usize,
-        controls: InputTileControls<'_>,
-    ) -> Result<&[f64], EngineError> {
-        if controls.frame_gains.len() != frames {
-            return Err(invalid(
-                "channel worker's decimation residue lost alignment",
-            ));
-        }
-        for (sample, gain) in self.baseband[..frames].iter_mut().zip(controls.frame_gains) {
+    ) -> Result<&'a [f64], EngineError> {
+        let frames = baseband.len();
+        debug_assert_eq!(controls.frame_gains.len(), frames);
+        for (sample, gain) in baseband.iter_mut().zip(controls.frame_gains) {
             // Lifecycle silence must discard nonfinite input before the software gain.
             *sample = gain.apply(*sample);
         }
-        controls.gain.apply(&mut self.baseband[..frames]);
+        controls.gain.apply(baseband);
         if frames == 0 {
-            return Ok(&self.baseband[..0]);
+            return Ok(&baseband[..0]);
         }
         if let Some(resampler) = self.resampler.as_mut() {
             resampler.set_drift_ppm(controls.drift_ppm);
-            let (consumed, produced) =
-                resampler.process(&self.baseband[..frames], &mut self.resampled);
+            let (consumed, produced) = resampler.process(baseband, &mut self.resampled);
             if consumed != frames {
                 return Err(invalid(
                     "channel worker's SRC output exceeded its prepared capacity",
@@ -469,7 +365,7 @@ impl InputProcessor {
             }
             Ok(&self.resampled[..produced])
         } else {
-            Ok(&self.baseband[..frames])
+            Ok(baseband)
         }
     }
 }

@@ -36,7 +36,7 @@ pub use asrc::{ClockDriftConfig, ClockDriftController, ClockDriftError, DriftMod
 pub use cpu::{
     CpuInfo, CpuTopology, Placement, PlacementError, ThreadPlacement, resolve as resolve_placement,
 };
-pub use decimator::ChannelDecimatorPool;
+pub use decimator::{ChannelDecimatorPool, ChannelInputDecimator};
 pub use gain_slew::{GAIN_SLEW_DB_PER_SEC, GainRamp, GainSlew, MUTE_FADE_SECS};
 pub use late::{
     HeadroomSource, HeadroomWindow, LateCounterSource, LateCounters, LateEpisodeAggregator,

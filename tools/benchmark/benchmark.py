@@ -48,6 +48,14 @@ GOAL_P999_PCT = STEREO_GOAL_P999_PCT / 2
 # (harness name, label)
 PIPELINE_INPUTS = [("pcm44", "PCM 44.1 kHz"), ("pcm96", "PCM 96 kHz"), ("dsd64", "DSD64")]
 PIPELINE_OUTPUTS = [("pcm384", "PCM 384 kHz"), ("dsd256", "DSD256"), ("dsd512", "DSD512")]
+# Caller-side input decimation only (`benchmark-decimation`): one PCM input above the tier and the DSD decoders.
+DECIMATION_INPUTS = [
+    ("pcm192", "PCM 192 kHz (2 stages)"),
+    ("dsd64", "DSD64"),
+    ("dsd128", "DSD128"),
+    ("dsd256", "DSD256"),
+    ("dsd512", "DSD512"),
+]
 # Lightest and heaviest combination of the chain.
 PIPELINE_CONFIGS = [
     {
@@ -192,6 +200,26 @@ def run_pipeline(harness_bin, pin, blocks):
                     f"Throughput = {meta['throughput_x_realtime']:6.2f}x real-time, "
                     f"p99.9 = {meta['p999_micros']:7.1f} us ({meta['p999_percent_of_budget']:4.1f}% of {meta['audio_block_duration_micros']:.0f} us budget)"
                 )
+    return rows
+
+
+def run_decimation(harness_bin, pin, blocks):
+    """Per-channel input decimation cost, which runs on the thread calling `process_input_*`."""
+    rows = []
+    print("\n=== Input Decimation Benchmark (single channel, caller thread) ===")
+    extra = (["--pin"] if pin else []) + (["--blocks", str(blocks)] if blocks else [])
+    for in_key, in_label in DECIMATION_INPUTS:
+        meta, _ = run_harness(
+            harness_bin,
+            f"decim_{in_key}",
+            ["--mode", "benchmark-decimation", "--input", in_key] + extra,
+        )
+        rows.append(meta)
+        print(
+            f"  {in_label:22s}: "
+            f"Throughput = {meta['throughput_x_realtime']:7.2f}x real-time, "
+            f"p99.9 = {meta['p999_micros']:7.1f} us ({meta['p999_percent_of_budget']:4.1f}% of {meta['audio_block_duration_micros']:.0f} us budget)"
+        )
     return rows
 
 

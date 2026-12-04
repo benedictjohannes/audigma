@@ -2,7 +2,7 @@
 
 use audigma_dsp::fir::HalfBandDecimationCascade;
 
-use crate::traits::EngineError;
+use crate::traits::{DsdDecodeConfig, EngineError};
 
 /// Multi-channel power-of-two half-band FIR decimation cascade.
 ///
@@ -205,6 +205,156 @@ impl ChannelDecimatorPool {
             0
         } else {
             min_produced
+        })
+    }
+}
+
+/// The input decimation of one channel, run on the thread that calls `process_input_*`.
+///
+/// Input decimation runs on the caller, not in the per-channel workers, so that a stage mixing
+/// channels (crossfeed) can run after it and before the hand-off to the workers (`Design.md §3.4`);
+/// the workers receive PCM already at the post-decimation rate. It carries everything that is
+/// per-channel and stateful about it: the DSD decoder's FIR history, the unaligned DSD byte
+/// residue, and the PCM decimator's history and residue. The two decimation cascades stay
+/// distinct: the DSD decoder protects the rate it advertises, then PCM downsampling protects the
+/// target. All buffers are sized at construction; processing never allocates.
+///
+/// The PCM path and the DSD path share the PCM decimator and keep separate histories otherwise, so
+/// a caller may feed PCM zeros while the DSD decoder keeps its history (a planned drain).
+#[derive(Debug, Clone)]
+pub struct ChannelInputDecimator {
+    pcm: Option<ChannelDecimatorPool>,
+    dsd: Option<HalfBandDecimationCascade>,
+    /// Smallest byte count that is a whole number of decimation groups.
+    dsd_alignment: usize,
+    dsd_residue: Vec<u8>,
+    /// Residue plus input, only used when the input is not already aligned.
+    dsd_scratch: Vec<u8>,
+    /// DSD decoder output ahead of the PCM decimator; empty unless both run.
+    dsd_pcm: Vec<f64>,
+}
+
+impl ChannelInputDecimator {
+    /// - `pcm_decimation_stages`: 2x stages of PCM decimation above the target tier (0 for none).
+    /// - `dsd`: raw-DSD decode, or `None` for a PCM-only input.
+    /// - `pcm_frames`: most PCM frames one call takes (after DSD decoding, when decoding).
+    /// - `dsd_bytes`: most raw DSD bytes one call takes (ignored without `dsd`).
+    pub fn new(
+        pcm_decimation_stages: usize,
+        dsd: Option<DsdDecodeConfig>,
+        pcm_frames: usize,
+        dsd_bytes: usize,
+    ) -> Result<Self, EngineError> {
+        let overflow = || EngineError::InvalidTopology {
+            message: "DSD residue capacity overflow".into(),
+        };
+        let pcm = (pcm_decimation_stages > 0)
+            .then(|| ChannelDecimatorPool::new(pcm_decimation_stages, 1, pcm_frames));
+        let dsd_divider = match dsd {
+            Some(dsd) => 1usize
+                .checked_shl(u32::try_from(dsd.decimation_stages).map_err(|_| overflow())?)
+                .ok_or_else(overflow)?,
+            None => 1,
+        };
+        let dsd_alignment = dsd_divider.div_ceil(8);
+        let dsd_cascade = dsd.map(|dsd| {
+            HalfBandDecimationCascade::new(dsd.decimation_stages, dsd_bytes * 8)
+                .with_gain_db(dsd.gain_db)
+        });
+        let (scratch_bytes, residue_bytes) = if dsd.is_some() {
+            (
+                dsd_bytes
+                    .checked_add(dsd_alignment - 1)
+                    .ok_or_else(overflow)?,
+                dsd_alignment,
+            )
+        } else {
+            (0, 0)
+        };
+        let dsd_pcm_frames = if dsd.is_some() && pcm.is_some() {
+            pcm_frames
+        } else {
+            0
+        };
+        Ok(Self {
+            pcm,
+            dsd: dsd_cascade,
+            dsd_alignment,
+            dsd_residue: Vec::with_capacity(residue_bytes),
+            dsd_scratch: vec![0; scratch_bytes],
+            dsd_pcm: vec![0.0; dsd_pcm_frames],
+        })
+    }
+
+    /// Clears every filter history and residue.
+    pub fn reset(&mut self) {
+        if let Some(pcm) = self.pcm.as_mut() {
+            pcm.reset();
+        }
+        if let Some(dsd) = self.dsd.as_mut() {
+            dsd.reset();
+        }
+        self.dsd_residue.clear();
+    }
+
+    /// Group delay of the decimation, in baseband (post-decimation) samples: `(pcm, dsd)`, where
+    /// `dsd` is `None` without a DSD decoder. Each FIR centres its output `j` on input
+    /// `j * divider - group_delay`, so the delays add up in baseband samples.
+    pub fn group_delay_baseband(&self) -> (f64, Option<f64>) {
+        let pcm_divider = self.pcm.as_ref().map_or(1, ChannelDecimatorPool::divider) as f64;
+        let pcm = self
+            .pcm
+            .as_ref()
+            .map_or(0, ChannelDecimatorPool::group_delay_input_samples) as f64
+            / pcm_divider;
+        let dsd = self.dsd.as_ref().map(|decoder| {
+            decoder.total_group_delay_input_samples() as f64
+                / (decoder.rate_divider() as f64 * pcm_divider)
+                + pcm
+        });
+        (pcm, dsd)
+    }
+
+    /// Decimates PCM into `output`; returns the frames produced.
+    pub fn process_pcm(&mut self, input: &[f64], output: &mut [f64]) -> Result<usize, EngineError> {
+        match self.pcm.as_mut() {
+            Some(pcm) => pcm.process(&[input], &mut [output]),
+            None => {
+                output[..input.len()].copy_from_slice(input);
+                Ok(input.len())
+            }
+        }
+    }
+
+    /// Unpacks and decimates MSB-first raw DSD into `output`; returns the frames produced. An
+    /// incomplete decimation group is kept for the next call.
+    pub fn process_dsd(&mut self, input: &[u8], output: &mut [f64]) -> Result<usize, EngineError> {
+        let decoder = self
+            .dsd
+            .as_mut()
+            .ok_or_else(|| EngineError::InvalidTopology {
+                message: "channel has no raw DSD input configuration".into(),
+            })?;
+        let residue = self.dsd_residue.len();
+        let available = residue + input.len();
+        let aligned = available / self.dsd_alignment * self.dsd_alignment;
+        // Aligned input with no residue (the steady state) is decoded in place of a copy.
+        let bytes: &[u8] = if residue == 0 && aligned == input.len() {
+            input
+        } else {
+            self.dsd_scratch[..residue].copy_from_slice(&self.dsd_residue);
+            self.dsd_scratch[residue..available].copy_from_slice(input);
+            self.dsd_residue.clear();
+            self.dsd_residue
+                .extend_from_slice(&self.dsd_scratch[aligned..available]);
+            &self.dsd_scratch[..aligned]
+        };
+        Ok(match self.pcm.as_mut() {
+            Some(pcm) => {
+                let decoded = decoder.process_dsd_bytes(bytes, &mut self.dsd_pcm)?;
+                pcm.process(&[&self.dsd_pcm[..decoded]], &mut [output])?
+            }
+            None => decoder.process_dsd_bytes(bytes, output)?,
         })
     }
 }
