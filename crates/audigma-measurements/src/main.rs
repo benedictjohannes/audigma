@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::Write;
 use std::time::Instant;
 
+mod convolution_benchmark;
 mod dsd_chain;
 mod linear_modes;
 mod pipeline_benchmark;

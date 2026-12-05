@@ -34,7 +34,11 @@ use audigma_engine::{
 };
 
 /// Modes handled by this module.
-pub const MODES: &[&str] = &["benchmark-pipeline", "benchmark-decimation"];
+pub const MODES: &[&str] = &[
+    "benchmark-pipeline",
+    "benchmark-decimation",
+    "benchmark-convolution",
+];
 
 /// Baseband tile of the live loop (`live_pipeline.rs`, `TILE_BASEBAND_FRAMES`).
 pub const TILE_BASEBAND_FRAMES: usize = 256;
@@ -231,13 +235,14 @@ pub fn dispatch(args: &[String]) -> bool {
     if !is_mine {
         return false;
     }
-    if args
+    let mode = args
         .windows(2)
-        .any(|w| w[0] == "--mode" && w[1] == "benchmark-decimation")
-    {
-        run_decimation(&parse_decimation(args));
-    } else {
-        run(&parse(args));
+        .find(|w| w[0] == "--mode")
+        .map(|w| w[1].as_str());
+    match mode {
+        Some("benchmark-decimation") => run_decimation(&parse_decimation(args)),
+        Some("benchmark-convolution") => crate::convolution_benchmark::run_cli(args),
+        _ => run(&parse(args)),
     }
     true
 }
