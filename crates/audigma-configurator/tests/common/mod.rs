@@ -140,6 +140,7 @@ impl LiveLink for FakeDaemon {
             deferred: false,
             pending_restart: Vec::new(),
             revision: state.1,
+            rebuild_reasons: Vec::new(),
         })
     }
 

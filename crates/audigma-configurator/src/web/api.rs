@@ -17,6 +17,13 @@
 //! EQ curves from the draft, unsaved edits included, and never change it. An unknown preset name
 //! is a 404. Curves share one 512-point log grid from 10 Hz to 20 kHz; the shown auto-preamp
 //! (`docs/processing/ParametricEq.md §5`) is computed at 384 kHz.
+//!
+//! `GET /api/convolution/presets/{name}/response` is read-only too: it loads the draft's preset
+//! with the daemon's loader and answers with the per-channel magnitude, files, rate, peak and
+//! auto preamp, or the loader's error as data (`web/convolution.rs`). `POST
+//! /api/convolution/import` validates uploaded IR files, writes them to `<config dir>/ir/` and
+//! adds the preset to the draft (409 when it would overwrite and `overwrite` is not set); it is
+//! the only route that writes next to the config, and the only one with a larger body limit.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -27,6 +34,9 @@ use audigma_settings::Settings;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use super::convolution::{
+    self, ConvolutionImportRequest, ConvolutionImportResponse, ConvolutionResponse, ImportFailure,
+};
 use super::eq::{
     self, EqConvertRequest, EqConvertResponse, EqCurrentResponse, EqImportRequest,
     EqImportResponse, EqLayoutsResponse, EqPresetResponse,
@@ -70,7 +80,7 @@ fn cookie_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-fn token_matches(sh: &Shared, req: &Request) -> bool {
+pub(super) fn token_matches(sh: &Shared, req: &Request) -> bool {
     let bearer = req
         .header("authorization")
         .and_then(|v| v.strip_prefix("Bearer "));
@@ -173,6 +183,7 @@ pub struct ApiRequests {
     pub live_auto: AutoRequest,
     pub eq_import: EqImportRequest,
     pub eq_convert: EqConvertRequest,
+    pub convolution_import: ConvolutionImportRequest,
 }
 
 /// Every response body the API gives, plus the benchmark event stream: the source of
@@ -197,6 +208,9 @@ pub struct ApiResponses {
     pub eq_layouts: EqLayoutsResponse,
     pub eq_import: EqImportResponse,
     pub eq_convert: EqConvertResponse,
+    pub convolution_response: ConvolutionResponse,
+    pub convolution_import: ConvolutionImportResponse,
+    pub convolution_import_exists: convolution::ConvolutionImportExists,
     pub error: ApiError,
 }
 
@@ -290,6 +304,10 @@ fn route(sh: &Arc<Shared>, req: &Request) -> Response {
         ("GET", ["api", "eq", "presets", name, "response"]) => eq_preset_response(sh, name),
         ("POST", ["api", "eq", "import"]) => eq_import(sh, req),
         ("POST", ["api", "eq", "convert"]) => eq_convert(req),
+        ("GET", ["api", "convolution", "presets", name, "response"]) => {
+            convolution_preset_response(sh, name)
+        }
+        ("POST", ["api", "convolution", "import"]) => convolution_import(sh, req),
         ("GET", ["api", "guided", "state"]) => ok(&sh.session().guided_state()),
         ("POST", ["api", "guided", "start"]) => guided_start(sh),
         ("POST", ["api", "guided", "answer"]) => guided_answer(sh, req),
@@ -347,6 +365,8 @@ fn is_known(path: &str) -> bool {
         || p == "/api/eq/import"
         || p == "/api/eq/convert"
         || p.starts_with("/api/eq/presets/")
+        || p == convolution::IMPORT_PATH
+        || p.starts_with("/api/convolution/presets/")
 }
 
 /// The draft's `[eq]` section and channel positions, cloned so the lock is not held while the
@@ -357,12 +377,37 @@ fn eq_inputs(sh: &Shared) -> (audigma_settings::EqConfig, Vec<String>) {
     (settings.eq_config().clone(), resolved_positions(settings))
 }
 
-fn resolved_positions(settings: &Settings) -> Vec<String> {
+pub(super) fn resolved_positions(settings: &Settings) -> Vec<String> {
     settings
         .input
         .clone()
         .unwrap_or_default()
         .resolved_channel_positions()
+}
+
+fn convolution_preset_response(sh: &Shared, name: &str) -> Response {
+    let (config, positions, base) = convolution::inputs(sh);
+    let Some(preset) = config.presets.get(name) else {
+        return json_err(404, &ApiError::new(format!("no preset named `{name}`")));
+    };
+    ok(&convolution::response(
+        name,
+        preset,
+        &positions,
+        base.as_deref(),
+    ))
+}
+
+fn convolution_import(sh: &Shared, req: &Request) -> Response {
+    let body: ConvolutionImportRequest = match parse_required(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    match convolution::import(sh, &body) {
+        Ok(done) => ok(&done),
+        Err(ImportFailure::Error(status, e)) => json_err(status, &e),
+        Err(ImportFailure::Exists(e)) => Response::json(409, &e),
+    }
 }
 
 /// Parses APO text against the draft's channel positions; the draft is not changed.

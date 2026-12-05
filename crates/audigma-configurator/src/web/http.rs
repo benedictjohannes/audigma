@@ -3,7 +3,8 @@
 //! The configurator serves one local user: a handful of JSON requests and one Server-Sent
 //! Events stream. A hand-written layer (one thread per connection, `Connection: close`) keeps
 //! the `web` feature free of server dependencies and lets the event stream flush every frame.
-//! Limits: 16 KiB of headers, 1 MiB of body, no `Transfer-Encoding` request bodies.
+//! Limits: 16 KiB of headers, 1 MiB of body (one authenticated route takes more, see
+//! `read_request`), no `Transfer-Encoding` request bodies.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -189,7 +190,15 @@ fn split_target(target: &str) -> (String, Vec<(String, String)>) {
 }
 
 /// Reads one request from `stream`. Answers `Expect: 100-continue` itself.
-pub fn read_request(stream: &mut TcpStream) -> Result<Request, ReadError> {
+///
+/// The body limit is [`MAX_BODY`], except for the one route in `big_body_limit`
+/// (`(method, path, limit)`) when `authorized` accepts the request's headers: that route may carry
+/// up to `limit` bytes. An unauthenticated request never gets the larger limit.
+pub fn read_request(
+    stream: &mut TcpStream,
+    big_body_limit: Option<(&str, &str, usize)>,
+    authorized: impl Fn(&Request) -> bool,
+) -> Result<Request, ReadError> {
     stream
         .set_read_timeout(Some(READ_TIMEOUT))
         .map_err(|_| ReadError::Io)?;
@@ -246,7 +255,15 @@ pub fn read_request(stream: &mut TcpStream) -> Result<Request, ReadError> {
             .map_err(|_| ReadError::Bad("bad Content-Length"))?,
         None => 0,
     };
-    if len > MAX_BODY {
+    let limit = match big_body_limit {
+        Some((method, path, max))
+            if req.method == method && req.path == path && authorized(&req) =>
+        {
+            max
+        }
+        _ => MAX_BODY,
+    };
+    if len > limit {
         return Err(ReadError::TooLarge);
     }
     if len > 0 {
@@ -259,8 +276,16 @@ pub fn read_request(stream: &mut TcpStream) -> Result<Request, ReadError> {
                 .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
                 .map_err(|_| ReadError::Io)?;
         }
-        let mut body = vec![0u8; len];
-        reader.read_exact(&mut body).map_err(|_| ReadError::Io)?;
+        // Read what arrives rather than allocating `len` up front: a large declared length costs
+        // memory only as the bytes come in.
+        let mut body = Vec::new();
+        reader
+            .take(len as u64)
+            .read_to_end(&mut body)
+            .map_err(|_| ReadError::Io)?;
+        if body.len() != len {
+            return Err(ReadError::Io);
+        }
         req.body = body;
     }
     Ok(req)

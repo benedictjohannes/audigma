@@ -39,6 +39,32 @@ pub struct ApplyReport {
     pub pending_restart: Vec<String>,
     /// Revision of the desired settings after the apply.
     pub revision: u64,
+    /// Why the daemon rebuilds although the settings alone would not: facts resolved at apply
+    /// time that no config key shows. Empty for every other apply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rebuild_reasons: Vec<RebuildReason>,
+}
+
+/// A resolved fact that forces a rebuild beyond what the changed keys imply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RebuildReason {
+    /// The content of the running convolution preset's files changed (an IR overwritten in
+    /// place, found by hashing on a file apply).
+    ConvolutionFilesChanged { preset: String },
+    /// The rates the convolution filters are prepared for changed.
+    ConvolutionRatesChanged,
+}
+
+impl std::fmt::Display for RebuildReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConvolutionFilesChanged { preset } => {
+                write!(f, "convolution files changed ({preset})")
+            }
+            Self::ConvolutionRatesChanged => f.write_str("convolution rates changed"),
+        }
+    }
 }
 
 /// How the daemon's config file compares with the configuration it runs.

@@ -94,6 +94,9 @@ pub struct ApplyReportView {
     /// The daemon is paused: the changes take effect on resume.
     pub deferred: bool,
     pub pending_restart: Vec<String>,
+    /// Why the daemon rebuilds although no changed key says so, in words (an IR file overwritten
+    /// in place); empty for every other apply.
+    pub rebuild_reasons: Vec<String>,
     pub revision: u64,
 }
 
@@ -182,6 +185,7 @@ impl From<&ApplyReport> for ApplyReportView {
             deferred: r.deferred,
             pending_restart: r.pending_restart.clone(),
             revision: r.revision,
+            rebuild_reasons: r.rebuild_reasons.iter().map(ToString::to_string).collect(),
         }
     }
 }

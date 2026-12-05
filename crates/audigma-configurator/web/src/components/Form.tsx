@@ -54,6 +54,8 @@ export interface FormProps {
   live: boolean;
   /** Opens the EQ editor page. */
   onEq: () => void;
+  /** Opens the convolution panel page. */
+  onConvolution: () => void;
 }
 
 const optionLabel = (key: string, label: string) =>
@@ -607,7 +609,7 @@ export function FieldRow(p: {
   required: boolean;
   expanded: boolean;
   onExpand: (open: boolean) => void;
-  fp: Omit<FormProps, "controls" | "onReview" | "onSave" | "onEq">;
+  fp: Omit<FormProps, "controls" | "onReview" | "onSave" | "onEq" | "onConvolution">;
   resolved: Values;
   issues: Issue[];
   findings: CapabilityFinding[];
@@ -838,6 +840,11 @@ export function Form(fp: FormProps) {
                   {s.name === "eq" && (
                     <div>
                       <Btn onClick={fp.onEq}>Open EQ editor</Btn>
+                    </div>
+                  )}
+                  {s.name === "convolution" && (
+                    <div>
+                      <Btn onClick={fp.onConvolution}>Open convolution panel</Btn>
                     </div>
                   )}
                   <ul className="space-y-2">

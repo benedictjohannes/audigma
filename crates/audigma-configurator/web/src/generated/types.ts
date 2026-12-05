@@ -275,6 +275,7 @@ export type Resolution = ("merge" | "overwrite" | "discard")
 export type CommentLevel = ("none" | "brief" | "full")
 
 export interface ApiRequests {
+convolution_import: ConvolutionImportRequest
 draft_edit: DraftEdit
 eq_convert: EqConvertRequest
 eq_import: EqImportRequest
@@ -283,6 +284,17 @@ live_auto: AutoRequest
 live_resolve: ResolveRequest
 load: LoadRequest
 save: SaveRequest
+}
+export interface ConvolutionImportRequest {
+description?: (string | null)
+files: ConvolutionImportFile[]
+name: string
+overwrite?: boolean
+}
+export interface ConvolutionImportFile {
+data_base64: string
+file_name: string
+position?: (string | null)
 }
 export interface DraftEdit {
 set?: {
@@ -384,6 +396,9 @@ export type Stage = ("end_to_end" | "sequential" | "workers")
 export type JobKind = ("validate" | "discover")
 
 export interface ApiResponses {
+convolution_import: ConvolutionImportResponse
+convolution_import_exists: ConvolutionImportExists
+convolution_response: ConvolutionResponse
 draft: DraftView
 eq_convert: EqConvertResponse
 eq_current: EqCurrentResponse
@@ -403,6 +418,30 @@ probe_alsa: AlsaProbeResponse
 probe_pipewire: PipeWireProbeResponse
 save: SaveResponse
 validate: ValidateResponse
+}
+export interface ConvolutionImportResponse {
+name: string
+preset: ConvolutionPreset
+source_rate_hz: number
+written: string[]
+}
+export interface ConvolutionImportExists {
+error: string
+files: string[]
+preset: boolean
+}
+export interface ConvolutionResponse {
+channels: ConvolutionChannelCurve[]
+error: (string | null)
+files: string[]
+freqs_hz: number[]
+peak_gain_db: (number | null)
+preamp_db: (number | null)
+source_rate_hz: (number | null)
+}
+export interface ConvolutionChannelCurve {
+magnitude_db: number[]
+position: string
 }
 export interface DraftView {
 device_check: DeviceCheck
@@ -452,6 +491,7 @@ changes: ChangeView[]
 deferred: boolean
 dry_run: boolean
 pending_restart: string[]
+rebuild_reasons: string[]
 revision: number
 }
 export interface ChangeView {

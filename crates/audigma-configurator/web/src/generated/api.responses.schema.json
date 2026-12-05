@@ -2,6 +2,15 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
+    "convolution_import": {
+      "$ref": "#/$defs/ConvolutionImportResponse"
+    },
+    "convolution_import_exists": {
+      "$ref": "#/$defs/ConvolutionImportExists"
+    },
+    "convolution_response": {
+      "$ref": "#/$defs/ConvolutionResponse"
+    },
     "draft": {
       "$ref": "#/$defs/DraftView"
     },
@@ -79,6 +88,9 @@
     "eq_layouts",
     "eq_import",
     "eq_convert",
+    "convolution_response",
+    "convolution_import",
+    "convolution_import_exists",
     "error"
   ],
   "$defs": {
@@ -375,6 +387,12 @@
             "type": "string"
           }
         },
+        "rebuild_reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "revision": {
           "type": "integer",
           "format": "uint64",
@@ -387,6 +405,7 @@
         "applied",
         "deferred",
         "pending_restart",
+        "rebuild_reasons",
         "revision"
       ]
     },
@@ -787,6 +806,185 @@
         "rows",
         "merge",
         "overwrite"
+      ]
+    },
+    "ConvolutionChannel": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/PinnedFile"
+        }
+      ]
+    },
+    "ConvolutionChannelCurve": {
+      "type": "object",
+      "properties": {
+        "magnitude_db": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "position": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "position",
+        "magnitude_db"
+      ]
+    },
+    "ConvolutionImportExists": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "preset": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "error",
+        "files",
+        "preset"
+      ]
+    },
+    "ConvolutionImportResponse": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "preset": {
+          "$ref": "#/$defs/ConvolutionPreset"
+        },
+        "source_rate_hz": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "written": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "name",
+        "written",
+        "source_rate_hz",
+        "preset"
+      ]
+    },
+    "ConvolutionPreset": {
+      "type": "object",
+      "properties": {
+        "channels": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/ConvolutionChannel"
+          }
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "description",
+        "file",
+        "channels",
+        "sha256"
+      ]
+    },
+    "ConvolutionResponse": {
+      "type": "object",
+      "properties": {
+        "channels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConvolutionChannelCurve"
+          }
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "freqs_hz": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "peak_gain_db": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "preamp_db": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "source_rate_hz": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "freqs_hz",
+        "source_rate_hz",
+        "channels",
+        "files",
+        "peak_gain_db",
+        "preamp_db",
+        "error"
       ]
     },
     "DeviceCapabilities": {
@@ -1853,6 +2051,25 @@
       "required": [
         "supported",
         "formats"
+      ]
+    },
+    "PinnedFile": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file",
+        "sha256"
       ]
     },
     "PipeWireProbeReport": {

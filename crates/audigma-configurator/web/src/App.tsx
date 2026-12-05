@@ -1,6 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApplyPage } from "./components/Apply";
 import { AutoApply } from "./components/AutoApply";
+import { ConvolutionPage } from "./components/Convolution";
 import { EqPage } from "./components/Eq";
 import { Form } from "./components/Form";
 import { GuidedStep } from "./components/Guided";
@@ -421,7 +422,13 @@ export function App() {
     nav = (
       <FormNavbar
         {...common}
-        showView={page !== "review" && page !== "save" && page !== "apply" && page !== "eq"}
+        showView={
+          page !== "review" &&
+          page !== "save" &&
+          page !== "apply" &&
+          page !== "eq" &&
+          page !== "convolution"
+        }
         useCase={draft?.use_case ?? null}
         onUseCase={setUseCase}
         controls={controls}
@@ -461,7 +468,12 @@ export function App() {
     onApplyPage: page === "apply",
   });
   // The EQ page is as wide as the navbar: a 31-band slider bank and the plots need the room.
-  const width = page === "guided" ? "max-w-3xl" : page === "eq" ? "max-w-6xl" : "max-w-4xl";
+  const width =
+    page === "guided"
+      ? "max-w-3xl"
+      : page === "eq" || page === "convolution"
+        ? "max-w-6xl"
+        : "max-w-4xl";
   return (
     <div className="min-h-screen">
       <div className="sticky top-0 z-10">
@@ -549,6 +561,13 @@ export function App() {
                 refresh={refresh}
                 live={live !== null}
               />
+            ) : page === "convolution" ? (
+              <ConvolutionPage
+                set={set}
+                locked={locked}
+                refresh={refresh}
+                onBack={() => goto("form")}
+              />
             ) : page === "apply" ? (
               <ApplyPage
                 draft={draft}
@@ -607,6 +626,7 @@ export function App() {
                   onReview={() => goto("review")}
                   onSave={save}
                   onEq={() => goto("eq")}
+                  onConvolution={() => goto("convolution")}
                   live={live !== null}
                 />
               </>

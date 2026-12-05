@@ -2,6 +2,9 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
+    "convolution_import": {
+      "$ref": "#/$defs/ConvolutionImportRequest"
+    },
     "draft_edit": {
       "$ref": "#/$defs/DraftEdit"
     },
@@ -35,7 +38,8 @@
     "live_resolve",
     "live_auto",
     "eq_import",
-    "eq_convert"
+    "eq_convert",
+    "convolution_import"
   ],
   "$defs": {
     "AutoRequest": {
@@ -98,6 +102,59 @@
             }
           }
         }
+      ]
+    },
+    "ConvolutionImportFile": {
+      "type": "object",
+      "properties": {
+        "data_base64": {
+          "type": "string"
+        },
+        "file_name": {
+          "type": "string"
+        },
+        "position": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file_name",
+        "data_base64"
+      ]
+    },
+    "ConvolutionImportRequest": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConvolutionImportFile"
+          }
+        },
+        "name": {
+          "type": "string"
+        },
+        "overwrite": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "files"
       ]
     },
     "DraftEdit": {

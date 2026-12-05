@@ -28,6 +28,10 @@ toml = { workspace = true }
 toml_edit = { workspace = true }
 tempfile = { workspace = true }
 time = { workspace = true }
+# Upload bodies of `POST /api/convolution/import` and the SHA-256 pins of the files it writes.
+base64 = "0.22"
+sha2 = { workspace = true }
 
 [dev-dependencies]
+hound = { workspace = true }
 

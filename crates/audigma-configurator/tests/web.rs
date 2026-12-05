@@ -1487,3 +1487,427 @@ fn eq_setting_an_existing_preset_replaces_it_and_keeps_the_slots() {
     assert!(a["description"].is_null(), "{a}");
     assert_eq!(d["issues"], json!([]));
 }
+
+// ---- convolution ---------------------------------------------------------------------------
+
+/// A mono 32-bit float WAV at `rate` holding `taps`.
+fn wav_bytes(rate: u32, taps: &[f32]) -> Vec<u8> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut w = hound::WavWriter::new(&mut out, spec).unwrap();
+    for t in taps {
+        w.write_sample(*t).unwrap();
+    }
+    w.finalize().unwrap();
+    out.into_inner()
+}
+
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+const CONV_FILE: &str = r#"schema_version = 1
+[target]
+format = "pcm"
+pcm_rate_hz = 88200
+[convolution]
+enabled = true
+preset = "room"
+[convolution.presets.room]
+file = "ir/room.wav"
+"#;
+
+/// A saved config with `ir/room.wav` (taps 0.5, 0.25 at 48 kHz) next to it.
+fn conv_session() -> (tempfile::TempDir, Session) {
+    let (dir, session) = eq_session(CONV_FILE);
+    std::fs::create_dir(dir.path().join("ir")).unwrap();
+    std::fs::write(
+        dir.path().join("ir/room.wav"),
+        wav_bytes(48_000, &[0.5, 0.25]),
+    )
+    .unwrap();
+    (dir, session)
+}
+
+fn import_body(name: &str, bytes: &[u8], overwrite: bool) -> Value {
+    json!({
+        "name": name,
+        "overwrite": overwrite,
+        "files": [{ "file_name": "My Room.wav", "data_base64": b64(bytes) }],
+    })
+}
+
+#[test]
+fn convolution_response_reports_curves_files_peak_and_preamp() {
+    let (dir, session) = conv_session();
+    let t = T::new(session);
+    let r = t.get("/api/convolution/presets/room/response");
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["error"], Value::Null, "{v}");
+    assert_eq!(v["source_rate_hz"], 48_000);
+    assert_eq!(v["freqs_hz"].as_array().unwrap().len(), 512);
+    let channels = v["channels"].as_array().unwrap();
+    assert_eq!(channels.len(), 2);
+    assert_eq!(channels[0]["position"], "FL");
+    // |H(10 Hz)| is almost |0.5 + 0.25| = 0.75, so -2.5 dB; the peak is at DC.
+    let first = channels[0]["magnitude_db"][0].as_f64().unwrap();
+    assert!((first - 20.0 * 0.75f64.log10()).abs() < 0.01, "{first}");
+    assert_eq!(channels[0]["magnitude_db"].as_array().unwrap().len(), 512);
+    let peak = v["peak_gain_db"].as_f64().unwrap();
+    assert!((peak - 20.0 * 0.75f64.log10()).abs() < 0.05, "{peak}");
+    assert_eq!(v["preamp_db"].as_f64().unwrap(), 0.0);
+    let files = v["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(
+        files[0].as_str().unwrap().ends_with(&format!(
+            "{}/ir/room.wav",
+            dir.path().display().to_string().trim_end_matches('/')
+        )),
+        "{files:?}"
+    );
+}
+
+#[test]
+fn convolution_response_gives_the_loader_error_as_data() {
+    let (dir, session) = conv_session();
+    std::fs::remove_file(dir.path().join("ir/room.wav")).unwrap();
+    let t = T::new(session);
+    let r = t.get("/api/convolution/presets/room/response");
+    assert_eq!(r.status, 200);
+    let v = r.json();
+    let error = v["error"].as_str().unwrap();
+    assert!(
+        error.contains("room") && error.contains("room.wav"),
+        "{error}"
+    );
+    assert_eq!(v["channels"], json!([]));
+    assert_eq!(v["peak_gain_db"], Value::Null);
+    assert_eq!(v["freqs_hz"].as_array().unwrap().len(), 512);
+}
+
+#[test]
+fn convolution_response_needs_a_saved_config_for_relative_paths_only() {
+    let t = T::new(new_session());
+    let put = |file: &str| {
+        let r = t.put_draft(json!({ "set": {
+            "convolution.presets.room": { "file": file }
+        }}));
+        assert_eq!(r.status, 200, "{}", r.body);
+    };
+    put("ir/room.wav");
+    let v = t.get("/api/convolution/presets/room/response").json();
+    let error = v["error"].as_str().unwrap();
+    assert!(
+        error.contains("Save the config first, or use an absolute path"),
+        "{error}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let abs = dir.path().join("abs.wav");
+    std::fs::write(&abs, wav_bytes(44_100, &[1.0])).unwrap();
+    put(abs.to_str().unwrap());
+    let v = t.get("/api/convolution/presets/room/response").json();
+    assert_eq!(v["error"], Value::Null, "{v}");
+    assert_eq!(v["source_rate_hz"], 44_100);
+}
+
+#[test]
+fn convolution_endpoints_refuse_unknown_presets_and_wrong_methods() {
+    let (_dir, session) = conv_session();
+    let t = T::new(session);
+    assert_eq!(t.get("/api/convolution/presets/nope/response").status, 404);
+    assert_eq!(
+        t.post("/api/convolution/presets/room/response", json!({}))
+            .status,
+        405
+    );
+    assert_eq!(t.get("/api/convolution/import").status, 405);
+}
+
+#[test]
+fn convolution_import_writes_files_and_the_draft_entry_with_pins() {
+    let (dir, session) = conv_session();
+    let t = T::new(session);
+    // Over the generic 1 MiB body limit: a 300k-tap IR is 1.2 MB, 1.6 MB as base64.
+    let bytes = wav_bytes(
+        192_000,
+        &vec![0.0; 300_000]
+            .into_iter()
+            .chain([0.5])
+            .collect::<Vec<f32>>(),
+    );
+    let r = t.post(
+        "/api/convolution/import",
+        import_body("hall", &bytes, false),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["written"], json!(["ir/hall.wav"]));
+    assert_eq!(v["source_rate_hz"], 192_000);
+    assert_eq!(
+        std::fs::read(dir.path().join("ir/hall.wav")).unwrap(),
+        bytes
+    );
+
+    use sha2::{Digest, Sha256};
+    let pin: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let d = t.get("/api/draft").json();
+    let p = &d["values"]["convolution"]["presets"]["hall"];
+    assert_eq!(p["file"], "ir/hall.wav");
+    assert_eq!(p["sha256"], pin.as_str());
+    assert_eq!(p["description"], "My Room.wav");
+    // Nothing is selected or enabled by an import.
+    assert_eq!(d["values"]["convolution"]["preset"], "room");
+    assert_eq!(d["issues"], json!([]));
+    // The new entry loads through the plot endpoint with its pin.
+    let plot = t.get("/api/convolution/presets/hall/response").json();
+    assert_eq!(plot["error"], Value::Null, "{plot}");
+    // The config file itself is untouched until the user saves.
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+        CONV_FILE
+    );
+}
+
+#[test]
+fn convolution_import_of_per_position_files_writes_a_channels_preset() {
+    let (dir, session) = conv_session();
+    let t = T::new(session);
+    let l = wav_bytes(48_000, &[1.0, 0.5]);
+    let r_bytes = wav_bytes(48_000, &[0.5]);
+    let r = t.post(
+        "/api/convolution/import",
+        json!({
+            "name": "pair",
+            "description": "left and right",
+            "files": [
+                { "position": "FL", "file_name": "l.wav", "data_base64": b64(&l) },
+                { "position": "FR", "file_name": "r.wav", "data_base64": b64(&r_bytes) },
+            ],
+        }),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.json()["written"],
+        json!(["ir/pair-FL.wav", "ir/pair-FR.wav"])
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("ir/pair-FR.wav")).unwrap(),
+        r_bytes
+    );
+    let d = t.get("/api/draft").json();
+    let p = &d["values"]["convolution"]["presets"]["pair"];
+    assert_eq!(p["description"], "left and right");
+    assert_eq!(p["channels"]["FL"]["file"], "ir/pair-FL.wav");
+    assert_eq!(p["channels"]["FR"]["sha256"].as_str().unwrap().len(), 64);
+    assert!(p.get("file").is_none(), "{p}");
+}
+
+#[test]
+fn convolution_import_names_the_file_by_its_container() {
+    let (dir, session) = conv_session();
+    let t = T::new(session);
+    let mut flac = b"fLaC".to_vec();
+    flac.extend_from_slice(&[0; 8]);
+    // Not decodable, so refused, but only after the container was recognised (no WAV/FLAC
+    // complaint) and before anything is written.
+    let r = t.post("/api/convolution/import", import_body("f", &flac, false));
+    assert_eq!(r.status, 422);
+    assert!(
+        !r.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a WAV or FLAC"),
+        "{}",
+        r.body
+    );
+    assert!(!dir.path().join("ir/f.flac").exists());
+}
+
+#[test]
+fn convolution_import_validates_before_writing_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_keep, session) = {
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, PCM_FILE).unwrap();
+        (dir.path().to_path_buf(), Session::open(&path).unwrap())
+    };
+    let t = T::new(session);
+    let before = t.get("/api/draft").json()["values"].clone();
+    let truncated = {
+        let mut b = wav_bytes(48_000, &[0.5; 64]);
+        b.truncate(30);
+        b
+    };
+    let two_ch = {
+        let spec = hound::WavSpec {
+            channels: 3,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut w = hound::WavWriter::new(&mut out, spec).unwrap();
+        for _ in 0..9 {
+            w.write_sample(0.1f32).unwrap();
+        }
+        w.finalize().unwrap();
+        out.into_inner()
+    };
+    for (what, bytes) in [
+        ("text", b"just some text".to_vec()),
+        ("truncated", truncated),
+        ("three channels for a stereo input", two_ch),
+    ] {
+        let r = t.post("/api/convolution/import", import_body("bad", &bytes, false));
+        assert_eq!(r.status, 422, "{what}: {}", r.body);
+    }
+    let r = t.post(
+        "/api/convolution/import",
+        json!({"name": "bad", "files": [{"file_name": "x.wav", "data_base64": "***"}]}),
+    );
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(!dir.path().join("ir").exists(), "nothing may be written");
+    assert_eq!(t.get("/api/draft").json()["values"], before);
+}
+
+#[test]
+fn convolution_import_refuses_to_overwrite_unless_confirmed() {
+    let (dir, session) = conv_session();
+    let t = T::new(session);
+    let first = wav_bytes(48_000, &[1.0]);
+    let second = wav_bytes(48_000, &[0.5, 0.5]);
+    assert_eq!(
+        t.post("/api/convolution/import", import_body("x", &first, false))
+            .status,
+        200
+    );
+    let r = t.post("/api/convolution/import", import_body("x", &second, false));
+    assert_eq!(r.status, 409, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["files"], json!(["ir/x.wav"]));
+    assert_eq!(v["preset"], true);
+    assert_eq!(std::fs::read(dir.path().join("ir/x.wav")).unwrap(), first);
+    // A preset with the name that has no file on disk is refused too.
+    let r = t.post(
+        "/api/convolution/import",
+        import_body("room", &second, false),
+    );
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.json()["files"], json!(["ir/room.wav"]));
+    let r = t.post("/api/convolution/import", import_body("x", &second, true));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(std::fs::read(dir.path().join("ir/x.wav")).unwrap(), second);
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("ir"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with('.'))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn convolution_import_refuses_unsafe_names_and_positions() {
+    let (dir, session) = conv_session();
+    let t = T::new(session);
+    let ok = wav_bytes(48_000, &[1.0]);
+    for name in ["../evil", "a/b", "a.b", "off", "", &"n".repeat(33)] {
+        let r = t.post("/api/convolution/import", import_body(name, &ok, false));
+        assert_eq!(r.status, 422, "{name:?}: {}", r.body);
+    }
+    for position in ["../FL", "F/L", "XX", ""] {
+        let r = t.post(
+            "/api/convolution/import",
+            json!({"name": "p", "files": [
+                { "position": position, "file_name": "a.wav", "data_base64": b64(&ok) },
+                { "position": "FR", "file_name": "b.wav", "data_base64": b64(&ok) },
+            ]}),
+        );
+        assert_eq!(r.status, 422, "{position:?}: {}", r.body);
+    }
+    // A mix of positioned and unpositioned files, and a position given twice.
+    for files in [
+        json!([{ "file_name": "a.wav", "data_base64": b64(&ok) },
+               { "position": "FR", "file_name": "b.wav", "data_base64": b64(&ok) }]),
+        json!([{ "position": "FL", "file_name": "a.wav", "data_base64": b64(&ok) },
+               { "position": "FL", "file_name": "b.wav", "data_base64": b64(&ok) }]),
+    ] {
+        let r = t.post(
+            "/api/convolution/import",
+            json!({"name": "p", "files": files}),
+        );
+        assert_eq!(r.status, 422, "{}", r.body);
+    }
+    let names: Vec<_> = std::fs::read_dir(dir.path().join("ir"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["room.wav"]);
+    assert!(!dir.path().join("evil.wav").exists());
+}
+
+#[test]
+fn convolution_import_needs_a_saved_config() {
+    let t = T::new(new_session());
+    let r = t.post(
+        "/api/convolution/import",
+        import_body("x", &wav_bytes(48_000, &[1.0]), false),
+    );
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("save the config first")
+    );
+}
+
+#[test]
+fn convolution_import_body_limit_is_for_authenticated_import_requests_only() {
+    let (_dir, session) = conv_session();
+    let t = T::new(session);
+    // Only the headers are sent: an over-limit length is refused before any body is read.
+    let declared = |path: &str, auth: Option<&str>, len: usize| {
+        let mut s = TcpStream::connect(t.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut req = format!("POST {path} HTTP/1.1\r\nHost: {}\r\n", t.addr);
+        if let Some(a) = auth {
+            req.push_str(&format!("Authorization: {a}\r\n"));
+        }
+        req.push_str(&format!("Content-Length: {len}\r\n\r\n"));
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out.split(' ').nth(1).unwrap_or_default().to_string()
+    };
+    let over_generic = 2 * 1024 * 1024;
+    let cap = audigma_configurator::web::convolution::IMPORT_BODY_LIMIT;
+    assert_eq!(cap, 256 * 1024 * 1024);
+    assert_eq!(
+        declared("/api/eq/import", Some(&t.auth), over_generic),
+        "413"
+    );
+    assert_eq!(
+        declared("/api/convolution/import", None, over_generic),
+        "413"
+    );
+    assert_eq!(
+        declared("/api/convolution/import", Some("Bearer nope"), over_generic),
+        "413"
+    );
+    // Even an authenticated import is refused from its declared length alone above the cap.
+    assert_eq!(
+        declared("/api/convolution/import", Some(&t.auth), cap + 1),
+        "413"
+    );
+}

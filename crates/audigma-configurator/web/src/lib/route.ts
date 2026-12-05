@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 
-export type Page = "form" | "review" | "save" | "apply" | "guided" | "eq";
-const PAGES: Page[] = ["form", "review", "save", "apply", "guided", "eq"];
+export type Page = "form" | "review" | "save" | "apply" | "guided" | "eq" | "convolution";
+const PAGES: Page[] = ["form", "review", "save", "apply", "guided", "eq", "convolution"];
 
 export interface Route {
   page: Page;

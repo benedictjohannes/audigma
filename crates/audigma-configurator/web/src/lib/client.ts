@@ -1,6 +1,9 @@
 import type {
   AlsaProbeResponse,
   ApplyReportView,
+  ConvolutionImportRequest,
+  ConvolutionImportResponse,
+  ConvolutionResponse,
   DraftEdit,
   DraftView,
   EqConvertRequest,
@@ -31,6 +34,8 @@ export class ApiFailure extends Error {
     public status: number,
     message: string,
     public path?: string | null,
+    /** The parsed error body, for refusals that carry more than `error` (the import's 409). */
+    public body?: unknown,
   ) {
     super(message);
   }
@@ -56,7 +61,7 @@ async function call<T>(method: string, url: string, body?: unknown): Promise<T> 
   }
   if (!res.ok) {
     const e = (json ?? {}) as { error?: string; path?: string | null };
-    throw new ApiFailure(res.status, e.error ?? `${method} ${url}: ${res.status}`, e.path);
+    throw new ApiFailure(res.status, e.error ?? `${method} ${url}: ${res.status}`, e.path, json);
   }
   return json as T;
 }
@@ -71,6 +76,13 @@ export const api = {
   eqImport: (r: EqImportRequest) => call<EqImportResponse>("POST", "/api/eq/import", r),
   eqPresetResponse: (name: string) =>
     call<EqPresetResponse>("GET", `/api/eq/presets/${encodeURIComponent(name)}/response`),
+  convolutionResponse: (name: string) =>
+    call<ConvolutionResponse>(
+      "GET",
+      `/api/convolution/presets/${encodeURIComponent(name)}/response`,
+    ),
+  convolutionImport: (r: ConvolutionImportRequest) =>
+    call<ConvolutionImportResponse>("POST", "/api/convolution/import", r),
   meta: () => call<MetaBundle>("GET", "/api/meta"),
   validate: () => call<ValidateResponse>("POST", "/api/validate"),
   probeAlsa: () => call<AlsaProbeResponse>("GET", "/api/probe/alsa"),

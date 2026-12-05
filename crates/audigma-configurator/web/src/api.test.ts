@@ -126,6 +126,7 @@ test("a live draft carries the conflict a refused apply left on it", () => {
     applied: "live",
     deferred: false,
     pending_restart: [],
+    rebuild_reasons: [],
     revision: 2,
   };
   const live = {

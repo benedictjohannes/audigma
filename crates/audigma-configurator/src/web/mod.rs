@@ -10,6 +10,7 @@
 //! [`api::handle`] directly.
 
 pub mod api;
+pub mod convolution;
 pub mod eq;
 mod http;
 pub mod jobs;
@@ -321,7 +322,12 @@ fn watch_daemon(link: &Arc<dyn LiveLink>, sh: &Arc<Shared>, every: Duration) {
 
 fn serve_connection(mut stream: TcpStream, sh: &Arc<Shared>) {
     let _ = stream.set_nonblocking(false);
-    let resp = match http::read_request(&mut stream) {
+    let big = (
+        "POST",
+        convolution::IMPORT_PATH,
+        convolution::IMPORT_BODY_LIMIT,
+    );
+    let resp = match http::read_request(&mut stream, Some(big), |r| api::token_matches(sh, r)) {
         Ok(req) => api::handle(sh, &req),
         Err(http::ReadError::Closed | http::ReadError::Io) => return,
         Err(http::ReadError::TooLarge) => {

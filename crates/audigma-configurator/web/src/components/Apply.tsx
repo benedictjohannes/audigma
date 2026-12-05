@@ -20,7 +20,7 @@ const show = (v: ConfigValue | null) => (v === null ? "(unset)" : showValue(v));
 
 /** What an apply changes: each key with its old and new value and how it takes effect. */
 function Changes({ report }: { report: ApplyReportView }) {
-  if (report.changes.length === 0)
+  if (report.changes.length === 0 && report.rebuild_reasons.length === 0)
     return <p className="text-muted">No changes: the daemon already runs this configuration.</p>;
   return (
     <ul className="divide-y divide-line-soft">
@@ -31,6 +31,11 @@ function Changes({ report }: { report: ApplyReportView }) {
             {show(c.old)} → {show(c.new)}
           </span>
           <Tag tone={TIER_TONE[c.tier]}>{TIER_EFFECT[c.tier]}</Tag>
+        </li>
+      ))}
+      {report.rebuild_reasons.map((reason) => (
+        <li key={reason} className="py-1.5 text-muted">
+          Rebuilds: {reason}
         </li>
       ))}
     </ul>
@@ -302,7 +307,7 @@ export function ApplyPage(p: {
             {preview && (
               <>
                 <Changes report={preview} />
-                {preview.changes.length > 0 && (
+                {(preview.changes.length > 0 || preview.rebuild_reasons.length > 0) && (
                   <p>
                     <strong>Cost:</strong> {reportEffect(preview)}.
                   </p>
@@ -315,7 +320,12 @@ export function ApplyPage(p: {
           <div className="flex flex-wrap gap-2">
             <Btn
               primary
-              disabled={off || p.hasErrors || !preview || preview.changes.length === 0}
+              disabled={
+                off ||
+                p.hasErrors ||
+                !preview ||
+                (preview.changes.length === 0 && preview.rebuild_reasons.length === 0)
+              }
               onClick={() => void run(api.apply)}
             >
               <Play size={14} aria-hidden /> Apply
