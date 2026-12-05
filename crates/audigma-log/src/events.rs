@@ -28,6 +28,7 @@ pub const CONFIG_SAVE: &str = "config_save";
 pub const CONFIG_PENDING_RESTART: &str = "config_pending_restart";
 pub const SESSION_RESTART: &str = "session_restart";
 pub const EQ_APPLY: &str = "eq_apply";
+pub const CONVOLUTION_APPLY: &str = "convolution_apply";
 pub const PIPELINE_REBUILT: &str = "pipeline_rebuilt";
 
 /// Stable target for DSP deadline-miss telemetry.

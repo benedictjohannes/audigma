@@ -20,6 +20,7 @@ use crate::crossfeed_slew::CrossfeedSlew;
 use crate::eq_resolver::{EqResolver, EqSlot};
 use crate::gain_slew::GainSlew;
 use crate::late::{HeadroomSource, LateCounterSource, LateCounters, LateTileMonitor};
+use crate::latency::PipelineLatency;
 use crate::lifecycle::{
     BlockAction, FrameGain, IdleCarrierFormat, LifecycleController, LifecycleState,
 };
@@ -27,6 +28,7 @@ use crate::loop_timing::{LoopProbe, LoopTimingMonitor, LoopTimingTelemetry};
 use crate::loudness_slew::{LoudnessSettings, LoudnessSlew, LoudnessTarget};
 use crate::pipeline_topology::PipelineTopology;
 use crate::processor::TileProcessor;
+use crate::traits::DsdDecodeConfig;
 use crate::traits::{AudioInput, AudioOutput, EngineError};
 use crate::transport::{pack_and_write_stereo_dsd, write_output_all};
 use crate::worker::{
@@ -46,6 +48,10 @@ use smallvec::SmallVec;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Frames per tile at the cascade input rate: the live loop's dispatch size (and the one
+/// [`LivePipeline::latency`] builds its pool with).
+const TILE_BASEBAND_FRAMES: usize = 256;
 
 /// Number of channel slices stored inline by the live loop's scratch lists.
 ///
@@ -250,6 +256,7 @@ pub struct ConfigStatus {
     pub state: ConfigState,
     pub pending_restart: Vec<String>,
     pub eq: EqSelection,
+    pub convolution: ConvolutionSelection,
 }
 
 /// EQ selection of the running configuration (published by the config owner with `ConfigStatus`).
@@ -401,6 +408,13 @@ pub struct DaemonTelemetry {
     /// The crossfeed stage; `None` when it is off and fully glided out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crossfeed: Option<CrossfeedTelemetry>,
+    /// The convolution stage: the selection, and the running filter while a stream uses it.
+    /// `None` when nothing is selected and no stream runs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convolution: Option<ConvolutionTelemetry>,
+    /// Where the running pipeline delays the signal; `None` while no stream runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency: Option<LatencyTelemetry>,
     /// Revision of the desired settings; bumped by every change, whatever its source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
@@ -557,6 +571,7 @@ pub struct DaemonControlHandle {
     eq: Arc<EqChannel>,
     loudness: Arc<LoudnessChannel>,
     crossfeed: Arc<CrossfeedChannel>,
+    stream: Arc<StreamChannel>,
 }
 
 /// [`LoudnessSettings`] as atomics: the apply thread stores, the streaming loop loads once per tile.
@@ -748,6 +763,135 @@ impl Drop for CrossfeedRun<'_> {
     }
 }
 
+/// The convolution selection of the running configuration (published by the config owner with
+/// `ConfigStatus`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConvolutionSelection {
+    /// `[convolution] enabled`.
+    pub enabled: bool,
+    /// The selected preset; `None` for `off` or no selection.
+    pub preset: Option<String>,
+    /// Its `description`, when it has one.
+    pub description: Option<String>,
+    /// Sample rate of the preset's files, when the filters are loaded.
+    pub source_rate_hz: Option<u32>,
+}
+
+/// `status` view of the convolution stage ([`DaemonTelemetry::convolution`]).
+///
+/// `enabled` and the selection come from the configuration; the running fields describe the
+/// filter of the stream that is running now and are absent while none uses it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ConvolutionTelemetry {
+    /// `[convolution] enabled` with a preset selected.
+    pub enabled: bool,
+    /// The selected preset; `None` when only a stream still runs a filter that was switched off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// A running stream uses the filter.
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_rate_hz: Option<u32>,
+    /// The rate the filter runs at (the cascade input rate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_rate_hz: Option<u32>,
+    /// Lead of the resampled taps, in samples at the running rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_samples: Option<usize>,
+    /// Preamp folded into the filter, dB, at most 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preamp_db: Option<f64>,
+    /// Peak of the filter's magnitude response before the preamp, dB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_gain_db: Option<f64>,
+}
+
+impl ConvolutionTelemetry {
+    fn from_parts(
+        selection: Option<&ConvolutionSelection>,
+        running: Option<StreamConvolution>,
+    ) -> Option<Self> {
+        let selected = selection.filter(|s| s.preset.is_some());
+        if selected.is_none() && running.is_none() {
+            return None;
+        }
+        Some(Self {
+            enabled: selected.is_some_and(|s| s.enabled),
+            preset: selected.and_then(|s| s.preset.clone()),
+            description: selected.and_then(|s| s.description.clone()),
+            active: running.is_some(),
+            source_rate_hz: selection.and_then(|s| s.source_rate_hz),
+            running_rate_hz: running.map(|r| r.running_rate_hz),
+            lead_samples: running.map(|r| r.lead_samples),
+            preamp_db: running.map(|r| r.preamp_db),
+            peak_gain_db: running.map(|r| r.peak_gain_db),
+        })
+    }
+}
+
+/// `status` view of [`PipelineLatency`] ([`DaemonTelemetry::latency`]), in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LatencyTelemetry {
+    pub input_ms: f64,
+    /// Zero without a convolution.
+    pub convolution_ms: f64,
+    pub cascade_ms: f64,
+    pub total_ms: f64,
+}
+
+impl LatencyTelemetry {
+    /// The milliseconds of `latency`.
+    pub fn of(latency: &PipelineLatency) -> Self {
+        Self {
+            input_ms: latency.input.seconds * 1e3,
+            convolution_ms: latency.convolution.seconds * 1e3,
+            cascade_ms: latency.cascade.seconds * 1e3,
+            total_ms: latency.total.seconds * 1e3,
+        }
+    }
+}
+
+/// The filter a streaming run uses (from its `CompiledConvolution`).
+#[derive(Debug, Clone, Copy)]
+struct StreamConvolution {
+    running_rate_hz: u32,
+    lead_samples: usize,
+    preamp_db: f64,
+    peak_gain_db: f64,
+}
+
+/// What a streaming run publishes once at its start for `status`.
+#[derive(Debug, Clone)]
+struct StreamInfo {
+    convolution: Option<StreamConvolution>,
+    latency: PipelineLatency,
+}
+
+/// The run's [`StreamInfo`]. Written by the streaming loop at run start and end only, never per
+/// tile; read by `get_telemetry`.
+#[derive(Default)]
+struct StreamChannel {
+    info: Mutex<Option<StreamInfo>>,
+}
+
+/// Publishes a run's [`StreamInfo`] and clears it when the run ends, on every exit path.
+struct StreamRun<'a>(&'a StreamChannel);
+
+impl<'a> StreamRun<'a> {
+    fn start(channel: &'a StreamChannel, info: StreamInfo) -> Self {
+        *lock_unpoisoned(&channel.info) = Some(info);
+        Self(channel)
+    }
+}
+
+impl Drop for StreamRun<'_> {
+    fn drop(&mut self) {
+        *lock_unpoisoned(&self.0.info) = None;
+    }
+}
+
 /// The lower boundary (dB) of the volume curve the loop resolves percentages on: the DAC mixer's
 /// range in hardware mode (`-50` when the mixer reports none), the software curve otherwise
 /// (software and `none`). The current volume and the loudness reference use this one value, so a
@@ -907,6 +1051,7 @@ impl DaemonControlHandle {
             eq: Arc::new(EqChannel::new()),
             loudness: Arc::new(LoudnessChannel::new()),
             crossfeed: Arc::new(CrossfeedChannel::new()),
+            stream: Arc::new(StreamChannel::default()),
         }
     }
 
@@ -1297,6 +1442,7 @@ impl DaemonControlHandle {
     pub fn get_telemetry(&self) -> DaemonTelemetry {
         let device_target = self.telemetry.device_target.lock().unwrap().clone();
         let config_status = lock_unpoisoned(&self.telemetry.config_status).clone();
+        let stream = lock_unpoisoned(&self.stream.info).clone();
         let preamp_db = load_f64(&self.telemetry.preamp_db);
         let profile_headroom_db = load_f64(&self.telemetry.profile_headroom_db);
         let dsd_gain_db = Some(load_f64(&self.telemetry.dsd_gain_db)).filter(|g| !g.is_nan());
@@ -1361,6 +1507,11 @@ impl DaemonControlHandle {
             }),
             loudness: self.loudness.status(),
             crossfeed: self.crossfeed_status().telemetry(),
+            convolution: ConvolutionTelemetry::from_parts(
+                config_status.as_ref().map(|s| &s.convolution),
+                stream.as_ref().and_then(|s| s.convolution),
+            ),
+            latency: stream.as_ref().map(|s| LatencyTelemetry::of(&s.latency)),
             revision: config_status.as_ref().map(|s| s.revision),
             config_state: config_status.as_ref().map(|s| s.state),
             pending_restart: config_status.map(|s| s.pending_restart).unwrap_or_default(),
@@ -1744,6 +1895,76 @@ impl LivePipeline {
         Ok(self)
     }
 
+    /// The rate the clock-drift ASRC takes in: the decimated input when the pipeline decimates,
+    /// else the input rate.
+    fn asrc_in_rate(&self) -> PcmRateHz {
+        if self.topology.decimation_stages > 0 {
+            self.topology.intermediate_rate
+        } else {
+            self.topology.input_rate
+        }
+    }
+
+    /// The input stage of this pipeline's pool: PCM decimation, raw-DSD decode and the resampling
+    /// to the cascade input rate. `adaptive` selects the clock-drift ASRC over the fixed rational
+    /// SRC. The single place the live loop and [`Self::latency`] build it from.
+    fn input_dsp_config(&self, adaptive: bool, dsd: Option<DsdDecodeConfig>) -> InputDspConfig {
+        let resampling = if adaptive {
+            let asrc_in_rate = self.asrc_in_rate();
+            InputResampling::Adaptive {
+                input_rate: asrc_in_rate,
+                output_rate: self.topology.intermediate_rate,
+                max_correction_ppm: f64::from(self.settings.resolved_max_clock_drift_ppm()),
+            }
+        } else if self.topology.requires_rational_src {
+            InputResampling::Rational {
+                input_rate: self.topology.input_rate,
+                output_rate: self.topology.intermediate_rate,
+            }
+        } else {
+            InputResampling::None
+        };
+        InputDspConfig {
+            pcm_decimation_stages: self.topology.decimation_stages,
+            dsd,
+            resampling,
+        }
+    }
+
+    /// Where this pipeline delays the signal, by stage group, as the pool that streaming builds
+    /// reports it (`ChannelWorkerPool::latency`): `raw_dsd` selects the native-DSD input figure.
+    ///
+    /// Builds a throwaway inline pool (no worker threads, not real-time) from this pipeline's own
+    /// settings and bank, so the pool stays the single source of truth for the figures. It
+    /// assumes drift correction is off (the rational SRC): the adaptive ASRC's delay is the
+    /// same filter at the nominal ratio. This allocates the cascade and the convolver state: for
+    /// tools (`config explain`, offline reports), not the loop.
+    ///
+    /// # Errors
+    /// Pool construction failures, e.g. a bank without an entry for this rate.
+    pub fn latency(&self, raw_dsd: bool) -> Result<PipelineLatency, EngineError> {
+        let dsd = raw_dsd.then_some(DsdDecodeConfig {
+            decimation_stages: self.topology.decimation_stages,
+            gain_db: 0.0,
+        });
+        let pool = TileProcessor::new_with_input(
+            usize::from(self.plan.stream_spec.channels),
+            self.plan.dsp_config.phase,
+            self.plan.dsp_config.apodization,
+            self.topology,
+            TILE_BASEBAND_FRAMES,
+            self.topology.target_dsd_config(&self.plan.dsp_config),
+            false,
+            self.input_dsp_config(false, dsd),
+            Some(WorkerSetup {
+                workers: Some(0),
+                ..WorkerSetup::default()
+            }),
+            self.convolution.as_deref(),
+        )?;
+        pool.latency(raw_dsd)
+    }
+
     /// Returns the resolved input sample rate.
     #[inline]
     pub fn input_rate(&self) -> PcmRateHz {
@@ -1806,7 +2027,6 @@ impl LivePipeline {
         let target_spec = self.plan.stream_spec.target;
         let num_channels = self.plan.stream_spec.channels as usize;
 
-        const TILE_BASEBAND_FRAMES: usize = 256;
         let is_dsd = self.topology.is_dsd();
         let target_dsd = self.topology.target_dsd_config(&self.plan.dsp_config);
 
@@ -1826,31 +2046,9 @@ impl LivePipeline {
         // Only `Correct` puts the ASRC in the audio path; `Observe` measures with 0 ppm applied.
         let is_adaptive = drift_mode == DriftMode::Correct;
         let max_ppm = f64::from(self.settings.resolved_max_clock_drift_ppm());
-        let asrc_in_rate = if self.topology.decimation_stages > 0 {
-            self.topology.intermediate_rate
-        } else {
-            self.topology.input_rate
-        };
-        let resampling = if is_adaptive {
-            InputResampling::Adaptive {
-                input_rate: asrc_in_rate,
-                output_rate: self.topology.intermediate_rate,
-                max_correction_ppm: max_ppm,
-            }
-        } else if self.topology.requires_rational_src {
-            InputResampling::Rational {
-                input_rate: self.topology.input_rate,
-                output_rate: self.topology.intermediate_rate,
-            }
-        } else {
-            InputResampling::None
-        };
+        let asrc_in_rate = self.asrc_in_rate();
         let raw_dsd_input = input.dsd_decode_config();
-        let input_config = InputDspConfig {
-            pcm_decimation_stages: self.topology.decimation_stages,
-            dsd: raw_dsd_input,
-            resampling,
-        };
+        let input_config = self.input_dsp_config(is_adaptive, raw_dsd_input);
 
         let processor = session.configure(
             num_channels,
@@ -1869,6 +2067,26 @@ impl LivePipeline {
         let _loudness_run = LoudnessRun(&control.loudness);
         // The crossfeed status describes this run only: `_crossfeed_run` clears it on every exit.
         let _crossfeed_run = CrossfeedRun(&control.crossfeed);
+        // The convolution and latency status describe this run only: `_stream_run` clears them.
+        let _stream_run = StreamRun::start(
+            &control.stream,
+            StreamInfo {
+                convolution: self
+                    .convolution
+                    .as_deref()
+                    .and_then(|bank| {
+                        bank.select(self.topology.intermediate_rate, num_channels)
+                            .ok()
+                    })
+                    .map(|c| StreamConvolution {
+                        running_rate_hz: c.rate_hz,
+                        lead_samples: c.lead_samples,
+                        preamp_db: c.preamp_db,
+                        peak_gain_db: c.peak_gain_db,
+                    }),
+                latency: processor.latency(raw_dsd_input.is_some())?,
+            },
+        );
 
         // The EQ site is live from here to every exit of this run; `eq_run` hands the return queue's
         // producer back and clears the site on drop.

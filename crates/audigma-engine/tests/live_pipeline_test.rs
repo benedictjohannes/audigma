@@ -601,6 +601,7 @@ fn telemetry_reports_the_eq_selection_and_the_running_preamp() {
             overlay: None,
             overlay_active: false,
         },
+        convolution: Default::default(),
     });
     let status = control.get_telemetry().eq.unwrap();
     assert_eq!(status.primary.as_deref(), Some("a"));
