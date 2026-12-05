@@ -129,29 +129,31 @@ pub fn resample_ir<T: AsRef<[f64]>>(
         bank[start..].iter_mut().for_each(|c| *c *= norm);
     }
 
-    let resampled = channels
-        .iter()
-        .map(|ch| {
-            let taps = ch.as_ref();
-            let out_len = resampled_len(taps.len(), in_hz, out_hz);
-            let mut out = Vec::with_capacity(out_len);
-            for j in 0..out_len as i64 {
-                // Output instant in input samples is `pos / phases`, negative inside the lead.
-                let pos = (j - lead as i64) * step;
-                let n0 = pos.div_euclid(phases);
-                let row = &bank[pos.rem_euclid(phases) as usize * kernel..][..kernel];
-                let first = n0 - half as i64 + 1;
-                let lo = (-first).max(0) as usize;
-                let hi = (taps.len() as i64 - first).clamp(0, kernel as i64) as usize;
-                let mut acc = 0.0;
-                for i in lo..hi {
-                    acc += row[i] * taps[(first + i as i64) as usize];
-                }
-                out.push(acc);
+    let mut resampled: Vec<Vec<f64>> = Vec::with_capacity(channels.len());
+    for (idx, ch) in channels.iter().enumerate() {
+        let taps = ch.as_ref();
+        if let Some(prev) = channels[..idx].iter().position(|c| c.as_ref() == taps) {
+            resampled.push(resampled[prev].clone());
+            continue;
+        }
+        let out_len = resampled_len(taps.len(), in_hz, out_hz);
+        let mut out = Vec::with_capacity(out_len);
+        for j in 0..out_len as i64 {
+            // Output instant in input samples is `pos / phases`, negative inside the lead.
+            let pos = (j - lead as i64) * step;
+            let n0 = pos.div_euclid(phases);
+            let row = &bank[pos.rem_euclid(phases) as usize * kernel..][..kernel];
+            let first = n0 - half as i64 + 1;
+            let lo = (-first).max(0) as usize;
+            let hi = (taps.len() as i64 - first).clamp(0, kernel as i64) as usize;
+            let mut acc = 0.0;
+            for i in lo..hi {
+                acc += row[i] * taps[(first + i as i64) as usize];
             }
-            out
-        })
-        .collect();
+            out.push(acc);
+        }
+        resampled.push(out);
+    }
     Ok(ResampledIr {
         channels: resampled,
         lead_samples: lead,

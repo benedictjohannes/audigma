@@ -263,6 +263,31 @@ struct Staged {
     ext: &'static str,
 }
 
+/// Relative paths of a preset that live directly inside `ir/` (single filename component, no
+/// traversal), i.e. files managed by import.
+fn managed_ir_paths(preset: &ConvolutionPreset) -> Vec<String> {
+    let is_managed = |p: &str| {
+        p.strip_prefix("ir/").is_some_and(|leaf| {
+            !leaf.is_empty() && !leaf.contains(['/', '\\']) && leaf != "." && leaf != ".."
+        })
+    };
+    let mut out = Vec::new();
+    if let Some(f) = &preset.file
+        && is_managed(f)
+    {
+        out.push(f.clone());
+    }
+    if let Some(map) = &preset.channels {
+        for entry in map.values() {
+            let f = entry.file();
+            if is_managed(f) {
+                out.push(f.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Validates the upload and writes it next to the config file, then adds the preset to the draft.
 ///
 /// 1. The config file must exist (files go into `<config dir>/ir/`).
@@ -488,6 +513,27 @@ pub fn import(
     }
 
     let mut session = sh.session();
+    let stale_ir_files: Vec<String> = if req.overwrite {
+        let conv = session.draft.settings().convolution_config();
+        let old_paths = conv
+            .presets
+            .get(&req.name)
+            .map(managed_ir_paths)
+            .unwrap_or_default();
+        old_paths
+            .into_iter()
+            .filter(|old| !staged.iter().any(|s| s.rel == *old))
+            .filter(|old| {
+                !conv
+                    .presets
+                    .iter()
+                    .filter(|(k, _)| k != &req.name)
+                    .any(|(_, other)| managed_ir_paths(other).iter().any(|p| p == old))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let edit = DraftEdit {
         set: [(
             format!("convolution.presets.{}", req.name),
@@ -527,6 +573,9 @@ pub fn import(
                 ));
             }
         }
+    }
+    for stale in stale_ir_files {
+        let _ = std::fs::remove_file(base.join(stale));
     }
     session.live_edited(Instant::now());
     Ok(ConvolutionImportResponse {

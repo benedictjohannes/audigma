@@ -1814,6 +1814,30 @@ fn convolution_import_refuses_to_overwrite_unless_confirmed() {
         .filter(|n| n.starts_with('.'))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // Overwriting a per-channel preset with a single-file preset removes the orphaned ir/ files.
+    let per_ch = json!({
+        "name": "swap",
+        "overwrite": false,
+        "files": [
+            { "position": "FL", "file_name": "l.wav", "data_base64": b64(&first) },
+            { "position": "FR", "file_name": "r.wav", "data_base64": b64(&second) },
+        ]
+    });
+    assert_eq!(t.post("/api/convolution/import", per_ch).status, 200);
+    assert!(dir.path().join("ir/swap-FL.wav").exists());
+    assert!(dir.path().join("ir/swap-FR.wav").exists());
+    assert_eq!(
+        t.post(
+            "/api/convolution/import",
+            import_body("swap", &second, true)
+        )
+        .status,
+        200
+    );
+    assert!(dir.path().join("ir/swap.wav").exists());
+    assert!(!dir.path().join("ir/swap-FL.wav").exists());
+    assert!(!dir.path().join("ir/swap-FR.wav").exists());
 }
 
 #[test]
