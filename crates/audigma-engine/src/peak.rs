@@ -10,7 +10,7 @@
 
 use crate::crossfeed_slew::CrossfeedControls;
 use crate::loudness_slew::LoudnessControls;
-use crate::offline_feed::InputFeeder;
+use crate::offline_feed::{InputFeeder, latency_output_samples};
 use crate::processor::TileProcessor;
 use crate::traits::{AudioInput, EngineError};
 use audigma_dsp::CompiledEq;
@@ -71,12 +71,9 @@ pub fn measure_true_peak_pass1(
         }
     }
 
-    // Flush the whole latency (input stage, convolution, cascade) with digital silence, so the response
-    // to the last input samples is scanned too.
-    let delay_frames = processor
-        .total_latency_output_samples(raw_dsd)?
-        .div_ceil(mult)
-        + 48;
+    // Flush the whole latency (the input's own decoder, input stage, convolution, cascade) with digital
+    // silence, so the response to the last input samples is scanned too.
+    let delay_frames = latency_output_samples(processor, input, raw_dsd)?.div_ceil(mult) + 48;
     let mut flushed = 0;
     while flushed < delay_frames {
         let chunk = (delay_frames - flushed).min(feeder.silence_capacity());

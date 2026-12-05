@@ -1388,16 +1388,6 @@ impl ChannelWorkerPool {
         self.group_delay_output_samples
     }
 
-    /// [`Self::latency`]`.total` in whole output samples (rounded to nearest): how many output samples
-    /// precede the response to input time zero. Offline conversion discards this many at the start and
-    /// flushes this many (in baseband frames, `/ mult`) at the end.
-    ///
-    /// # Errors
-    /// As [`Self::latency`].
-    pub fn total_latency_output_samples(&self, raw_dsd_input: bool) -> Result<usize, EngineError> {
-        Ok(self.latency(raw_dsd_input)?.total.output_samples.round() as usize)
-    }
-
     /// Delay of the convolution stage in cascade-input-rate samples, `B + lead` (0 without one).
     #[inline]
     pub fn convolution_latency_samples(&self) -> usize {

@@ -166,6 +166,16 @@ pub trait AudioInput: Send {
         None
     }
 
+    /// How far [`read_stereo`](Self::read_stereo) / [`read_channels`](Self::read_channels) delay
+    /// the source, in frames at `info().sample_rate`: the group delay of a decoder inside the input,
+    /// such as a DSF reader that decimates DSD to PCM. Offline conversion adds it to the pipeline's
+    /// latency when it consumes this decoded PCM, so the output stays aligned with the source
+    /// (`Design.md §3.4`). Raw DSD bytes ([`read_dsd_bytes`](Self::read_dsd_bytes)) are not
+    /// delayed: the workers' decoder is counted by the pipeline itself. 0 by default.
+    fn decode_delay_frames(&self) -> f64 {
+        0.0
+    }
+
     /// Returns the pipeline input rate once the negotiated input format differs from the one
     /// last acknowledged through [`Self::set_active_rate`]. The rate may be unchanged: a new
     /// DSD bit rate or a PCM/DSD change at the same rate also requires a rebuild.

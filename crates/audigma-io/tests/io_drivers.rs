@@ -294,3 +294,89 @@ fn test_offline_dsf_raw_dsd_worker_decode_matches_reader_decode() {
     assert_eq!(raw_report.applied_gain_db, decoded_report.applied_gain_db);
     assert_eq!(raw_bytes, decoded_bytes);
 }
+
+/// Offline conversion of a DSF is aligned with the source on both decode paths: a DSD pulse comes
+/// out where it is in the source. Both decoders delay the signal (the reader's own on the decoded
+/// path, the workers' on the raw path); the conversion must discard exactly that delay, so equal
+/// output of the two paths alone would not catch both being off by the same amount.
+#[test]
+fn test_offline_dsf_pulse_is_aligned_with_the_source_on_both_decode_paths() {
+    use audigma_dsp::{DitherType, SampleFormat};
+    use audigma_engine::traits::SeekableSink;
+    use audigma_settings::{OutputContainer, OutputTransport, PeakAnalysisMode, Settings};
+
+    const BYTES: usize = 4096 * 8;
+    const PULSE_BYTE: usize = BYTES / 2;
+    const PULSE_BYTES: usize = 8;
+    let temp_dir = tempfile::tempdir().unwrap();
+    // Balanced idle pattern (no DC), with an optional run of all-ones bytes: a short positive pulse.
+    let write_dsf = |name: &str, pulse: bool| {
+        let mut bytes = vec![0x69u8; BYTES];
+        if pulse {
+            bytes[PULSE_BYTE..PULSE_BYTE + PULSE_BYTES].fill(0xFF);
+        }
+        let dsf = audigma_format::dsf::pack_stereo_dsf_file(
+            audigma_dsp::DsdBitRateHz::DSD64,
+            &bytes,
+            &bytes,
+            audigma_format::dsf::DsfBitOrder::MsbFirst,
+            audigma_format::dsf::DsfPadMode::SpecZero,
+        )
+        .unwrap();
+        let path = temp_dir.path().join(name);
+        std::fs::write(&path, dsf).unwrap();
+        path
+    };
+    let (idle_path, pulse_path) = (write_dsf("idle.dsf", false), write_dsf("pulse.dsf", true));
+
+    // Left channel, F32 without dither at a fixed gain: the conversion is linear.
+    let convert = |path: &std::path::Path, raw: bool| -> (Vec<f64>, u32) {
+        let mut input = audigma_io::file::FileAudioInput::open(path).unwrap();
+        let mut settings = Settings::default_offline(OutputContainer::Wav);
+        let target = settings.target.as_mut().unwrap();
+        target.sample_format = Some(SampleFormat::F32);
+        target.dither = Some(DitherType::None);
+        settings.output.as_mut().unwrap().transport = Some(OutputTransport::Pcm);
+        settings.gain.as_mut().unwrap().peak_analysis = PeakAnalysisMode::SinglePass;
+        let pipeline = if raw {
+            audigma_engine::OfflinePipeline::prepare_for_input(settings, &input, None)
+        } else {
+            audigma_engine::OfflinePipeline::prepare(settings, input.info().sample_rate)
+        }
+        .unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        pipeline
+            .run(&mut input, Box::new(SeekableSink(&mut out)))
+            .unwrap();
+        let reader = hound::WavReader::new(std::io::Cursor::new(out.into_inner())).unwrap();
+        let rate = reader.spec().sample_rate;
+        let left = reader
+            .into_samples::<f32>()
+            .step_by(2)
+            .map(|s| f64::from(s.unwrap()))
+            .collect();
+        (left, rate)
+    };
+
+    for raw in [false, true] {
+        let (idle, rate) = convert(&idle_path, raw);
+        let (pulse, _) = convert(&pulse_path, raw);
+        // The pulse's response alone; every filter on the path is symmetric, so its centroid is
+        // where the pulse's centre lands.
+        let response: Vec<f64> = pulse.iter().zip(&idle).map(|(p, i)| p - i).collect();
+        let (num, den) = response
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(num, den), (j, v)| {
+                (num + j as f64 * v, den + v)
+            });
+        let centre = num / den;
+        let centre_bit = (PULSE_BYTE * 8) as f64 + (PULSE_BYTES * 8 - 1) as f64 / 2.0;
+        let expected = centre_bit * f64::from(rate) / 2_822_400.0;
+        // Whole output samples are discarded, so up to half a sample of rounding remains.
+        assert!(
+            (centre - expected).abs() <= 0.5,
+            "raw = {raw}: pulse centre at {centre:.3}, expected {expected:.3}"
+        );
+    }
+}

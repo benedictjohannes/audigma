@@ -17,6 +17,30 @@ use crate::traits::{AudioInput, EngineError};
 use crate::worker::{EqControls, InputTileControls};
 use audigma_dsp::CompiledEq;
 
+/// How many output samples precede the response to the source's time zero when `processor` is fed
+/// from `input`: the processor's whole latency ([`TileProcessor::latency`]) plus, when it reads
+/// decoded PCM (`!raw_dsd`), the input's own decoder delay ([`AudioInput::decode_delay_frames`]),
+/// carried from the input rate to the output rate. Rounded to the nearest sample. Offline
+/// conversion discards this many at the start and flushes as many at the end, in both passes.
+///
+/// # Errors
+/// As [`TileProcessor::latency`].
+pub(crate) fn latency_output_samples(
+    processor: &TileProcessor,
+    input: &dyn AudioInput,
+    raw_dsd: bool,
+) -> Result<usize, EngineError> {
+    let pipeline = processor.latency(raw_dsd)?.total.output_samples;
+    let decoder = if raw_dsd {
+        0.0
+    } else {
+        let output_rate =
+            f64::from(processor.cascade_input_rate().get()) * processor.rate_multiplier() as f64;
+        input.decode_delay_frames() * output_rate / f64::from(input.info().sample_rate.get())
+    };
+    Ok((pipeline + decoder).round() as usize)
+}
+
 /// Reusable stereo input buffers plus the constant frame-gain envelope and EQ chain.
 pub(crate) struct InputFeeder<'e> {
     left: Vec<f64>,

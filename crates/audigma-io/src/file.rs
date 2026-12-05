@@ -179,6 +179,18 @@ impl AudioInput for FileAudioInput {
         }
     }
 
+    fn decode_delay_frames(&self) -> f64 {
+        match &self.source {
+            FileInputSource::Pcm(_) => 0.0,
+            // The DSF decoder's half-band cascade, in DSD bits, over its divider: decoded frames.
+            FileInputSource::Dsf {
+                decimator_l,
+                divider,
+                ..
+            } => decimator_l.total_group_delay_input_samples() as f64 / *divider as f64,
+        }
+    }
+
     fn read_dsd_bytes(&mut self, channels: &mut [&mut [u8]]) -> Result<usize, EngineError> {
         match &mut self.source {
             FileInputSource::Pcm(_) => Err(EngineError::InvalidTopology {

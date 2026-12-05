@@ -12,7 +12,7 @@
 use crate::convolution::ConvolutionBank;
 use crate::crossfeed_slew::{CrossfeedControls, CrossfeedSlew};
 use crate::loudness_slew::{LoudnessControls, LoudnessSettings, LoudnessSlew, LoudnessTarget};
-use crate::offline_feed::InputFeeder;
+use crate::offline_feed::{InputFeeder, latency_output_samples};
 use crate::peak::measure_true_peak_pass1;
 use crate::pipeline_topology::PipelineTopology;
 use crate::processor::TileProcessor;
@@ -776,11 +776,11 @@ impl OfflinePipeline {
             .and_then(|o| o.tail_policy)
             .unwrap_or(TailPolicy::TrimToDuration);
 
-        // Input stage (decimation, SRC) + convolution + cascade, in output samples: input time zero
-        // appears that far into the stream. Discarding it aligns the output with the input; flushing
-        // it at the end keeps the tail from being cut.
+        // The input's own decoder (decoded reads only), input stage (decimation, SRC), convolution and
+        // cascade, in output samples: source time zero appears that far into the stream. Discarding it
+        // aligns the output with the source; flushing it at the end keeps the tail from being cut.
         let total_latency_output_samples =
-            self.processor.total_latency_output_samples(self.raw_dsd)?;
+            latency_output_samples(&self.processor, input, self.raw_dsd)?;
         let target_output_samples = input.info().total_frames.map(|frames| match target_spec {
             TargetRateSpec::Dsd { bit_rate } => {
                 (frames as f64 * (bit_rate.get() as f64 / input_rate.get() as f64)).round() as u64
