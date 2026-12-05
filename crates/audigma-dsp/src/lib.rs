@@ -4,6 +4,7 @@
 //! Zero OS, file, or network I/O dependencies.
 
 pub mod config;
+pub mod convolution;
 pub mod crossfeed;
 pub mod dc_blocker;
 pub mod defaults;

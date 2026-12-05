@@ -11,6 +11,8 @@ description = "Core DSP types, rate domains, filter/modulator tables, and PCM/DS
 schemars = { workspace = true, optional = true }
 serde = { workspace = true }
 smallvec = { workspace = true }
+realfft = { workspace = true }
+rustfft = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
