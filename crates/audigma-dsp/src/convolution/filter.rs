@@ -99,6 +99,9 @@ impl ConvolutionFilter {
 
 /// The result of compiling all channels: shareable filters and the levels they were built with.
 pub struct CompiledConvolution {
+    /// The running rate in Hz the taps were compiled for, as passed to [`Self::compile`]. A consumer
+    /// checks it against the rate it runs at: the block size, and so the latency, depend on it.
+    pub rate_hz: u32,
     /// One prepared filter per input channel, preamp folded in.
     pub filters: Vec<Arc<ConvolutionFilter>>,
     /// Max over channels of the magnitude response of the taps (before preamp) in dB, taken on the
@@ -224,6 +227,7 @@ impl CompiledConvolution {
             filters,
             peak_gain_db: grid_peak_db,
             preamp_db,
+            rate_hz,
             lead_samples,
         })
     }

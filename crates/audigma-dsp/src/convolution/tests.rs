@@ -241,6 +241,56 @@ fn reset_returns_to_silence_and_replays_identically() {
     assert!(out.iter().all(|&v| v == 0.0));
 }
 
+/// A reset at any point (mid-stream, mid-block, mid-tail-spreading) leaves exactly a fresh convolver:
+/// the O(B) reset must not let a stale ring slot leak into the tail, bit for bit.
+#[test]
+fn reset_equals_a_fresh_convolver_bit_for_bit() {
+    let mut rng = Rng(51);
+    // Seven partitions at B = 512, so the ring holds six slots.
+    let h = rng.vec(6 * 512 + 100);
+    let filter = filter_for(44_100, &h);
+    let x = rng.vec(9000);
+    let mut fresh = Convolver::new(filter.clone());
+    let expected = run_chunks(&mut fresh, &x, &[173, 512, 1, 300]);
+    for warmup in [
+        0,
+        1,
+        511,
+        512,
+        513,
+        1500,
+        3 * 512 + 7,
+        7 * 512,
+        7 * 512 + 250,
+    ] {
+        let mut conv = Convolver::new(filter.clone());
+        let mut sink = vec![0.0; warmup];
+        conv.process(&rng.vec(warmup), &mut sink);
+        conv.reset();
+        let got = run_chunks(&mut conv, &x, &[173, 512, 1, 300]);
+        assert!(
+            got.iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "warm-up of {warmup} samples leaked through the reset"
+        );
+    }
+}
+
+/// A reset in the middle of a block, then a long run, matches direct convolution of the post-reset input.
+#[test]
+fn reset_mid_block_then_long_run_matches_direct_convolution() {
+    let mut rng = Rng(52);
+    let h = rng.vec(4 * 512 + 3);
+    let x = rng.vec(20_000);
+    let mut conv = Convolver::new(filter_for(44_100, &h));
+    let mut sink = vec![0.0; 2 * 512 + 200];
+    conv.process(&rng.vec(2 * 512 + 200), &mut sink);
+    conv.reset();
+    let got = run_chunks(&mut conv, &x, &[333]);
+    assert_close(&got, &direct_delayed(&x, &h, 512), 1e-10);
+}
+
 #[test]
 fn filter_is_shared_between_convolvers() {
     let mut rng = Rng(21);

@@ -8,10 +8,24 @@ use super::ConvolutionFilter;
 
 const ZERO: Complex<f64> = Complex::new(0.0, 0.0);
 
+/// A zero-filled vector with a write to every page: an allocator may hand out lazily mapped zero pages
+/// (`calloc`), and a plain fill after it can be elided, so the writes are volatile. The first-touch page
+/// faults then happen here, not on the real-time thread.
+fn zeroed<T: Copy>(zero: T, len: usize) -> Vec<T> {
+    const PAGE_BYTES: usize = 4096;
+    let mut v = vec![zero; len];
+    let step = (PAGE_BYTES / std::mem::size_of::<T>()).max(1);
+    for i in (0..len).step_by(step).chain(len.checked_sub(1)) {
+        // SAFETY: `i < len`, and the vector is uniquely borrowed.
+        unsafe { std::ptr::write_volatile(v.as_mut_ptr().add(i), zero) };
+    }
+    v
+}
+
 /// Per-channel mutable state of the partitioned convolution; borrows the shared filter through an `Arc`.
 ///
 /// Everything is sized in [`Self::new`] (no FFT planning there: the plans live in the filter);
-/// [`Self::process`] never allocates, locks or makes syscalls.
+/// [`Self::process`] never allocates, locks or makes syscalls. [`Self::reset`] is O(B).
 ///
 /// State: the input window `[previous block | current block]` (`2B` reals), a ring of the last `P - 1` input
 /// spectra (`B + 1` complex bins each; `P` = partitions), the tail accumulator and the current spectrum
@@ -48,6 +62,9 @@ pub struct Convolver {
     filled: usize,
     /// Tail partitions accumulated for the current block.
     tail_done: usize,
+    /// Ring slots holding a spectrum received since the last reset (at most `P - 1`); slot age `k`
+    /// is valid iff `k <= valid`.
+    valid: usize,
 }
 
 impl Convolver {
@@ -56,19 +73,21 @@ impl Convolver {
         let block = filter.block_size();
         let bins = block + 1;
         let tail = filter.partitions() - 1;
-        let scratch = vec![ZERO; filter.scratch_len()];
+        // Every buffer is written to here (see `zeroed`): `reset` is O(B) and never touches the ring,
+        // so this is the only place the ring's pages are first touched.
         Self {
             block,
-            window: vec![0.0; 2 * block],
-            fft_buf: vec![0.0; 2 * block],
-            current: vec![ZERO; bins],
-            acc: vec![ZERO; bins],
-            ring: vec![ZERO; tail * bins],
+            window: zeroed(0.0, 2 * block),
+            fft_buf: zeroed(0.0, 2 * block),
+            current: zeroed(ZERO, bins),
+            acc: zeroed(ZERO, bins),
+            ring: zeroed(ZERO, tail * bins),
             ring_newest: 0,
-            out: vec![0.0; block],
-            scratch,
+            out: zeroed(0.0, block),
+            scratch: zeroed(ZERO, filter.scratch_len()),
             filled: 0,
             tail_done: 0,
+            valid: 0,
             filter,
         }
     }
@@ -83,14 +102,20 @@ impl Convolver {
         self.block
     }
 
-    /// Clears all signal state (input window, spectra, accumulators, pending output) to silence.
+    /// Clears all signal state to silence in O(B), whatever the IR length.
+    ///
+    /// Only the block-sized buffers are written (window, current spectrum, accumulator, output block,
+    /// FFT buffer) and the counters. The spectrum ring, the bulk of the state (`16 * (P - 1) * (B + 1)`
+    /// bytes), is not touched: `valid` forgets its slots, and the tail MAC treats a partition whose
+    /// input spectrum predates the reset as zero, so stale slots are never read.
     pub fn reset(&mut self) {
         self.window.fill(0.0);
+        self.fft_buf.fill(0.0);
         self.current.fill(ZERO);
         self.acc.fill(ZERO);
-        self.ring.fill(ZERO);
-        self.ring_newest = 0;
         self.out.fill(0.0);
+        self.ring_newest = 0;
+        self.valid = 0;
         self.filled = 0;
         self.tail_done = 0;
     }
@@ -132,7 +157,9 @@ impl Convolver {
         debug_assert!(target <= tail && self.tail_done <= target);
         let bins = self.block + 1;
         let (first, last) = (self.tail_done + 1, target);
-        for k in first..=last {
+        // Partitions whose input spectrum predates the last reset (`k > valid`) see silence: skipped,
+        // and counted as done below.
+        for k in first..=last.min(self.valid) {
             // Age k lives `k - 1` slots behind the newest.
             let slot = (self.ring_newest + tail + 1 - k) % tail;
             mac(
@@ -177,6 +204,7 @@ impl Convolver {
             let bins = b + 1;
             let at = self.ring_newest * bins;
             self.ring[at..at + bins].copy_from_slice(&self.current);
+            self.valid = (self.valid + 1).min(tail);
         }
         self.filled = 0;
         self.tail_done = 0;
