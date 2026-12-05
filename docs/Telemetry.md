@@ -20,7 +20,7 @@ Bare `status` lists all live instances (Design.md §7). Per instance it reports:
   - `linear, apodization off (19000 Hz not applied at 96 kHz)`: stage 0 runs at 88.2 kHz or above.
   - `linear, apodization off (19000 Hz not applied: no upsampling)`: the stream has no interpolation stage.
 - Measured true peaks and modulator integrator operating envelope.
-- Latency: `latency` (`input_ms`: input decimation and the rational SRC; `convolution_ms`: the FIR convolution, block plus lead, 0 without one; `cascade_ms`: the half-band interpolation cascade's group delay; `total_ms`: their sum), the DSP's own delay of the pipeline running now, in milliseconds; absent while no stream runs. The IIR stages count as zero, and graph, queue and device buffers are not included. `audigma status` prints it as a `Latency:` line: `6.3 ms (input 0.9, convolution 5.3, cascade 0.1)`.
+- Latency: `latency` (`input_ms`: input decimation and the rational SRC; `convolution_ms`: the FIR convolution, block plus lead, 0 without one; `cascade_ms`: the half-band interpolation cascade's group delay; `total_ms`: their sum), the DSP's own delay of the pipeline running now, in milliseconds; absent while no stream runs. The IIR stages count as zero, and graph, queue and device buffers are not included. `audigma status` prints it as a `Latency:` line: `11.7 ms (input 0.9, convolution 10.7, cascade 0.1)`.
 - Input queue fill percentage, ASRC mode, applied correction and estimated clock drift ($\delta_{\text{ppm}}$).
 - Hardware xrun counters, fault/recovery event counts, and per-worker execution and dispatch timing (mean, p50, p99, max, cumulative p99.9) with the stall cause.
 
