@@ -15,6 +15,7 @@
 //! - Monitored live telemetry exported via shared state.
 
 use crate::asrc::{ClockDriftConfig, ClockDriftController, ClockDriftError, DriftMode};
+use crate::convolution::ConvolutionBank;
 use crate::crossfeed_slew::CrossfeedSlew;
 use crate::eq_resolver::{EqResolver, EqSlot};
 use crate::gain_slew::GainSlew;
@@ -1569,6 +1570,15 @@ pub enum StreamExitReason {
     Rebuild,
 }
 
+/// Length of the lifecycle's pre-SRC gain fade, in frames of the decimated input.
+const LIFECYCLE_FADE_FRAMES: usize = 256;
+
+/// The part of the stop/rate-switch drain that clears the SRC and the interpolation cascade, in
+/// frames of the decimated input. A convolution's own delay is added on top of it
+/// ([`ChannelWorkerPool::convolution_drain_frames`]), so with no convolution the drain is exactly
+/// this plus the fade.
+const DRAIN_BASE_FRAMES: usize = 256;
+
 /// Long-lived DSP worker pool shared by successive streaming sessions (Design §3.4).
 ///
 /// Worker threads (and the placement/RT priority applied to them) are created on
@@ -1599,6 +1609,7 @@ impl DspSession {
         tile_baseband_frames: usize,
         target_dsd: Option<TargetDsdConfig>,
         input_config: InputDspConfig,
+        convolution: Option<&ConvolutionBank>,
         worker_setup: Option<WorkerSetup>,
     ) -> Result<&mut TileProcessor, EngineError> {
         if self
@@ -1618,6 +1629,7 @@ impl DspSession {
                 target_dsd,
                 true,
                 Some(input_config),
+                convolution,
             )?,
             None => {
                 self.processor = Some(TileProcessor::new_with_input(
@@ -1630,6 +1642,7 @@ impl DspSession {
                     true,
                     input_config,
                     worker_setup,
+                    convolution,
                 )?);
             }
         }
@@ -1647,6 +1660,9 @@ pub struct LivePipeline {
     worker_setup: Option<WorkerSetup>,
     /// The EQ of the configured slots, compiled for this pipeline's running rate.
     eq: Option<Arc<CompiledEq>>,
+    /// Pre-built convolutions by running rate, the pool picks the entry of this pipeline's rate
+    /// ([`Self::with_convolution`]); `None` is no convolution.
+    convolution: Option<Arc<ConvolutionBank>>,
 }
 
 impl LivePipeline {
@@ -1690,6 +1706,7 @@ impl LivePipeline {
             carrier,
             worker_setup,
             eq: eq.map(Arc::new),
+            convolution: None,
         })
     }
 
@@ -1702,6 +1719,29 @@ impl LivePipeline {
     /// Sets or replaces the thread initialization hook for channel worker threads.
     pub fn set_worker_setup(&mut self, setup: Option<WorkerSetup>) {
         self.worker_setup = setup;
+    }
+
+    /// Runs the per-channel FIR convolution of `bank` in the pool, the entry for this pipeline's
+    /// [`Self::intermediate_rate`] (`None` removes it). The bank is compiled off the loop thread for
+    /// every rate the stream can reach; a rate switch prepares a new pipeline and hands it the same
+    /// bank, so the loop thread only picks the entry and allocates the `Convolver` states. The
+    /// stage adds `B + lead` samples of latency, which the stop/drain covers.
+    ///
+    /// # Errors
+    /// [`EngineError::ConvolutionRateMissing`] / [`EngineError::ConvolutionChannelMismatch`]: checked
+    /// here so a bad bank fails before the stream starts, never as a silent bypass.
+    pub fn with_convolution(
+        mut self,
+        bank: Option<Arc<ConvolutionBank>>,
+    ) -> Result<Self, EngineError> {
+        if let Some(bank) = &bank {
+            bank.select(
+                self.topology.intermediate_rate,
+                usize::from(self.plan.stream_spec.channels),
+            )?;
+        }
+        self.convolution = bank;
+        Ok(self)
     }
 
     /// Returns the resolved input sample rate.
@@ -1820,6 +1860,7 @@ impl LivePipeline {
             TILE_BASEBAND_FRAMES,
             target_dsd,
             input_config,
+            self.convolution.as_deref(),
             self.worker_setup.clone(),
         )?;
         let mult = processor.rate_multiplier();
@@ -1916,7 +1957,12 @@ impl LivePipeline {
             _ => None,
         };
 
-        let mut lifecycle = LifecycleController::new(carrier, 256, 256);
+        // The drain clears the fade, the cascade and, with a convolution, the stage's own delay.
+        let mut lifecycle = LifecycleController::new(
+            carrier,
+            DRAIN_BASE_FRAMES + processor.convolution_drain_frames(),
+            LIFECYCLE_FADE_FRAMES,
+        );
         let _ = lifecycle.start();
 
         let cascade_tile_len = processor.output_frame_capacity() * mult;

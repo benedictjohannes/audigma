@@ -10,12 +10,14 @@
 //! - Deterministic seeding, gapless `trim-to-duration` phase-alignment, and `preserve-tail` flushing.
 
 pub mod asrc;
+pub mod convolution;
 pub mod cpu;
 pub mod crossfeed_slew;
 pub mod decimator;
 pub mod eq_resolver;
 pub mod gain_slew;
 pub mod late;
+pub mod latency;
 pub mod lifecycle;
 pub mod live_pipeline;
 pub mod loop_timing;
@@ -34,6 +36,7 @@ pub mod volume_sync;
 pub mod worker;
 
 pub use asrc::{ClockDriftConfig, ClockDriftController, ClockDriftError, DriftMode};
+pub use convolution::ConvolutionBank;
 pub use cpu::{
     CpuInfo, CpuTopology, Placement, PlacementError, ThreadPlacement, resolve as resolve_placement,
 };
@@ -44,6 +47,7 @@ pub use late::{
     HeadroomSource, HeadroomWindow, LateCounterSource, LateCounters, LateEpisodeAggregator,
     LateRecord, LateTileMonitor, LateTileTelemetry,
 };
+pub use latency::{PipelineLatency, StageDelay};
 pub use lifecycle::{
     BlockAction, FrameGain, IdleCarrierFormat, LifecycleController, LifecycleState,
 };

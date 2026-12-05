@@ -11,6 +11,9 @@
 //! `sweep` the per-dispatch blend) and reports the loop-side controller step per tile
 //! (`loudness_update_*_micros`: slews, warm solve, peak, section design) separately from the tile time.
 //!
+//! `--convolution <seconds>` adds the per-channel FIR convolution stage (a pseudo-random decaying IR of
+//! that length at the cascade input rate, after the EQ) and reports its latency in samples.
+//!
 //! The topology, input stage and tile size are the ones `OfflinePipeline` / `LivePipeline` build;
 //! only the stimulus is synthetic (1 kHz-class tone at -6 dBFS, periodic over a short loop).
 
@@ -18,14 +21,17 @@ use std::f64::consts::TAU;
 use std::fs::File;
 use std::hint::black_box;
 use std::io::Write;
+use std::sync::Arc;
 use std::time::Instant;
 
+use audigma_dsp::convolution::{CompiledConvolution, Convolver, MAX_IR_SECONDS};
 use audigma_dsp::crossfeed::{CrossfeedParams, CrossfeedState};
 use audigma_dsp::{
     Apodization, CompiledEq, DitherType, DsdBitRateHz, EQ_MAX_FILTERS_PER_PRESET,
     EQ_MAX_SECTIONS_PER_CHANNEL, EqFilter, EqFilterType, FilterPhase, ModulatorNtf, OverloadPolicy,
     PcmRateHz, PreampMode, SampleFormat, ScopedFtzDaz, TargetRateSpec,
 };
+use audigma_engine::ConvolutionBank;
 use audigma_engine::CrossfeedSlew;
 use audigma_engine::{
     ChannelInputDecimator, DsdDecodeConfig, EqControls, FrameGain, GainRamp, InputDspConfig,
@@ -48,6 +54,38 @@ const WARMUP_TILES: usize = 200;
 const TONE_AMPLITUDE: f64 = 0.5;
 const TONE_HZ: f64 = 1000.0;
 
+/// The `--convolution <seconds>` load: a deterministic pseudo-random IR (splitmix64 noise, decaying to
+/// -60 dB at the last tap) of that length at `rate`, compiled with an `Auto` preamp, off the timed
+/// path. The same IR serves every channel.
+fn load_compiled(rate: PcmRateHz, seconds: f64) -> CompiledConvolution {
+    let len = ((seconds * f64::from(rate.get())).round() as usize).max(1);
+    let decay = 10f64.ln() * 3.0 / len as f64;
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let ir: Vec<f64> = (0..len)
+        .map(|n| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let noise = (z >> 11) as f64 / (1u64 << 52) as f64 - 1.0;
+            noise * (-decay * n as f64).exp()
+        })
+        .collect();
+    CompiledConvolution::compile(rate.get(), &[ir], 0, PreampMode::Auto)
+        .unwrap_or_else(|e| panic!("Cannot compile a {seconds} s IR at {rate} Hz: {e}"))
+}
+
+/// Parses `--convolution`: seconds in `(0, MAX_IR_SECONDS]`, or `0` for off.
+fn parse_convolution_seconds(value: &str) -> f64 {
+    let seconds: f64 = value.parse().expect("Invalid convolution seconds");
+    assert!(
+        (0.0..=MAX_IR_SECONDS).contains(&seconds),
+        "--convolution must be within 0..={MAX_IR_SECONDS} seconds"
+    );
+    seconds
+}
+
 struct Args {
     input: String,
     output: String,
@@ -59,6 +97,8 @@ struct Args {
     out_json: Option<String>,
     eq: EqLoad,
     loudness: LoudnessLoad,
+    /// Convolution IR length in seconds (`--convolution`); 0 is off.
+    convolution: f64,
 }
 
 /// Loudness load of the timed tiles (`--loudness`).
@@ -163,6 +203,7 @@ fn parse(args: &[String]) -> Args {
         out_json: None,
         eq: EqLoad::None,
         loudness: LoudnessLoad::None,
+        convolution: 0.0,
     };
     let mut i = 1;
     while i < args.len() {
@@ -216,6 +257,10 @@ fn parse(args: &[String]) -> Args {
                     "sweep" => LoudnessLoad::Sweep,
                     other => panic!("Unknown loudness load: {other} (none|static|sweep)"),
                 };
+            }
+            "--convolution" => {
+                i += 1;
+                a.convolution = parse_convolution_seconds(&args[i]);
             }
             "--out-json" => {
                 i += 1;
@@ -343,7 +388,14 @@ fn run(a: &Args) {
         }),
         TargetRateSpec::Pcm { .. } => None,
     };
-
+    // The IR is built at the cascade input rate, where the stage runs; one channel, like the pool.
+    let bank = (a.convolution > 0.0).then(|| {
+        let rate = topology.intermediate_rate;
+        let mut bank = ConvolutionBank::new();
+        bank.insert(rate.get(), Arc::new(load_compiled(rate, a.convolution)))
+            .expect("one compiled entry for the running rate");
+        bank
+    });
     let mut processor = TileProcessor::new_with_input(
         1,
         a.phase,
@@ -361,8 +413,10 @@ fn run(a: &Args) {
             workers: Some(0),
             ..Default::default()
         }),
+        bank.as_ref(),
     )
     .unwrap_or_else(|e| panic!("Failed to build the processor: {e}"));
+    let convolution_latency_samples = processor.convolution_latency_samples();
 
     assert_eq!(processor.input_frame_capacity(), TILE_BASEBAND_FRAMES);
     let stimulus = match dsd_input {
@@ -532,7 +586,9 @@ fn run(a: &Args) {
   "loudness_update_avg_micros": {:.3},
   "loudness_update_p50_micros": {:.3},
   "loudness_update_p99_micros": {:.3},
-  "loudness_update_max_micros": {:.3}
+  "loudness_update_max_micros": {:.3},
+  "convolution_seconds": {},
+  "convolution_latency_samples": {}
 }}"#,
             a.input,
             a.output,
@@ -565,6 +621,8 @@ fn run(a: &Args) {
             update_micros(500),
             update_micros(990),
             update_micros(1000),
+            a.convolution,
+            convolution_latency_samples,
         );
         let mut f = File::create(path).unwrap();
         f.write_all(json.as_bytes()).unwrap();
@@ -611,6 +669,8 @@ struct DecimationArgs {
     pin: bool,
     out_json: Option<String>,
     crossfeed: CrossfeedLoad,
+    /// Convolution IR length in seconds (`--convolution`); 0 is off.
+    convolution: f64,
 }
 
 fn parse_decimation(args: &[String]) -> DecimationArgs {
@@ -620,6 +680,7 @@ fn parse_decimation(args: &[String]) -> DecimationArgs {
         pin: false,
         out_json: None,
         crossfeed: CrossfeedLoad::Off,
+        convolution: 0.0,
     };
     let mut i = 1;
     while i < args.len() {
@@ -644,6 +705,10 @@ fn parse_decimation(args: &[String]) -> DecimationArgs {
                     other => panic!("Unknown crossfeed load: {other} (off|static|glide)"),
                 };
             }
+            "--convolution" => {
+                i += 1;
+                a.convolution = parse_convolution_seconds(&args[i]);
+            }
             "--out-json" => {
                 i += 1;
                 a.out_json = Some(args[i].clone());
@@ -666,6 +731,10 @@ fn parse_decimation(args: &[String]) -> DecimationArgs {
 /// `--crossfeed static|glide` adds the stereo crossfeed stage after the decimation (the controller and
 /// [`audigma_engine::CrossfeedControls::process`] on two copies of the tile, at the baseband rate) and
 /// reports its own time apart (`crossfeed_*_micros`); the block times then cover both.
+///
+/// `--convolution <seconds>` adds one channel's FIR convolution of that IR length on the decimated tile
+/// (an [`audigma_dsp::convolution::Convolver`] at the baseband rate, the cascade input rate here),
+/// timed apart (`convolution_*_micros`) like the crossfeed.
 fn run_decimation(a: &DecimationArgs) {
     let pin_desc = if a.pin {
         crate::pin_like_runtime()
@@ -708,8 +777,16 @@ fn run_decimation(a: &DecimationArgs) {
     let mut crossfeed_state = CrossfeedState::ZERO;
     let mut out = vec![0.0f64; TILE_BASEBAND_FRAMES];
     let mut out_right = vec![0.0f64; TILE_BASEBAND_FRAMES];
-    // Returns the nanoseconds the crossfeed controller and stage took (0 without one).
-    let mut process_tile = |tile_index: usize| -> u64 {
+    // One channel's convolution on the decimated tile, at the baseband rate (no EQ or SRC in this
+    // benchmark, so that is the cascade input rate).
+    let mut convolver = (a.convolution > 0.0).then(|| {
+        Convolver::new(Arc::clone(
+            &load_compiled(baseband_rate, a.convolution).filters[0],
+        ))
+    });
+    // Returns the nanoseconds the crossfeed controller and stage, and the convolution, took (0 each
+    // without one).
+    let mut process_tile = |tile_index: usize| -> [u64; 2] {
         let tile = tile_index % LOOP_TILES;
         let produced = if dsd.is_some() {
             let block = &dsd_in[tile * dsd_bytes..][..dsd_bytes];
@@ -732,9 +809,17 @@ fn run_decimation(a: &DecimationArgs) {
             }
             start.elapsed().as_nanos() as u64
         };
+        let conv_ns = match &mut convolver {
+            None => 0,
+            Some(convolver) => {
+                let start = Instant::now();
+                convolver.process_in_place(&mut out);
+                start.elapsed().as_nanos() as u64
+            }
+        };
         black_box(&out);
         black_box(&out_right);
-        stage_ns
+        [stage_ns, conv_ns]
     };
 
     // The live loop's thread runs with flush-to-zero while it decimates.
@@ -744,12 +829,14 @@ fn run_decimation(a: &DecimationArgs) {
     }
     let mut block_times_ns = Vec::with_capacity(a.blocks);
     let mut stage_times_ns = Vec::with_capacity(a.blocks);
+    let mut conv_times_ns = Vec::with_capacity(a.blocks);
     let total_start = Instant::now();
     for tile in 0..a.blocks {
         let block_start = Instant::now();
-        let stage_ns = process_tile(WARMUP_TILES + tile);
+        let [stage_ns, conv_ns] = process_tile(WARMUP_TILES + tile);
         block_times_ns.push(block_start.elapsed().as_nanos() as u64);
         stage_times_ns.push(stage_ns);
+        conv_times_ns.push(conv_ns);
     }
     let total_elapsed = total_start.elapsed();
 
@@ -767,6 +854,11 @@ fn run_decimation(a: &DecimationArgs) {
     let stage_p99_ns = stage_times_ns[blocks * 99 / 100];
     let stage_p999_ns = stage_times_ns[blocks * 999 / 1000];
     let stage_max_ns = stage_times_ns[blocks - 1];
+    conv_times_ns.sort_unstable();
+    let conv_avg_ns = conv_times_ns.iter().sum::<u64>() / blocks as u64;
+    let conv_p99_ns = conv_times_ns[blocks * 99 / 100];
+    let conv_p999_ns = conv_times_ns[blocks * 999 / 1000];
+    let conv_max_ns = conv_times_ns[blocks - 1];
 
     // Budget: the input time one tile spans.
     let audio_block_duration_sec = match dsd_bit_rate {
@@ -802,6 +894,11 @@ fn run_decimation(a: &DecimationArgs) {
   "crossfeed_p99_micros": {:.3},
   "crossfeed_p999_micros": {:.3},
   "crossfeed_max_micros": {:.3},
+  "convolution_seconds": {},
+  "convolution_avg_micros": {:.3},
+  "convolution_p99_micros": {:.3},
+  "convolution_p999_micros": {:.3},
+  "convolution_max_micros": {:.3},
   "placement": "{}"
 }}"#,
             a.input,
@@ -824,6 +921,11 @@ fn run_decimation(a: &DecimationArgs) {
             stage_p99_ns as f64 / 1000.0,
             stage_p999_ns as f64 / 1000.0,
             stage_max_ns as f64 / 1000.0,
+            a.convolution,
+            conv_avg_ns as f64 / 1000.0,
+            conv_p99_ns as f64 / 1000.0,
+            conv_p999_ns as f64 / 1000.0,
+            conv_max_ns as f64 / 1000.0,
             pin_desc,
         );
         let mut f = File::create(path).unwrap();

@@ -123,6 +123,7 @@ fn pass1_peak_and_gain_include_a_boosting_eq() {
             },
         },
         None,
+        None,
     )
     .unwrap();
     let mut peak = EqFilter::new(EqFilterType::Peaking, 1_000.0);
@@ -289,6 +290,7 @@ fn pass1_peak_includes_the_loudness_stage() {
             dsd: None,
             resampling: InputResampling::None,
         },
+        None,
         None,
     )
     .unwrap();

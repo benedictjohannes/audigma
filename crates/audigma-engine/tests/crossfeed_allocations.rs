@@ -67,6 +67,7 @@ fn crossfeed_allocates_nothing_in_steady_state() {
             resampling: InputResampling::None,
         }),
         None,
+        None,
     )
     .unwrap();
     let mut left: Vec<f64> = (0..TILE).map(|n| 0.2 * (n as f64 * 0.05).sin()).collect();

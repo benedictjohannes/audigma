@@ -71,8 +71,12 @@ pub fn measure_true_peak_pass1(
         }
     }
 
-    // Flush filter group delay with digital silence to capture filter tail overshoots
-    let delay_frames = processor.total_group_delay_output_samples() / mult + 48;
+    // Flush the whole latency (input stage, convolution, cascade) with digital silence, so the response
+    // to the last input samples is scanned too.
+    let delay_frames = processor
+        .total_latency_output_samples(raw_dsd)?
+        .div_ceil(mult)
+        + 48;
     let mut flushed = 0;
     while flushed < delay_frames {
         let chunk = (delay_frames - flushed).min(feeder.silence_capacity());

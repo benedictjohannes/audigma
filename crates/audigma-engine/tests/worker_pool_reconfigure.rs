@@ -64,6 +64,7 @@ fn reconfigure(pool: &mut ChannelWorkerPool, cfg: &Cfg) {
         FRAMES,
         cfg.dsd.map(dsd_cfg),
         None,
+        None,
     )
     .unwrap();
 }

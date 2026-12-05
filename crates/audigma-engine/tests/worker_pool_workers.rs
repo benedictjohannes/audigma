@@ -125,6 +125,7 @@ fn reconfigure_with_fewer_workers_matches_fresh_pool_and_keeps_threads() {
         FRAMES,
         Some(dsd_cfg()),
         None,
+        None,
     )
     .unwrap();
     let got = run(&mut pool, true, 5);
@@ -188,6 +189,7 @@ fn inline_mode_matches_threaded_pool_and_reconfigures() {
         cascade_rate(7),
         FRAMES,
         Some(dsd_cfg()),
+        None,
         None,
     )
     .unwrap();

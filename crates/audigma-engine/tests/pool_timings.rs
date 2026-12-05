@@ -56,6 +56,7 @@ fn pool_records_one_sample_per_worker_and_dispatch_per_tile() {
         FRAMES,
         None,
         None,
+        None,
     )
     .unwrap();
     pool.process_tile_pcm(&inputs).unwrap();
@@ -90,6 +91,7 @@ fn interpolated_dsd_input_tiles_are_timed() {
         None,
         false,
         config,
+        None,
         None,
     )
     .unwrap();

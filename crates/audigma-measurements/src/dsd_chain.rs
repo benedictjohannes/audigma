@@ -366,6 +366,7 @@ fn run(a: &Args) {
             workers: Some(0),
             ..Default::default()
         }),
+        None,
     )
     .unwrap_or_else(|e| panic!("Failed to build the processor: {e}"));
 

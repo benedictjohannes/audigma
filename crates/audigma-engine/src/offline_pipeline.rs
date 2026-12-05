@@ -9,6 +9,7 @@
 //! - Tail management (`trim-to-duration` vs `preserve-tail`)
 //! - Container and transport packing (DSF, WAV, FLAC, Native DSD, DoP, Raw)
 
+use crate::convolution::ConvolutionBank;
 use crate::crossfeed_slew::{CrossfeedControls, CrossfeedSlew};
 use crate::loudness_slew::{LoudnessControls, LoudnessSettings, LoudnessSlew, LoudnessTarget};
 use crate::offline_feed::InputFeeder;
@@ -36,6 +37,9 @@ use audigma_settings::{
     TailPolicy,
 };
 use std::time::Instant;
+
+/// Baseband frames per tile of the offline processor.
+const OFFLINE_TILE_BASEBAND_FRAMES: usize = 512;
 
 /// Channel positions of offline conversion, which is stereo (`Design.md §3.4`): the EQ resolves
 /// its `channels` tokens against these.
@@ -479,6 +483,8 @@ pub struct OfflinePipeline {
     loudness: Option<LoudnessSettings>,
     /// Crossfeed of the conversion (static; validated, at a rate the stage supports).
     crossfeed: Option<CrossfeedParams>,
+    /// The input stage the processor was built with, kept to rebuild it ([`Self::with_convolution`]).
+    input_config: InputDspConfig,
 }
 
 impl OfflinePipeline {
@@ -538,8 +544,6 @@ impl OfflinePipeline {
             PreampMode::Auto,
         )?;
 
-        const TILE_BASEBAND_FRAMES: usize = 512;
-
         // Decimation and rational SRC run in the workers' input stage, as in the live loop.
         let resampling = if topology.requires_rational_src {
             InputResampling::Rational {
@@ -562,11 +566,12 @@ impl OfflinePipeline {
             plan.dsp_config.phase,
             plan.dsp_config.apodization,
             topology,
-            TILE_BASEBAND_FRAMES,
+            OFFLINE_TILE_BASEBAND_FRAMES,
             target_dsd,
             false,
             input_config,
             worker_setup,
+            None,
         )?;
         let mult = processor.rate_multiplier();
 
@@ -581,6 +586,7 @@ impl OfflinePipeline {
             eq,
             loudness: None,
             crossfeed: None,
+            input_config,
         })
     }
 
@@ -664,6 +670,32 @@ impl OfflinePipeline {
         Ok(self)
     }
 
+    /// Runs the per-channel FIR convolution of `bank` in the conversion (offline is stereo, so the
+    /// bank's entry for this pipeline's [`PipelineTopology::intermediate_rate`] must have two
+    /// channels). It sits after the EQ and before the loudness stage, as in the live loop, and the
+    /// two-pass peak measurement runs it too. Rebuilds the processor's per-rate state on the calling
+    /// thread, keeping the worker threads.
+    ///
+    /// The stage's `B + lead` samples of delay are discarded at the start and flushed at the end like
+    /// the cascade's, so the output keeps the length and alignment it has without a convolution.
+    ///
+    /// # Errors
+    /// [`EngineError::ConvolutionRateMissing`] / [`EngineError::ConvolutionChannelMismatch`].
+    pub fn with_convolution(mut self, bank: &ConvolutionBank) -> Result<Self, EngineError> {
+        let target_dsd = self.topology.target_dsd_config(&self.plan.dsp_config);
+        self.processor.reconfigure(
+            self.plan.dsp_config.phase,
+            self.plan.dsp_config.apodization,
+            self.topology,
+            OFFLINE_TILE_BASEBAND_FRAMES,
+            target_dsd,
+            false,
+            Some(self.input_config),
+            Some(bank),
+        )?;
+        Ok(self)
+    }
+
     /// The static controls of the crossfeed stage for this conversion.
     fn crossfeed_controls(&self) -> Option<CrossfeedControls> {
         let params = self.crossfeed?;
@@ -744,7 +776,11 @@ impl OfflinePipeline {
             .and_then(|o| o.tail_policy)
             .unwrap_or(TailPolicy::TrimToDuration);
 
-        let group_delay_output_samples = self.processor.total_group_delay_output_samples();
+        // Input stage (decimation, SRC) + convolution + cascade, in output samples: input time zero
+        // appears that far into the stream. Discarding it aligns the output with the input; flushing
+        // it at the end keeps the tail from being cut.
+        let total_latency_output_samples =
+            self.processor.total_latency_output_samples(self.raw_dsd)?;
         let target_output_samples = input.info().total_frames.map(|frames| match target_spec {
             TargetRateSpec::Dsd { bit_rate } => {
                 (frames as f64 * (bit_rate.get() as f64 / input_rate.get() as f64)).round() as u64
@@ -754,11 +790,11 @@ impl OfflinePipeline {
             }
         });
 
-        // Round group delay to nearest whole byte (multiple of 8) for seamless DSD streaming
+        // Round to the nearest whole byte (multiple of 8) for seamless DSD streaming.
         let aligned_group_delay = if is_dsd {
-            ((group_delay_output_samples + 4) / 8) * 8
+            ((total_latency_output_samples + 4) / 8) * 8
         } else {
-            group_delay_output_samples
+            total_latency_output_samples
         };
 
         let mut tail_manager =

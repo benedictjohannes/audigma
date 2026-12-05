@@ -123,6 +123,7 @@ fn check_input_dsp_allocations() {
                 },
             }),
             None,
+            None,
         )
         .unwrap();
         let dsd = [0x69; 4096];

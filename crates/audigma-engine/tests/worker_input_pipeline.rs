@@ -301,6 +301,7 @@ fn pcm_input_workers_match_serial_decimation_gain_and_src() {
                     None,
                     Some(config),
                     None,
+                    None,
                 )
                 .unwrap();
                 let mut serial: Vec<_> = (0..2)
@@ -412,6 +413,7 @@ fn dsd64_to_dsd512_workers_match_serial_pipeline_bit_exactly() {
                     Some(target.clone()),
                     Some(config),
                     None,
+                    None,
                 )
                 .unwrap();
                 let mut serial: Vec<_> = (0..2)
@@ -497,6 +499,7 @@ fn raw_dsd_pcm_downsampling_and_synthetic_drains_preserve_both_residues() {
         None,
         Some(config),
         None,
+        None,
     )
     .unwrap();
     let mut serial: Vec<_> = (0..2)
@@ -578,6 +581,7 @@ fn input_job_validation_does_not_consume_residue_or_change_phase() {
         None,
         Some(config),
         None,
+        None,
     )
     .unwrap();
     let controls = InputTileControls {
@@ -640,6 +644,7 @@ fn src_downsampling_keeps_output_only_api_capacity() {
         FRAMES,
         None,
         Some(config),
+        None,
         None,
     )
     .unwrap();
@@ -730,6 +735,7 @@ fn modulation_errors_still_account_for_consumed_input_residue() {
         }),
         Some(config),
         None,
+        None,
     )
     .unwrap();
     let pcm = [0.1; 1021];
@@ -806,6 +812,7 @@ fn early_dispatch_reuses_exactly_one_thread_per_channel() {
             hook: Some(hook),
             ..Default::default()
         }),
+        None,
     )
     .unwrap();
     let input = [0.1; FRAMES];
@@ -853,6 +860,7 @@ fn worker_termination_completes_surviving_jobs_and_rejects_reuse() {
             hook: Some(hook),
             ..Default::default()
         }),
+        None,
     )
     .unwrap();
     let input = [0.1; FRAMES];
@@ -910,6 +918,7 @@ fn input_dsp_timing_counts_one_job_and_uses_pre_src_duration() {
         None,
         true,
         config,
+        None,
         None,
     )
     .unwrap();
@@ -1020,6 +1029,7 @@ fn tile_processor_eq_matches_sequential_reference_for_pcm_and_dsd_input() {
             false,
             config,
             None,
+            None,
         )
         .unwrap();
         let mut serial: Vec<_> = (0..2)
@@ -1125,6 +1135,7 @@ fn eq_chain_must_match_the_pool_channels_and_rate() {
         FRAMES,
         None,
         Some(config),
+        None,
         None,
     )
     .unwrap();

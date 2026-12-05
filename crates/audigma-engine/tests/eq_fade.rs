@@ -401,6 +401,7 @@ impl Rig {
             false,
             config,
             None,
+            None,
         )
         .unwrap();
         Self {
@@ -922,6 +923,7 @@ fn incoming_chain_must_match_the_pool_channels_and_rate() {
         256,
         None,
         Some(config),
+        None,
         None,
     )
     .unwrap();

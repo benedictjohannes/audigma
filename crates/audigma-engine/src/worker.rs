@@ -21,10 +21,12 @@ pub use input::{
 };
 pub use waiter::{WaitFn, Waiter, WakeFn};
 
+use crate::convolution::ConvolutionBank;
 use crate::cpu::ThreadPlacement;
 use crate::crossfeed_slew::CrossfeedControls;
 use crate::decimator::ChannelInputDecimator;
 use crate::gain_slew::GainRamp;
+use crate::latency::{PipelineLatency, StageDelay};
 use crate::lifecycle::FrameGain;
 use crate::loudness_slew::LoudnessControls;
 use crate::timing::PoolTimings;
@@ -32,6 +34,7 @@ use crate::traits::EngineError;
 use audigma_dsp::config::{
     AppliedApodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy,
 };
+use audigma_dsp::convolution::{ConvolutionFilter, Convolver};
 use audigma_dsp::crossfeed::CrossfeedState;
 use audigma_dsp::fir::HalfBandCascade;
 use audigma_dsp::ftz::ScopedFtzDaz;
@@ -209,13 +212,15 @@ impl EqStage {
 /// It runs per subtile, after the input stage and the slewed software gain, and hands the cascade
 /// either the input slice itself or the output of its stages:
 /// 1. the parametric EQ, when the dispatch carries a chain or a fade ([`EqControls`]);
-/// 2. the loudness stage, when the dispatch carries [`LoudnessControls`]: the volume-dependent bank
+/// 2. the FIR convolution, when the pool was built with one (`ConvolutionStage`): a fixed stage, not
+///    a dispatch control, so a change rebuilds the pool state; it delays by `B + lead` samples;
+/// 3. the loudness stage, when the dispatch carries [`LoudnessControls`]: the volume-dependent bank
 ///    and its preamp, with its own states (no crossfade, not part of the EQ chain);
-/// 3. the DC blocker, only for DSD targets (`Design.md §4.1`). It comes after the EQ and the loudness
-///    bank, so it also removes DC a low-shelf boost adds.
+/// 4. the DC blocker, only for DSD targets (`Design.md §4.1`). It comes after the EQ, the convolution
+///    and the loudness bank, so it also removes DC a low-shelf boost adds.
 ///
-/// With no chain, no loudness stage and a PCM target the input passes through untouched, so a
-/// pipeline without them is bit-identical to one without the site.
+/// With no chain, no convolution, no loudness stage and a PCM target the input passes through
+/// untouched, so a pipeline without them is bit-identical to one without the site.
 ///
 /// Its stages are built for the cascade input rate (`PipelineTopology::intermediate_rate`), passed
 /// to [`PreCascade::new`]. For a DSD target that rate equals `bit_rate / 2^stages`, which
@@ -223,14 +228,43 @@ impl EqStage {
 /// is checked against the same rate when the controls are published.
 struct PreCascade {
     eq: EqStage,
+    conv: Option<ConvolutionStage>,
     loudness: LoudnessStage,
     dc: Option<DcBlocker>,
     /// Subtile output of the DC blocker; allocated only for DSD targets.
     scratch: Vec<f64>,
 }
 
+/// The FIR convolution of one channel at the cascade input rate: a [`Convolver`] and the subtile
+/// scratch it writes to (the convolver cannot run in place on the borrowed input slice).
+///
+/// Everything is allocated and written once in [`Self::new`] (on the building thread, so no first-touch
+/// page fault lands on a worker); processing never allocates. It adds exactly `B + lead` samples of
+/// delay ([`audigma_dsp::convolution::CompiledConvolution::latency_samples`]).
+struct ConvolutionStage {
+    convolver: Convolver,
+    scratch: Vec<f64>,
+}
+
+impl ConvolutionStage {
+    fn new(filter: Arc<ConvolutionFilter>, subtile_frames: usize) -> Self {
+        // `Convolver::new` writes every buffer itself (the whole spectrum ring included), so its pages
+        // are faulted in here; `Convolver::reset` is O(B) and does not touch the ring.
+        let convolver = Convolver::new(filter);
+        let mut scratch = vec![0.0; subtile_frames];
+        pretouch(&mut scratch);
+        Self { convolver, scratch }
+    }
+}
+
 impl PreCascade {
-    fn new(channel: usize, rate: PcmRateHz, dc_blocker: bool, subtile_frames: usize) -> Self {
+    fn new(
+        channel: usize,
+        rate: PcmRateHz,
+        dc_blocker: bool,
+        subtile_frames: usize,
+        convolution: Option<Arc<ConvolutionFilter>>,
+    ) -> Self {
         let dc = dc_blocker.then(|| DcBlocker::production(f64::from(rate.get())));
         let scratch = if dc.is_some() {
             vec![0.0; subtile_frames]
@@ -239,6 +273,7 @@ impl PreCascade {
         };
         Self {
             eq: EqStage::new(channel, rate, subtile_frames),
+            conv: convolution.map(|filter| ConvolutionStage::new(filter, subtile_frames)),
             loudness: LoudnessStage::new(subtile_frames, rate),
             dc,
             scratch,
@@ -258,6 +293,14 @@ impl PreCascade {
         total: usize,
     ) -> &'a [f64] {
         let input = self.eq.process(tile, eq, offset);
+        let input = match &mut self.conv {
+            Some(stage) => {
+                let out = &mut stage.scratch[..input.len()];
+                stage.convolver.process(input, out);
+                &*out
+            }
+            None => input,
+        };
         let input = self.loudness.process(input, loudness, offset, total);
         match &mut self.dc {
             Some(blocker) => {
@@ -271,6 +314,9 @@ impl PreCascade {
 
     fn reset(&mut self) {
         self.eq.reset();
+        if let Some(stage) = &mut self.conv {
+            stage.convolver.reset();
+        }
         self.loudness.reset();
         if let Some(blocker) = &mut self.dc {
             blocker.reset();
@@ -701,6 +747,8 @@ struct PoolShape {
     input_decimators: Vec<ChannelInputDecimator>,
     mult: usize,
     group_delay_output_samples: usize,
+    /// `B + lead` of the convolution stage at the cascade input rate; 0 when there is none.
+    convolution_latency_samples: usize,
     input_stage_delay: InputStageDelay,
 }
 
@@ -714,6 +762,7 @@ fn build_channel_states(
     tile_baseband_frames: usize,
     target_dsd: Option<&TargetDsdConfig>,
     input_config: Option<InputDspConfig>,
+    convolution: Option<&ConvolutionBank>,
 ) -> Result<(Vec<ChannelState>, PoolShape), EngineError> {
     if channels == 0 {
         return Err(EngineError::InvalidTopology {
@@ -725,6 +774,12 @@ fn build_channel_states(
             message: "ChannelWorkerPool requires a nonzero tile capacity".into(),
         });
     }
+    // Picked before anything is allocated: a missing rate or a channel mismatch fails the build, it
+    // never bypasses the stage.
+    let convolution = convolution
+        .map(|bank| bank.select(cascade_input_rate, channels))
+        .transpose()?;
+    let convolution_latency_samples = convolution.map_or(0, |compiled| compiled.latency_samples());
 
     let input_bounds = input_config
         .map(|config| config.bounds(tile_baseband_frames))
@@ -813,7 +868,13 @@ fn build_channel_states(
                 bounds.dsd_bytes,
             )?);
         }
-        let pre = PreCascade::new(ch, cascade_input_rate, target_dsd.is_some(), subtile_frames);
+        let pre = PreCascade::new(
+            ch,
+            cascade_input_rate,
+            target_dsd.is_some(),
+            subtile_frames,
+            convolution.map(|compiled| Arc::clone(&compiled.filters[ch])),
+        );
         states.push(ChannelState {
             cascade,
             pre,
@@ -839,6 +900,7 @@ fn build_channel_states(
             input_decimators,
             mult,
             group_delay_output_samples,
+            convolution_latency_samples,
             input_stage_delay,
         },
     ))
@@ -889,6 +951,8 @@ pub struct ChannelWorkerPool {
     tile_baseband_frames: usize,
     mult: usize,
     group_delay_output_samples: usize,
+    /// `B + lead` of the convolution stage at the cascade input rate; 0 when there is none.
+    convolution_latency_samples: usize,
     /// Rate of the site ahead of the cascade, where the EQ runs.
     cascade_input_rate: PcmRateHz,
     input_stage_delay: InputStageDelay,
@@ -933,12 +997,22 @@ impl ChannelWorkerPool {
             target_dsd,
             None,
             worker_setup,
+            None,
         )
     }
 
     /// Prepares the entire channel DSP chain, without adding another worker pool
     /// or an intermediate decimation/SRC barrier. `None` retains the original
     /// interpolation/modulation-only worker API and buffer capacities.
+    ///
+    /// `convolution`, when given, adds the per-channel FIR stage after the EQ and before the loudness
+    /// stage, at `cascade_input_rate`: the entry of the bank for exactly that rate is used, and its
+    /// `Convolver`s are allocated and written here, on the calling thread.
+    ///
+    /// # Errors
+    /// [`EngineError::ConvolutionRateMissing`] if the bank has no entry for `cascade_input_rate`,
+    /// [`EngineError::ConvolutionChannelMismatch`] if the entry's channel count is not `channels`.
+    /// With `None` the pool has no convolution, no extra latency and no extra allocation.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_input(
         channels: usize,
@@ -950,6 +1024,7 @@ impl ChannelWorkerPool {
         target_dsd: Option<TargetDsdConfig>,
         input_config: Option<InputDspConfig>,
         worker_setup: Option<WorkerSetup>,
+        convolution: Option<&ConvolutionBank>,
     ) -> Result<Self, EngineError> {
         let (states, shape) = build_channel_states(
             channels,
@@ -960,6 +1035,7 @@ impl ChannelWorkerPool {
             tile_baseband_frames,
             target_dsd.as_ref(),
             input_config,
+            convolution,
         )?;
 
         let setup = worker_setup.unwrap_or_default();
@@ -1112,6 +1188,7 @@ impl ChannelWorkerPool {
             tile_baseband_frames,
             mult: shape.mult,
             group_delay_output_samples: shape.group_delay_output_samples,
+            convolution_latency_samples: shape.convolution_latency_samples,
             cascade_input_rate,
             input_stage_delay: shape.input_stage_delay,
             input_config,
@@ -1154,6 +1231,10 @@ impl ChannelWorkerPool {
     /// calling thread before the swap; the result is equivalent to a freshly
     /// constructed pool (filter history, residues and overload counts reset).
     /// The channel count is fixed for the pool's lifetime.
+    ///
+    /// `convolution` is as for [`Self::new_with_input`]: the entry for the new `cascade_input_rate` is
+    /// picked here (a rate switch passes the same bank), and the stage's state is allocated on this
+    /// thread. An error leaves the running states untouched.
     #[allow(clippy::too_many_arguments)]
     pub fn reconfigure(
         &mut self,
@@ -1164,6 +1245,7 @@ impl ChannelWorkerPool {
         tile_baseband_frames: usize,
         target_dsd: Option<TargetDsdConfig>,
         input_config: Option<InputDspConfig>,
+        convolution: Option<&ConvolutionBank>,
     ) -> Result<(), EngineError> {
         self.ensure_ready()?;
         let (mut states, shape) = build_channel_states(
@@ -1175,6 +1257,7 @@ impl ChannelWorkerPool {
             tile_baseband_frames,
             target_dsd.as_ref(),
             input_config,
+            convolution,
         )?;
         let new_buffers: Vec<Arc<WorkerBuffers>> =
             states.iter().map(|s| Arc::clone(&s.buffers)).collect();
@@ -1206,6 +1289,7 @@ impl ChannelWorkerPool {
         self.tile_baseband_frames = tile_baseband_frames;
         self.mult = shape.mult;
         self.group_delay_output_samples = shape.group_delay_output_samples;
+        self.convolution_latency_samples = shape.convolution_latency_samples;
         self.cascade_input_rate = cascade_input_rate;
         self.input_stage_delay = shape.input_stage_delay;
         self.input_config = input_config;
@@ -1302,6 +1386,85 @@ impl ChannelWorkerPool {
     #[inline]
     pub fn total_group_delay_output_samples(&self) -> usize {
         self.group_delay_output_samples
+    }
+
+    /// [`Self::latency`]`.total` in whole output samples (rounded to nearest): how many output samples
+    /// precede the response to input time zero. Offline conversion discards this many at the start and
+    /// flushes this many (in baseband frames, `/ mult`) at the end.
+    ///
+    /// # Errors
+    /// As [`Self::latency`].
+    pub fn total_latency_output_samples(&self, raw_dsd_input: bool) -> Result<usize, EngineError> {
+        Ok(self.latency(raw_dsd_input)?.total.output_samples.round() as usize)
+    }
+
+    /// Delay of the convolution stage in cascade-input-rate samples, `B + lead` (0 without one).
+    #[inline]
+    pub fn convolution_latency_samples(&self) -> usize {
+        self.convolution_latency_samples
+    }
+
+    /// The convolution's delay in frames of the decimated input, the unit
+    /// [`LifecycleController`](crate::LifecycleController) counts its drain in: the lifecycle gain
+    /// runs after decimation and ahead of the SRC, at [`Self::input_baseband_rate`], so the stage's
+    /// `B + lead` cascade-input samples are `ceil((B + lead) * baseband_rate / cascade_input_rate)`
+    /// of them. 0 without a convolution. A drain adds it to its base so the faded tail clears the
+    /// stage before the pool is rebuilt.
+    ///
+    /// Deliberately `B + lead` only, not the IR length: that is the time the faded signal needs to
+    /// reach the output through the stage. The IR's own ringing after the fade (up to 2 s) is cut when
+    /// the pool is rebuilt, because waiting that long on every stop or rate switch costs more than
+    /// cutting a tail that has been fading and decaying already.
+    pub fn convolution_drain_frames(&self) -> usize {
+        let rate = u64::from(self.input_baseband_rate().get());
+        let cascade = u64::from(self.cascade_input_rate.get());
+        (self.convolution_latency_samples as u64 * rate).div_ceil(cascade) as usize
+    }
+
+    /// Where the pool delays the signal, per stage group and in total (see [`PipelineLatency`]).
+    ///
+    /// With `E` the cascade input rate, `m` the cascade multiplier and `R = E * m` the output rate:
+    /// input `d` EQ-site samples ([`InputStageDelay`], the PCM or the raw-DSD figure) are `d / E`
+    /// seconds and `d * m` output samples; the convolution's `B + lead` samples are `(B + lead) / E`
+    /// and `(B + lead) * m`; the cascade's group delay `g` output samples is `g / R`. The DC blocker
+    /// and the loudness bank are IIR and count as zero.
+    ///
+    /// # Errors
+    /// If `raw_dsd_input` is set and the pool does not decode raw DSD.
+    pub fn latency(&self, raw_dsd_input: bool) -> Result<PipelineLatency, EngineError> {
+        let input_samples = if raw_dsd_input {
+            self.input_stage_delay
+                .dsd
+                .ok_or_else(|| EngineError::InvalidTopology {
+                    message: "worker pool has no raw DSD input configuration".into(),
+                })?
+        } else {
+            self.input_stage_delay.pcm
+        };
+        let rate = f64::from(self.cascade_input_rate.get());
+        let mult = self.mult as f64;
+        let at_cascade_input = |samples: f64| StageDelay {
+            seconds: samples / rate,
+            output_samples: samples * mult,
+        };
+        let input = at_cascade_input(input_samples);
+        let convolution = at_cascade_input(self.convolution_latency_samples as f64);
+        let cascade = StageDelay {
+            seconds: self.group_delay_output_samples as f64 / (rate * mult),
+            output_samples: self.group_delay_output_samples as f64,
+        };
+        let total = StageDelay {
+            seconds: input.seconds + convolution.seconds + cascade.seconds,
+            output_samples: input.output_samples
+                + convolution.output_samples
+                + cascade.output_samples,
+        };
+        Ok(PipelineLatency {
+            input,
+            convolution,
+            cascade,
+            total,
+        })
     }
 
     /// How far the input stage delays an input frame, in cascade-input-rate samples (the EQ site):
@@ -1889,7 +2052,13 @@ mod tests {
                         let actual = process_dsd_tile(
                             &mut tiled,
                             &mut actual_mod,
-                            &mut PreCascade::new(0, PcmRateHz::PCM_44100, false, subtile_frames),
+                            &mut PreCascade::new(
+                                0,
+                                PcmRateHz::PCM_44100,
+                                false,
+                                subtile_frames,
+                                None,
+                            ),
                             EqControls::none(),
                             None,
                             &input,
@@ -1938,7 +2107,7 @@ mod tests {
                     process_dsd_tile(
                         &mut tiled,
                         &mut actual_mod,
-                        &mut PreCascade::new(0, PcmRateHz::PCM_44100, false, subtile_frames),
+                        &mut PreCascade::new(0, PcmRateHz::PCM_44100, false, subtile_frames, None),
                         EqControls::none(),
                         None,
                         &input,
@@ -2334,7 +2503,7 @@ mod tests {
         };
 
         for channel in [0, 1] {
-            let mut pre = PreCascade::new(channel, rate, true, SUBTILE);
+            let mut pre = PreCascade::new(channel, rate, true, SUBTILE, None);
             let mut dc = DcBlocker::production(f64::from(rate.get()));
             let mut states = vec![SvfState::ZERO; EQ_MAX_SECTIONS_PER_CHANNEL];
             // Sequential reference: the chain over the whole block, then the DC blocker.
@@ -2376,7 +2545,7 @@ mod tests {
 
     #[test]
     fn test_pre_cascade_without_chain_passes_pcm_through() {
-        let mut pre = PreCascade::new(0, PcmRateHz::PCM_44100, false, 16);
+        let mut pre = PreCascade::new(0, PcmRateHz::PCM_44100, false, 16, None);
         let tile = [0.25, -0.5, 1.0];
         assert!(std::ptr::eq(
             pre.process(&tile, EqControls::none(), None, 0, tile.len()),

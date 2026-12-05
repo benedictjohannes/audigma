@@ -31,6 +31,7 @@ fn pool(channels: usize) -> ChannelWorkerPool {
             resampling: InputResampling::None,
         }),
         None,
+        None,
     )
     .unwrap()
 }

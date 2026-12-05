@@ -58,6 +58,7 @@ fn pcm_rig(rate: PcmRateHz, tile: usize) -> TileProcessor {
             resampling: InputResampling::None,
         },
         None,
+        None,
     )
     .unwrap()
 }
@@ -239,6 +240,7 @@ fn dsd_rig() -> DsdRig {
             dsd: None,
             resampling: InputResampling::None,
         },
+        None,
         None,
     )
     .unwrap();
@@ -607,6 +609,7 @@ fn off_stage_is_bit_identical_to_no_stage_pcm_and_dsd() {
             dsd: None,
             resampling: InputResampling::None,
         },
+        None,
         None,
     )
     .unwrap();

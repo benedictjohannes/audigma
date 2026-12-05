@@ -56,6 +56,17 @@ pub enum EngineError {
     #[error("pipeline error: {0}")]
     Pipeline(String),
 
+    #[error(
+        "no convolution is prepared for the running rate {rate_hz} Hz (prepared rates: {available:?})"
+    )]
+    ConvolutionRateMissing { rate_hz: u32, available: Vec<u32> },
+
+    #[error("convolution compiled for {compiled_hz} Hz cannot serve {requested_hz} Hz")]
+    ConvolutionRateMismatch { requested_hz: u32, compiled_hz: u32 },
+
+    #[error("convolution has {found} channels, the stream has {expected}")]
+    ConvolutionChannelMismatch { expected: usize, found: usize },
+
     #[error("output device disconnected: {0}")]
     DeviceDisconnected(String),
 }
