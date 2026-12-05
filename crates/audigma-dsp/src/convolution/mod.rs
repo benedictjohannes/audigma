@@ -29,6 +29,7 @@
 mod convolver;
 mod filter;
 mod resample;
+mod response;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +38,7 @@ use thiserror::Error;
 pub use convolver::Convolver;
 pub use filter::{CompiledConvolution, ConvolutionFilter};
 pub use resample::{ResampledIr, resample_ir, resample_lead_samples};
+pub use response::{MAGNITUDE_FLOOR_DB, magnitude_db};
 
 use crate::tables::SRC_TAPS_UNITY;
 
