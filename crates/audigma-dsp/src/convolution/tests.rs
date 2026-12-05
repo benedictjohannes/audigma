@@ -783,3 +783,17 @@ fn latency_counts_the_lead_but_the_convolver_stays_at_the_block_size() {
         CompiledConvolution::compile(96_000, &[&[1.0][..]], 0, PreampMode::Fixed(0.0)).unwrap();
     assert_eq!(c0.latency_samples(), 1024);
 }
+
+#[test]
+fn identical_channels_share_one_filter() {
+    let a = vec![0.6, -0.3, 0.15, 0.05];
+    let b = vec![0.4, 0.2, -0.1, 0.05];
+    let r = resample_ir(&[a.as_slice(), a.as_slice(), b.as_slice()], 44_100, 48_000).unwrap();
+    assert_eq!(r.channels[0], r.channels[1]);
+    assert_ne!(r.channels[0], r.channels[2]);
+
+    let c = CompiledConvolution::compile(48_000, &r.channels, r.lead_samples, PreampMode::Auto)
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&c.filters[0], &c.filters[1]));
+    assert!(!std::sync::Arc::ptr_eq(&c.filters[0], &c.filters[2]));
+}

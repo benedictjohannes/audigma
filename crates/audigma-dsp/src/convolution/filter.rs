@@ -190,10 +190,24 @@ impl CompiledConvolution {
             validate_with_cap(rate_hz, ch.as_ref(), cap)?;
         }
 
+        // Channels with identical taps (e.g. a broadcast mono IR) share one peak search and one
+        // prepared `Arc<ConvolutionFilter>`.
+        let same_as: Vec<Option<usize>> = channels
+            .iter()
+            .enumerate()
+            .map(|(i, ch)| {
+                let taps = ch.as_ref();
+                channels[..i].iter().position(|prev| prev.as_ref() == taps)
+            })
+            .collect();
+
         let mut planner = RealFftPlanner::<f64>::new();
         let mut grid_peak_db = f64::NEG_INFINITY;
         let mut guarded_db = f64::NEG_INFINITY;
-        for ch in channels {
+        for (ch, duplicate) in channels.iter().zip(&same_as) {
+            if duplicate.is_some() {
+                continue;
+            }
             let taps = ch.as_ref();
             let grid = (PEAK_OVERSAMPLING * taps.len()).next_power_of_two().max(16);
             let (peak, guard) = grid_peak(taps, grid, &mut planner);
@@ -211,18 +225,20 @@ impl CompiledConvolution {
         let inverse = planner.plan_fft_inverse(2 * block);
         // The inverse real FFT is unnormalised: fold 1 / (2B) in with the preamp.
         let scale = 10f64.powf(preamp_db / 20.0) / (2 * block) as f64;
-        let filters = channels
-            .iter()
-            .map(|ch| {
-                Arc::new(ConvolutionFilter::build(
+        let mut filters: Vec<Arc<ConvolutionFilter>> = Vec::with_capacity(channels.len());
+        for (ch, duplicate) in channels.iter().zip(&same_as) {
+            let filter = match duplicate {
+                Some(prev) => Arc::clone(&filters[*prev]),
+                None => Arc::new(ConvolutionFilter::build(
                     ch.as_ref(),
                     block,
                     scale,
                     &forward,
                     &inverse,
-                ))
-            })
-            .collect();
+                )),
+            };
+            filters.push(filter);
+        }
         Ok(Self {
             filters,
             peak_gain_db: grid_peak_db,
