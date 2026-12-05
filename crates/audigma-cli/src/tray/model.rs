@@ -40,7 +40,7 @@ pub enum TrayAction {
         enabled: bool,
         variant: Option<CrossfeedVariant>,
     },
-    /// Select the convolution preset (`None`: off); applied live, not saved.
+    /// Select the convolution preset (`None`: off); applied by a rebuild (a short gap), not saved.
     SetConvolution {
         preset: Option<String>,
     },

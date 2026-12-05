@@ -79,7 +79,7 @@ pub enum SetCommands {
     /// Switch the stereo crossfeed: `on` (the configured variant), `off`, `bauer` or `meier`
     /// (switch it on with that variant); applied live, not saved to the config file
     Crossfeed { state: CrossfeedChoice },
-    /// Select the convolution preset, or `off`; applied live, not saved to the config file
+    /// Select the convolution preset, or `off`; applied by rebuilding the pipeline (a short gap), not saved to the config file
     Convolution { preset: String },
 }
 
