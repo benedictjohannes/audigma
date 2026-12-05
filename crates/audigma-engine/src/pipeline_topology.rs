@@ -176,6 +176,56 @@ impl PipelineTopology {
             TargetRateSpec::Pcm { .. } => None,
         }
     }
+
+    /// The distinct `intermediate_rate`s (ascending, Hz) a live pipeline of `settings` can run
+    /// at: the rates a convolution bank must hold an entry for.
+    ///
+    /// The input rates a pipeline is prepared for are every rate of `[input] allowed_rates`
+    /// (the PipeWire sink advertises exactly these), `[input] rate_hz` when set (the rate the
+    /// sink is first prepared for), and, with `allow_dsd`, the intermediate PCM rate of every
+    /// standard DSD bit rate in both families (`select_dsd_intermediate_rate`, with the same
+    /// `dsd.max_intermediate_rate_hz` and no target the input stage uses). Each is resolved
+    /// exactly as `LivePipeline::prepare` does, through `Settings::explain_for_input_rate` and
+    /// [`PipelineTopology::resolve`]; an input rate the target cannot be reached from has no
+    /// pipeline and so contributes nothing.
+    ///
+    /// A superset is safe (an unused entry costs memory), a missing rate is not: a pool built at
+    /// a rate without an entry fails ([`EngineError::ConvolutionRateMissing`]).
+    pub fn reachable_intermediate_rates(settings: &audigma_settings::Settings) -> Vec<u32> {
+        use audigma_dsp::rates::{DsdMultiplier, RateFamily, select_dsd_intermediate_rate};
+        let input = settings.input.clone().unwrap_or_default();
+        let mut inputs: std::collections::BTreeSet<u32> =
+            input.resolved_allowed_rates().into_iter().collect();
+        inputs.extend(input.rate_hz.map(PcmRateHz::get));
+        if input.allow_dsd() {
+            let max_intermediate = input.dsd_max_intermediate_rate_hz();
+            for family in [RateFamily::Hz44100, RateFamily::Hz48000] {
+                for multiplier in [
+                    DsdMultiplier::Dsd64,
+                    DsdMultiplier::Dsd128,
+                    DsdMultiplier::Dsd256,
+                    DsdMultiplier::Dsd512,
+                ] {
+                    if let Some(bit_rate) = multiplier.to_bit_rate(family) {
+                        inputs.insert(
+                            select_dsd_intermediate_rate(bit_rate, None, max_intermediate).get(),
+                        );
+                    }
+                }
+            }
+        }
+        inputs
+            .into_iter()
+            .filter_map(PcmRateHz::new)
+            .filter_map(|rate| {
+                let plan = settings.explain_for_input_rate(rate).ok()?;
+                let topology = Self::resolve(rate, plan.stream_spec.target).ok()?;
+                Some(topology.intermediate_rate.get())
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -387,6 +437,68 @@ mod tests {
                 assert!(message.contains("exceeds DSD bit rate"));
             }
             _ => panic!("expected InvalidTopology"),
+        }
+    }
+
+    fn live_settings(extra: &str) -> audigma_settings::Settings {
+        audigma_settings::Settings::from_toml_str(&format!("schema_version = 1\n{extra}")).unwrap()
+    }
+
+    /// The pipelines a config can start, each prepared for real through `LivePipeline::prepare`.
+    #[test]
+    fn reachable_rates_cover_every_prepared_pipeline() {
+        use audigma_dsp::rates::{DsdMultiplier, RateFamily, select_dsd_intermediate_rate};
+        let configs = [
+            "[target]\nformat = \"pcm\"\npcm_rate_hz = 192000\n",
+            "[target]\nformat = \"pcm\"\npcm_rate_hz = 96000\nrate_family = \"44100\"\n",
+            "[target]\nformat = \"dsd\"\nrate_family = \"source\"\ndsd_rate = \"dsd128\"\n",
+            "[target]\nformat = \"pcm\"\npcm_rate_hz = 384000\n[input]\nallowed_rates = [44100, 96000, 176400]\n[input.dsd]\nmax_intermediate_rate_hz = 176400\n",
+            "[target]\nformat = \"pcm\"\npcm_rate_hz = 48000\n[input]\nrate_hz = 44100\nallow_dsd = false\n",
+        ];
+        for config in configs {
+            let settings = live_settings(config);
+            let reachable = PipelineTopology::reachable_intermediate_rates(&settings);
+            assert!(!reachable.is_empty(), "{config}");
+            let input = settings.input.clone().unwrap_or_default();
+            let mut inputs: Vec<u32> = input.resolved_allowed_rates();
+            inputs.extend(input.rate_hz.map(PcmRateHz::get));
+            if input.allow_dsd() {
+                for family in [RateFamily::Hz44100, RateFamily::Hz48000] {
+                    for m in [
+                        DsdMultiplier::Dsd64,
+                        DsdMultiplier::Dsd128,
+                        DsdMultiplier::Dsd256,
+                        DsdMultiplier::Dsd512,
+                    ] {
+                        let bits = m.to_bit_rate(family).unwrap();
+                        let rate = select_dsd_intermediate_rate(
+                            bits,
+                            None,
+                            input.dsd_max_intermediate_rate_hz(),
+                        );
+                        inputs.push(rate.get());
+                    }
+                }
+            }
+            let mut prepared = std::collections::BTreeSet::new();
+            for rate in inputs {
+                let pipeline =
+                    crate::LivePipeline::prepare(settings.clone(), PcmRateHz::new(rate).unwrap());
+                if let Ok(pipeline) = pipeline {
+                    assert!(
+                        reachable.contains(&pipeline.intermediate_rate().get()),
+                        "{config}: {rate} Hz runs at {} Hz, not in {reachable:?}",
+                        pipeline.intermediate_rate()
+                    );
+                    prepared.insert(pipeline.intermediate_rate().get());
+                }
+            }
+            // Nothing extra either: the set is exactly what prepare produces.
+            assert_eq!(
+                reachable,
+                prepared.into_iter().collect::<Vec<_>>(),
+                "{config}"
+            );
         }
     }
 }

@@ -20,6 +20,9 @@ pub enum EngineError {
     #[error("DSP filter error: {0}")]
     Fir(#[from] audigma_dsp::FirError),
 
+    #[error("convolution error: {0}")]
+    Convolution(#[from] audigma_dsp::convolution::ConvolutionError),
+
     #[error("modulator error: {0}")]
     Modulator(#[from] audigma_dsp::ModulatorError),
 
