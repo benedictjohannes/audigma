@@ -35,3 +35,10 @@ Automates release builds so published binaries embed the full web configurator.
 1. **Web UI build:** a GitHub Actions step runs `bun install --frozen-lockfile && bun run build` in `crates/audigma-configurator/web`, producing `web/dist/index.html`.
 2. **Enforced embedding:** release builds set `AUDIGMA_REQUIRE_UI=1`, so the build fails instead of silently falling back to the lightweight page when the bundle is missing.
 3. **Release artifacts:** pushing a version tag builds and publishes `.tar.gz` archives for Linux (binary, man pages, shell completions and the license texts). Windows and macOS archives follow once those ports exist.
+
+## 5. DSP Latency Reported to PipeWire
+
+audigma measures the delay its DSP adds (input decimation and SRC, FIR convolution, interpolation cascade: `status` and `config explain`, [Telemetry.md](Telemetry.md)) but does not tell the PipeWire graph, so a video player cannot compensate for it and audio lags the picture by the convolution's block (about 11 ms) plus the rest.
+
+1. **Publish the delay:** the PipeWire sink and output stream nodes carry the DSP latency as their process latency (the `ProcessLatency` param and the matching node latency properties), so players and the session manager can fold it into their A/V sync.
+2. **Keep it current:** the value is republished whenever it changes: a rate switch, a pipeline rebuild, a convolution preset change or a change of the filter or target.
