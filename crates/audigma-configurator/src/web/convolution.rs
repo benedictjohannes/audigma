@@ -205,7 +205,8 @@ pub struct ConvolutionImportFile {
 pub struct ConvolutionImportResponse {
     /// The preset name.
     pub name: String,
-    /// Paths written, relative to the config file's directory.
+    /// Paths written, relative to the config file's directory. A file already there with the
+    /// same content is reused and not listed.
     pub written: Vec<String>,
     /// Sample rate of the files.
     pub source_rate_hz: u32,
@@ -217,7 +218,8 @@ pub struct ConvolutionImportResponse {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ConvolutionImportExists {
     pub error: String,
-    /// Files that already exist, relative to the config file's directory.
+    /// Files of the import's names that already exist with other content, relative to the config
+    /// file's directory.
     pub files: Vec<String>,
     /// The draft already has a preset of this name.
     pub preset: bool,
@@ -261,21 +263,35 @@ struct Staged {
     /// Relative to the config directory, `/`-separated.
     rel: String,
     ext: &'static str,
+    /// The target already holds these exact bytes: nothing to write.
+    present: bool,
 }
+
+/// Hex digits of the content hash in an imported file's name. The name only has to differ from
+/// the other imports of one preset and position; a same-name file with other content is caught
+/// by comparing bytes, never silently reused.
+const NAME_HASH_HEX: usize = 8;
 
 /// Validates the upload and writes it next to the config file, then adds the preset to the draft.
 ///
 /// 1. The config file must exist (files go into `<config dir>/ir/`).
 /// 2. The name and positions are checked (the name with the settings crate's name rule, positions
 ///    against the input's channel positions and `[A-Za-z0-9]`), so every written file name is
-///    built from validated parts only: `ir/<name>.<ext>` or `ir/<name>-<POS>.<ext>`.
+///    built from validated parts only: `ir/<name>-<hash>.<ext>` or `ir/<name>-<POS>-<hash>.<ext>`,
+///    `<hash>` the first [`NAME_HASH_HEX`] hex digits of the file's SHA-256.
 /// 3. Files must be WAV or FLAC by content and pass [`load_convolution_bytes`] (decode, length,
 ///    channels, one rate), with the pins computed from the uploaded bytes. Nothing is written
 ///    before this succeeds.
-/// 4. Existing files or an existing preset of the name are refused unless `overwrite`.
+/// 4. An existing preset of the name, or a file of the same name with other content, is refused
+///    unless `overwrite`. A file of the same name and content is reused.
 /// 5. The files are staged as temporary files in `ir/`, the draft edit is applied (all or
 ///    nothing), and only then are the files renamed into place (a new file never replaces one
 ///    that appeared meanwhile unless `overwrite`).
+///
+/// The file name follows the content so that re-importing a preset never changes a file the
+/// saved config (or another preset) still pins: the draft moves to the new file, while the saved
+/// file, the running daemon after a discard, and a restart still find the bytes they pinned.
+/// Superseded files are left in `ir/`.
 ///
 /// The preset uses relative paths and `sha256` pins; `convolution.preset` and
 /// `convolution.enabled` are not touched.
@@ -368,17 +384,19 @@ pub fn import(
                 format!("`{}` is not a WAV or FLAC file", one_line(&f.file_name)),
             ));
         };
-        let leaf = match &f.position {
-            Some(p) => format!("{}-{p}.{ext}", req.name),
-            None => format!("{}.{ext}", req.name),
-        };
         let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+        let hash = &format_sha256(&sha256)[..NAME_HASH_HEX];
+        let leaf = match &f.position {
+            Some(p) => format!("{}-{p}-{hash}.{ext}", req.name),
+            None => format!("{}-{hash}.{ext}", req.name),
+        };
         staged.push(Staged {
             position: f.position.clone(),
             bytes,
             sha256,
             rel: format!("ir/{leaf}"),
             ext,
+            present: false,
         });
     }
 
@@ -413,11 +431,16 @@ pub fn import(
         .map_err(|e| refuse(422, load_error_text(&e)))?;
 
     let ir_dir = base.join("ir");
-    let existing: Vec<String> = staged
-        .iter()
-        .filter(|s| base.join(&s.rel).symlink_metadata().is_ok())
-        .map(|s| s.rel.clone())
-        .collect();
+    let mut existing: Vec<String> = Vec::new();
+    for s in &mut staged {
+        let target = base.join(&s.rel);
+        if target.symlink_metadata().is_ok() {
+            s.present = std::fs::read(&target).is_ok_and(|on_disk| on_disk == s.bytes);
+            if !s.present {
+                existing.push(s.rel.clone());
+            }
+        }
+    }
     if !req.overwrite && (!existing.is_empty() || preset_exists) {
         return Err(ImportFailure::Exists(ConvolutionImportExists {
             error: "already exists; set `overwrite` to replace it".to_string(),
@@ -475,7 +498,7 @@ pub fn import(
     std::fs::create_dir_all(&ir_dir)
         .map_err(|e| refuse(500, format!("cannot create `{}`: {e}", ir_dir.display())))?;
     let mut temps = Vec::with_capacity(staged.len());
-    for s in &staged {
+    for s in staged.iter().filter(|s| !s.present) {
         let mut tmp = tempfile::Builder::new()
             .prefix(".ir-import-")
             .suffix(&format!(".{}", s.ext))
@@ -502,7 +525,7 @@ pub fn import(
         .edit(&edit)
         .map_err(|e| ImportFailure::Error(409, e))?;
     let mut created: Vec<PathBuf> = Vec::new();
-    for (tmp, s) in temps.into_iter().zip(&staged) {
+    for (tmp, s) in temps.into_iter().zip(staged.iter().filter(|s| !s.present)) {
         let target = base.join(&s.rel);
         let fresh = target.symlink_metadata().is_err();
         let done = if req.overwrite {
@@ -531,7 +554,11 @@ pub fn import(
     session.live_edited(Instant::now());
     Ok(ConvolutionImportResponse {
         name: req.name.clone(),
-        written: staged.iter().map(|s| s.rel.clone()).collect(),
+        written: staged
+            .iter()
+            .filter(|s| !s.present)
+            .map(|s| s.rel.clone())
+            .collect(),
         source_rate_hz: loaded.source_rate_hz,
         preset,
     })

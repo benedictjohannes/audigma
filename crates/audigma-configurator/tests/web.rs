@@ -1543,6 +1543,16 @@ fn import_body(name: &str, bytes: &[u8], overwrite: bool) -> Value {
     })
 }
 
+/// Where an import puts `bytes` as WAV: `ir/<stem>-<first 8 hex of its SHA-256>.wav`.
+fn imported(stem: &str, bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let hex: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("ir/{stem}-{}.wav", &hex[..8])
+}
+
 #[test]
 fn convolution_response_reports_curves_files_peak_and_preamp() {
     let (dir, session) = conv_session();
@@ -1649,12 +1659,10 @@ fn convolution_import_writes_files_and_the_draft_entry_with_pins() {
     );
     assert_eq!(r.status, 200, "{}", r.body);
     let v = r.json();
-    assert_eq!(v["written"], json!(["ir/hall.wav"]));
+    let hall = imported("hall", &bytes);
+    assert_eq!(v["written"], json!([hall]));
     assert_eq!(v["source_rate_hz"], 192_000);
-    assert_eq!(
-        std::fs::read(dir.path().join("ir/hall.wav")).unwrap(),
-        bytes
-    );
+    assert_eq!(std::fs::read(dir.path().join(&hall)).unwrap(), bytes);
 
     use sha2::{Digest, Sha256};
     let pin: String = Sha256::digest(&bytes)
@@ -1663,7 +1671,7 @@ fn convolution_import_writes_files_and_the_draft_entry_with_pins() {
         .collect();
     let d = t.get("/api/draft").json();
     let p = &d["values"]["convolution"]["presets"]["hall"];
-    assert_eq!(p["file"], "ir/hall.wav");
+    assert_eq!(p["file"], hall.as_str());
     assert_eq!(p["sha256"], pin.as_str());
     assert_eq!(p["description"], "My Room.wav");
     // Nothing is selected or enabled by an import.
@@ -1697,18 +1705,13 @@ fn convolution_import_of_per_position_files_writes_a_channels_preset() {
         }),
     );
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(
-        r.json()["written"],
-        json!(["ir/pair-FL.wav", "ir/pair-FR.wav"])
-    );
-    assert_eq!(
-        std::fs::read(dir.path().join("ir/pair-FR.wav")).unwrap(),
-        r_bytes
-    );
+    let (fl, fr) = (imported("pair-FL", &l), imported("pair-FR", &r_bytes));
+    assert_eq!(r.json()["written"], json!([fl, fr]));
+    assert_eq!(std::fs::read(dir.path().join(&fr)).unwrap(), r_bytes);
     let d = t.get("/api/draft").json();
     let p = &d["values"]["convolution"]["presets"]["pair"];
     assert_eq!(p["description"], "left and right");
-    assert_eq!(p["channels"]["FL"]["file"], "ir/pair-FL.wav");
+    assert_eq!(p["channels"]["FL"]["file"], fl.as_str());
     assert_eq!(p["channels"]["FR"]["sha256"].as_str().unwrap().len(), 64);
     assert!(p.get("file").is_none(), "{p}");
 }
@@ -1731,7 +1734,11 @@ fn convolution_import_names_the_file_by_its_container() {
         "{}",
         r.body
     );
-    assert!(!dir.path().join("ir/f.flac").exists());
+    let names: Vec<_> = std::fs::read_dir(dir.path().join("ir"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["room.wav"]);
 }
 
 #[test]
@@ -1795,25 +1802,72 @@ fn convolution_import_refuses_to_overwrite_unless_confirmed() {
     let r = t.post("/api/convolution/import", import_body("x", &second, false));
     assert_eq!(r.status, 409, "{}", r.body);
     let v = r.json();
-    assert_eq!(v["files"], json!(["ir/x.wav"]));
+    assert_eq!(v["files"], json!([]));
     assert_eq!(v["preset"], true);
-    assert_eq!(std::fs::read(dir.path().join("ir/x.wav")).unwrap(), first);
-    // A preset with the name that has no file on disk is refused too.
-    let r = t.post(
-        "/api/convolution/import",
-        import_body("room", &second, false),
-    );
+    assert!(!dir.path().join(imported("x", &second)).exists());
+    // A file of the import's name with other content is refused too, and replaced when confirmed.
+    let squatter = imported("y", &second);
+    std::fs::write(dir.path().join(&squatter), b"not the upload").unwrap();
+    let r = t.post("/api/convolution/import", import_body("y", &second, false));
     assert_eq!(r.status, 409, "{}", r.body);
-    assert_eq!(r.json()["files"], json!(["ir/room.wav"]));
-    let r = t.post("/api/convolution/import", import_body("x", &second, true));
+    assert_eq!(r.json()["files"], json!([squatter]));
+    assert_eq!(r.json()["preset"], false);
+    let r = t.post("/api/convolution/import", import_body("y", &second, true));
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(std::fs::read(dir.path().join("ir/x.wav")).unwrap(), second);
+    assert_eq!(std::fs::read(dir.path().join(&squatter)).unwrap(), second);
     let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("ir"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .filter(|n| n.starts_with('.'))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+/// Re-importing a saved preset with new content must not touch the file the saved config pins:
+/// discarding the draft or restarting the daemon would otherwise fail on a `sha256` mismatch.
+#[test]
+fn convolution_reimport_keeps_the_file_the_saved_config_pins() {
+    let (dir, session) = conv_session();
+    let t = T::new(session);
+    let first = wav_bytes(48_000, &[1.0]);
+    let second = wav_bytes(48_000, &[0.5, 0.5]);
+    assert_eq!(
+        t.post("/api/convolution/import", import_body("x", &first, false))
+            .status,
+        200
+    );
+    let saved = t.post("/api/save", json!({}));
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    // A save ends the configurator; reopen it on the saved file.
+    drop(t);
+    let t = T::new(Session::open(&dir.path().join("config.toml")).unwrap());
+
+    let r = t.post("/api/convolution/import", import_body("x", &second, true));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let new = imported("x", &second);
+    assert_eq!(r.json()["written"], json!([new]));
+    let d = t.get("/api/draft").json();
+    assert_eq!(
+        d["values"]["convolution"]["presets"]["x"]["file"],
+        new.as_str()
+    );
+
+    // The saved file still loads as the daemon would at startup, with the first IR.
+    let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    let settings = Settings::from_toml_str(&text).unwrap();
+    let preset = &settings.convolution_config().presets["x"];
+    let ir =
+        audigma_settings::load_convolution("x", preset, &["FL", "FR"], Some(dir.path())).unwrap();
+    assert_eq!(ir.channels, vec![vec![1.0]; 2]);
+
+    // Importing the first content again reuses its file instead of writing it.
+    let r = t.post("/api/convolution/import", import_body("x", &first, true));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["written"], json!([]));
+    assert_eq!(
+        t.get("/api/draft").json()["values"]["convolution"]["presets"]["x"]["file"],
+        imported("x", &first).as_str()
+    );
 }
 
 #[test]
