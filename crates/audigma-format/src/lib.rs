@@ -78,6 +78,9 @@ pub enum FormatError {
 
     #[error("unsupported sample format: {0:?}")]
     UnsupportedSampleFormat(audigma_dsp::SampleFormat),
+
+    #[error("stream exceeds the maximum of {max_frames} frames")]
+    StreamTooLong { max_frames: usize },
 }
 
 impl From<std::io::Error> for FormatError {

@@ -313,6 +313,89 @@ impl AudioDecoder {
         Ok(out_left.len() - initial_left_len)
     }
 
+    /// Reads the whole remaining stream as planar per-channel `f64`, without downmixing.
+    ///
+    /// Returns one `Vec` per original channel in file channel order, with samples exactly as
+    /// symphonia decodes them: signed integers are scaled by `2^(bits-1)` (so `i16` is divided
+    /// by 32768, `i24` by 8388608, `i32` by 2^31), unsigned 8-bit is `(x - 128) / 128`, and
+    /// floats pass through unchanged.
+    ///
+    /// The frame count is checked against `max_frames` before each decoded packet is appended,
+    /// so an oversized or hostile stream fails with [`FormatError::StreamTooLong`] after at most
+    /// one packet beyond the limit has been decoded, never after an unbounded allocation.
+    /// Container-declared lengths are deliberately not trusted for pre-allocation.
+    ///
+    /// A corrupted packet is an error, unlike in playback: skipping it would silently shorten or
+    /// shift the data (e.g. an impulse response).
+    ///
+    /// Reads from the current position; call [`Self::rewind`] first if the stream was partly
+    /// consumed. Reuses `interleaved_scratch` as the per-packet de-interleave buffer.
+    pub fn read_all_planar(&mut self, max_frames: usize) -> Result<Vec<Vec<f64>>, FormatError> {
+        let channels = self.channels;
+        let mut planar: Vec<Vec<f64>> = vec![Vec::new(); channels];
+        let mut total = 0usize;
+
+        loop {
+            let packet = match self.format.next_packet() {
+                Ok(Some(p)) => p,
+                Ok(None) => break,
+                Err(SymphoniaError::IoError(err))
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
+                    continue;
+                }
+                Err(e) => return Err(FormatError::DecoderError(format!("read error: {e}"))),
+            };
+
+            if packet.track_id != self.track_id {
+                continue;
+            }
+
+            match self.decoder.decode(&packet) {
+                Ok(decoded) => {
+                    let n_frames = decoded.frames();
+                    if n_frames == 0 {
+                        continue;
+                    }
+                    if n_frames > max_frames - total {
+                        return Err(FormatError::StreamTooLong { max_frames });
+                    }
+
+                    self.interleaved_scratch.clear();
+                    decoded.copy_to_vec_interleaved(&mut self.interleaved_scratch);
+
+                    for frame in self.interleaved_scratch.chunks_exact(channels) {
+                        for (plane, &s) in planar.iter_mut().zip(frame) {
+                            plane.push(s);
+                        }
+                    }
+                    total += n_frames;
+                }
+                Err(SymphoniaError::IoError(err))
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+                Err(SymphoniaError::DecodeError(msg)) => {
+                    return Err(FormatError::DecoderError(format!(
+                        "corrupted packet: {msg}"
+                    )));
+                }
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
+                    continue;
+                }
+                Err(e) => return Err(FormatError::DecoderError(format!("decode error: {e}"))),
+            }
+        }
+
+        Ok(planar)
+    }
+
     /// Rewinds the decoder to the beginning of the audio track for two-pass processing.
     pub fn rewind(&mut self) -> Result<(), FormatError> {
         self.format
@@ -327,5 +410,146 @@ impl AudioDecoder {
 
         self.decoder.reset();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const FRAMES: usize = 5000;
+
+    fn spec(channels: u16, bits: u16, float: bool) -> hound::WavSpec {
+        hound::WavSpec {
+            channels,
+            sample_rate: 48_000,
+            bits_per_sample: bits,
+            sample_format: if float {
+                hound::SampleFormat::Float
+            } else {
+                hound::SampleFormat::Int
+            },
+        }
+    }
+
+    /// Deterministic per-(channel, frame) integer value within `bits` signed range.
+    fn int_sample(ch: usize, i: usize, bits: u32) -> i32 {
+        let max = (1i64 << (bits - 1)) - 1;
+        let v = ((i as i64 * 7919 + ch as i64 * 104_729) % (2 * max + 1)) - max;
+        v as i32
+    }
+
+    fn float_sample(ch: usize, i: usize) -> f32 {
+        ((i * 31 + ch * 17) % 2001) as f32 / 1000.0 - 1.0
+    }
+
+    fn write_int(channels: u16, bits: u16, frames: usize) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        let mut w = hound::WavWriter::new(&mut buf, spec(channels, bits, false)).unwrap();
+        for i in 0..frames {
+            for ch in 0..channels as usize {
+                w.write_sample(int_sample(ch, i, bits as u32)).unwrap();
+            }
+        }
+        w.finalize().unwrap();
+        buf.into_inner()
+    }
+
+    fn write_float(channels: u16, frames: usize) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        let mut w = hound::WavWriter::new(&mut buf, spec(channels, 32, true)).unwrap();
+        for i in 0..frames {
+            for ch in 0..channels as usize {
+                w.write_sample(float_sample(ch, i)).unwrap();
+            }
+        }
+        w.finalize().unwrap();
+        buf.into_inner()
+    }
+
+    fn open(bytes: Vec<u8>) -> AudioDecoder {
+        AudioDecoder::try_new(Cursor::new(bytes), Some("wav")).unwrap()
+    }
+
+    fn check_int(channels: u16, bits: u16) {
+        let mut dec = open(write_int(channels, bits, FRAMES));
+        assert_eq!(dec.info().original_channels as u16, channels);
+        let planar = dec.read_all_planar(FRAMES).unwrap();
+        assert_eq!(planar.len(), channels as usize);
+        // symphonia scales signed ints by 2^(bits-1)
+        let scale = (1u64 << (bits - 1)) as f64;
+        for (ch, plane) in planar.iter().enumerate() {
+            assert_eq!(plane.len(), FRAMES);
+            for (i, &s) in plane.iter().enumerate() {
+                assert_eq!(
+                    s,
+                    int_sample(ch, i, bits as u32) as f64 / scale,
+                    "ch{ch} i{i}"
+                );
+            }
+        }
+    }
+
+    fn check_float(channels: u16) {
+        let mut dec = open(write_float(channels, FRAMES));
+        let planar = dec.read_all_planar(FRAMES).unwrap();
+        assert_eq!(planar.len(), channels as usize);
+        for (ch, plane) in planar.iter().enumerate() {
+            assert_eq!(plane.len(), FRAMES);
+            for (i, &s) in plane.iter().enumerate() {
+                assert_eq!(s, float_sample(ch, i) as f64, "ch{ch} i{i}");
+            }
+        }
+    }
+
+    #[test]
+    fn planar_int16() {
+        check_int(1, 16);
+        check_int(3, 16);
+    }
+
+    #[test]
+    fn planar_int24() {
+        check_int(1, 24);
+        check_int(3, 24);
+    }
+
+    #[test]
+    fn planar_float32() {
+        check_float(1);
+        check_float(3);
+    }
+
+    #[test]
+    fn one_frame_over_limit_errors() {
+        let mut dec = open(write_int(3, 16, FRAMES + 1));
+        let err = dec.read_all_planar(FRAMES).unwrap_err();
+        assert!(matches!(err, FormatError::StreamTooLong { max_frames } if max_frames == FRAMES));
+    }
+
+    #[test]
+    fn exactly_max_frames_succeeds() {
+        let mut dec = open(write_int(2, 16, FRAMES));
+        let planar = dec.read_all_planar(FRAMES).unwrap();
+        assert!(planar.iter().all(|p| p.len() == FRAMES));
+    }
+
+    #[test]
+    fn zero_max_frames_rejects_nonempty() {
+        let mut dec = open(write_int(1, 16, 1));
+        assert!(dec.read_all_planar(0).is_err());
+    }
+
+    #[test]
+    fn extensible_wav() {
+        // hound writes WAVE_FORMAT_EXTENSIBLE for 3-channel 24-bit PCM.
+        let bytes = write_int(3, 24, 100);
+        let tag = u16::from_le_bytes([bytes[20], bytes[21]]);
+        assert_eq!(tag, 0xFFFE, "hound should emit WAVE_FORMAT_EXTENSIBLE here");
+        let mut dec = open(bytes);
+        let planar = dec.read_all_planar(100).unwrap();
+        assert_eq!(planar.len(), 3);
+        assert_eq!(planar[2].len(), 100);
     }
 }
