@@ -23,7 +23,7 @@ pipewire = ["audigma-io/pipewire"]
 audigma-configurator = { path = "../audigma-configurator" }
 audigma-dsp = { path = "../audigma-dsp" }
 audigma-format = { path = "../audigma-format" }
-audigma-settings = { path = "../audigma-settings" }
+audigma-settings = { path = "../audigma-settings", features = ["ir-files"] }
 audigma-engine = { path = "../audigma-engine" }
 audigma-io = { path = "../audigma-io" }
 audigma-log = { path = "../audigma-log" }

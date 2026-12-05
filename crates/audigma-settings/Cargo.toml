@@ -13,6 +13,7 @@ audigma-format = { path = "../audigma-format" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
+sha2 = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
 
@@ -21,7 +22,13 @@ schemars = { workspace = true, optional = true }
 meta = ["dep:serde_json"]
 # `JsonSchema` for `Settings` and (with `meta`) the metadata types; feeds `audigma-configurator`.
 schema = ["dep:schemars", "audigma-dsp/schema", "audigma-format/schema"]
+# Reading, pinning and decoding the impulse-response files a `[convolution]` preset names
+# (`load_convolution`, `load_convolution_bytes`). File loading is daemon policy; embedders hand
+# bytes to the engine and must not pull `sha2` (and its `cpufeatures` -> `libc`), so it is opt-in.
+ir-files = ["dep:sha2"]
 
 [dev-dependencies]
 # Run the metadata tests in a plain `cargo test`.
 audigma-settings = { path = ".", features = ["meta", "schema"] }
+hound = { workspace = true }
+tempfile = { workspace = true }

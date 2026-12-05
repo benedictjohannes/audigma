@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::CrossfeedConfig;
+use crate::{ConvolutionConfig, CrossfeedConfig};
 use crate::{
     DEFAULT_MAX_CLOCK_DRIFT_PPM, DsdInputConfig, EqConfig, GainConfig, InputConfig, LoggingConfig,
     LoudnessConfig, OfflineConfig, OutputConfig, ResamplerConfig, RuntimeConfig, Settings,
@@ -66,6 +66,7 @@ impl Settings {
             loudness: None,
             crossfeed: None,
             eq: None,
+            convolution: None,
             resampler: None,
             offline: None,
             logging: None,
@@ -189,9 +190,24 @@ impl Walk<'_> {
         new: &BTreeMap<String, V>,
         same: impl Fn(&V, &V) -> bool,
     ) {
+        self.entries_tiered(key, tier, old, new, same, |_| tier);
+    }
+
+    /// Like [`Walk::entries`], with the tier chosen per entry name by `tier_of`. `max` is the
+    /// highest tier `tier_of` can return: [`Settings::apply_tiers`] lists `key` at `max`, so the
+    /// catalog's `apply` for the key is the cost of its most expensive entry change.
+    fn entries_tiered<V: Serialize>(
+        &mut self,
+        key: &'static str,
+        max: ApplyTier,
+        old: &BTreeMap<String, V>,
+        new: &BTreeMap<String, V>,
+        same: impl Fn(&V, &V) -> bool,
+        tier_of: impl Fn(&str) -> ApplyTier,
+    ) {
         let out = match self {
             Walk::Diff(out) => out,
-            Walk::Tiers(out) => return out.push((key, tier)),
+            Walk::Tiers(out) => return out.push((key, max)),
         };
         let names: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
         for name in names {
@@ -203,7 +219,7 @@ impl Walk<'_> {
             if !unchanged {
                 out.push(Change {
                     key: format!("{key}.{name}"),
-                    tier,
+                    tier: tier_of(name),
                     old: o.and_then(value),
                     new: n.and_then(value),
                 });
@@ -227,6 +243,7 @@ fn walk(o: &Settings, n: &Settings, w: &mut Walk) {
         loudness: _,
         crossfeed: _,
         eq: _,
+        convolution: _,
         resampler: _,
         offline: _,
         logging: _,
@@ -264,6 +281,7 @@ fn walk(o: &Settings, n: &Settings, w: &mut Walk) {
         w,
     );
     eq(o.eq_config(), n.eq_config(), w);
+    convolution(o.convolution_config(), n.convolution_config(), w);
     resampler(
         o.resampler.as_ref().unwrap_or(&resampler_d),
         n.resampler.as_ref().unwrap_or(&resampler_d),
@@ -593,6 +611,44 @@ fn eq(o: &EqConfig, n: &EqConfig, w: &mut Walk) {
     w.entries("eq.presets", Live, &o.presets, &n.presets, |a, b| {
         a.same_as(b)
     });
+}
+
+/// Every `[convolution]` key rebuilds the pipeline at the current rate (the stage is fixed for a
+/// pool's life, not a live control). The selection compares by the preset it selects, so `"off"`
+/// and a missing key are no change. A preset entry compares by its keys: a file that changed on
+/// disk under the same path is not a config change.
+///
+/// An entry is `Rebuild` only when it is the running preset (enabled and selected) in the old or
+/// the new settings; editing, adding or removing any other preset changes nothing that runs, and
+/// the configurator applies every accepted edit, so it must not cost a rebuild. The catalog lists
+/// `convolution.presets` at the maximum, `rebuild`.
+fn convolution(o: &ConvolutionConfig, n: &ConvolutionConfig, w: &mut Walk) {
+    use ApplyTier::*;
+    let ConvolutionConfig {
+        enabled: _,
+        preset: _,
+        presets: _,
+    } = o;
+    w.key("convolution.enabled", Rebuild, o.enabled(), n.enabled());
+    w.key_by(
+        "convolution.preset",
+        Rebuild,
+        o.selected_name() == n.selected_name(),
+        &o.preset,
+        &n.preset,
+    );
+    let running = |name: &str| {
+        o.active().is_some_and(|(active, _)| active == name)
+            || n.active().is_some_and(|(active, _)| active == name)
+    };
+    w.entries_tiered(
+        "convolution.presets",
+        Rebuild,
+        &o.presets,
+        &n.presets,
+        |a, b| a == b,
+        |name| if running(name) { Rebuild } else { None },
+    );
 }
 
 fn resampler(o: &ResamplerConfig, n: &ResamplerConfig, w: &mut Walk) {
@@ -947,5 +1003,74 @@ description = "spare"
                 ("logging.format", Restart),
             ]
         );
+    }
+
+    /// Tiers of the convolution preset entries changed between two documents.
+    fn conv_tiers(old: &Settings, new: &Settings) -> Vec<(String, ApplyTier)> {
+        old.diff(new)
+            .into_iter()
+            .filter(|c| c.key.starts_with("convolution.presets."))
+            .map(|c| (c.key, c.tier))
+            .collect()
+    }
+
+    #[test]
+    fn only_the_running_convolution_preset_rebuilds() {
+        const CONV: &str = "[convolution]\npreset = \"a\"\n[convolution.presets.a]\nfile = \"a.wav\"\n[convolution.presets.b]\nfile = \"b.wav\"\n";
+        let base = with(CONV);
+        // An unselected preset: no applied tier, whether edited, added or removed.
+        let edit_b = with(&CONV.replace("b.wav", "b2.wav"));
+        assert_eq!(
+            conv_tiers(&base, &edit_b),
+            [("convolution.presets.b".to_string(), ApplyTier::None)]
+        );
+        let add_c = with(&format!(
+            "{CONV}[convolution.presets.c]\nfile = \"c.wav\"\n"
+        ));
+        assert_eq!(
+            conv_tiers(&base, &add_c),
+            [("convolution.presets.c".to_string(), ApplyTier::None)]
+        );
+        assert_eq!(
+            conv_tiers(&add_c, &base),
+            [("convolution.presets.c".to_string(), ApplyTier::None)]
+        );
+        // The selected preset rebuilds.
+        let edit_a = with(&CONV.replace("a.wav", "a2.wav"));
+        assert_eq!(
+            conv_tiers(&base, &edit_a),
+            [("convolution.presets.a".to_string(), ApplyTier::Rebuild)]
+        );
+        // A preset the same change selects rebuilds, and so does the one it deselects.
+        let switch = with(
+            &CONV
+                .replace("preset = \"a\"", "preset = \"b\"")
+                .replace("b.wav", "b2.wav"),
+        );
+        assert_eq!(
+            conv_tiers(&base, &switch),
+            [("convolution.presets.b".to_string(), ApplyTier::Rebuild)]
+        );
+        let switch_edit_a = with(
+            &CONV
+                .replace("preset = \"a\"", "preset = \"b\"")
+                .replace("a.wav", "a2.wav"),
+        );
+        assert_eq!(
+            conv_tiers(&base, &switch_edit_a),
+            [("convolution.presets.a".to_string(), ApplyTier::Rebuild)]
+        );
+        // Disabled: editing the selected preset runs nothing.
+        let off = with(&CONV.replace("preset = \"a\"", "enabled = false\npreset = \"a\""));
+        let off_edit = with(
+            &CONV
+                .replace("preset = \"a\"", "enabled = false\npreset = \"a\"")
+                .replace("a.wav", "a2.wav"),
+        );
+        assert_eq!(
+            conv_tiers(&off, &off_edit),
+            [("convolution.presets.a".to_string(), ApplyTier::None)]
+        );
+        assert!(Settings::apply_tiers().contains(&("convolution.presets", ApplyTier::Rebuild)));
     }
 }

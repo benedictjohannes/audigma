@@ -1,0 +1,54 @@
+# Configurator metadata for the [convolution] section. Shape: see `Field` in src/meta/mod.rs.
+# `key` is relative to the section; the file name gives the section.
+
+[section]
+title = "Convolution"
+summary = "Per-channel FIR filters from impulse-response files, such as a room correction."
+description = """
+Named presets that each point at impulse-response (IR) files, and a `preset` key that picks which one runs. The filter runs once per channel at the rate the upsampling cascade starts from (the source rate for most PCM, the decimated rate for DSD and high-rate PCM), after the equalizer, with an automatic preamp that keeps it from adding gain at any frequency.
+
+A preset names its files in one of two ways. `file` is a mono file used for every channel, or a file with one channel per input channel in `input.channel_positions` order. `channels` maps channel positions to files, for example `FL = "ir/left.wav"`; a position the map leaves out passes through unfiltered, at the same delay as the filtered ones.
+
+All files of a preset need the same sample rate. Each file may be at most 2 seconds long at its own rate. The filter adds a delay of one processing block (512 to 4096 samples, by rate) plus a small lead from resampling the IR to the running rate. `audigma status` and `audigma config explain` report the latency, including this delay; the latency is not yet reported to PipeWire.
+
+A relative file path resolves against the directory of the config file. The files are read when the configuration is loaded or applied, not on every change of the source rate.
+
+Every change here takes effect by rebuilding the pipeline at the current input rate, as a rate switch does.
+"""
+
+[[field]]
+key = "enabled"
+apply = "rebuild"
+summary = "Run the selected preset."
+description = """
+Turning it off bypasses convolution without changing the preset or the presets, so turning it back on restores the same sound.
+
+With convolution off, or with no preset selected, there is no convolution stage and the output is bit-identical to a configuration without this section.
+"""
+default = true
+
+[[field]]
+key = "preset"
+apply = "rebuild"
+summary = "Name of the selected preset."
+description = """
+The name of one of the presets defined in this section, or `off`. A missing key also means off.
+"""
+default_text = "off"
+
+[[field]]
+key = "presets"
+apply = "rebuild"
+summary = "Named convolution presets."
+description = """
+Each preset is a table `[convolution.presets.NAME]` with an optional one-line `description` and exactly one of `file` and `channels`. Names use letters, digits, `_` and `-` (at most 32 characters); `off` is reserved.
+
+`file` is a path to a mono file (used for every channel) or to a file with exactly one channel per input channel, in `input.channel_positions` order. `channels` is a table from channel position to file, for example `channels = { FL = "ir/left.wav", FR = "ir/right.wav" }`; every key must be one of `input.channel_positions`, and at least one is required.
+
+`sha256` is an optional integrity pin: 64 hexadecimal digits of the file's SHA-256, checked every time the file is loaded. With `file` it sits in the preset; with `channels` write the entry as `FL = { file = "ir/left.wav", sha256 = "…" }`.
+
+Editing, adding or removing a preset that is not the running one (not selected, or convolution disabled) changes nothing that runs and takes no action; a change to the running preset rebuilds the pipeline.
+
+Supported file formats are those the decoder reads (WAV and FLAC). An IR must be finite and non-empty.
+"""
+default_text = "no presets"

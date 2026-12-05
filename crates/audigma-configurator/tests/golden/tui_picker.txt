@@ -1,7 +1,7 @@
  audigma configure  new file · use case: not set · mode: all
 ┌ Settings ──────────────────────────┐┌ Help ──────────────────────────────────┐
-│▾ Gain                              ││Filter phase response.                  │
-│ preamp_db           0.0            ││                                        │
+│ enabled             false          ││Filter phase response.                  │
+│ reference_volume    (auto)         ││                                        │
 ┌ phase ───────────────────────────────────────────────────────────────────────┐
 │Filter phase response.                                                        │
 │                                                                              │

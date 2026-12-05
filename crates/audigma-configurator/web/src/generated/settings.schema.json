@@ -2,6 +2,16 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
+    "convolution": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ConvolutionConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "crossfeed": {
       "anyOf": [
         {
@@ -132,6 +142,73 @@
         19000,
         20000
       ]
+    },
+    "ConvolutionChannel": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/PinnedFile"
+        }
+      ]
+    },
+    "ConvolutionConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "preset": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "presets": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ConvolutionPreset"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ConvolutionPreset": {
+      "type": "object",
+      "properties": {
+        "channels": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/ConvolutionChannel"
+          }
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "CoreSelection": {
       "type": "string",
@@ -791,6 +868,24 @@
       "enum": [
         "single-pass",
         "two-pass"
+      ]
+    },
+    "PinnedFile": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file"
       ]
     },
     "QuantumFrames": {

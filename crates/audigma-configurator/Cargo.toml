@@ -13,7 +13,7 @@ tui = ["dep:ratatui"]
 
 [dependencies]
 ratatui = { workspace = true, optional = true }
-audigma-settings = { path = "../audigma-settings", features = ["meta", "schema"] }
+audigma-settings = { path = "../audigma-settings", features = ["meta", "schema", "ir-files"] }
 audigma-dsp = { path = "../audigma-dsp" }
 audigma-engine = { path = "../audigma-engine" }
 audigma-format = { path = "../audigma-format" }

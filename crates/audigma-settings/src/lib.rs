@@ -11,12 +11,22 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod apply;
+mod convolution;
 mod eq;
 #[cfg(feature = "meta")]
 pub mod meta;
 mod name;
 
 pub use apply::{ApplyTier, Change};
+pub use convolution::{
+    CONVOLUTION_PRESET_OFF, ConvolutionChannel, ConvolutionConfig, ConvolutionPreset, PinnedFile,
+    format_sha256, parse_sha256,
+};
+#[cfg(feature = "ir-files")]
+pub use convolution::{
+    ConvolutionLoadError, ConvolutionLoadErrorKind, IrFile, IrSource, LoadedIr, load_convolution,
+    load_convolution_bytes, max_ir_file_bytes,
+};
 pub use eq::{EQ_SLOT_OFF, EqConfig, EqExplain, EqFilterConfig, EqPreset};
 pub use name::is_valid_instance_name;
 
@@ -1405,6 +1415,7 @@ pub struct Settings {
     pub loudness: Option<LoudnessConfig>,
     pub crossfeed: Option<CrossfeedConfig>,
     pub eq: Option<EqConfig>,
+    pub convolution: Option<ConvolutionConfig>,
     pub resampler: Option<ResamplerConfig>,
     pub offline: Option<OfflineConfig>,
     pub logging: Option<LoggingConfig>,
@@ -1510,6 +1521,7 @@ impl Settings {
                 loudness: None,
                 crossfeed: None,
                 eq: None,
+                convolution: Some(ConvolutionConfig::off()),
                 runtime: None,
             },
             OutputContainer::Wav => Self {
@@ -1574,6 +1586,7 @@ impl Settings {
                 loudness: None,
                 crossfeed: None,
                 eq: None,
+                convolution: Some(ConvolutionConfig::off()),
                 runtime: None,
             },
             OutputContainer::Flac => Self {
@@ -1638,6 +1651,7 @@ impl Settings {
                 loudness: None,
                 crossfeed: None,
                 eq: None,
+                convolution: Some(ConvolutionConfig::off()),
                 runtime: None,
             },
             OutputContainer::Raw => Self {
@@ -1698,6 +1712,7 @@ impl Settings {
                 loudness: None,
                 crossfeed: None,
                 eq: None,
+                convolution: Some(ConvolutionConfig::off()),
                 runtime: None,
             },
         }
@@ -1807,6 +1822,17 @@ impl Settings {
                 .unwrap_or_default()
                 .resolved_channel_positions();
             eq.validate(&positions)?;
+        }
+
+        // [convolution] presets and the selection, whether or not it is enabled; the files are
+        // checked by `load_convolution`, which needs the config file's directory.
+        if let Some(convolution) = &self.convolution {
+            let positions = self
+                .input
+                .clone()
+                .unwrap_or_default()
+                .resolved_channel_positions();
+            convolution.validate(&positions)?;
         }
 
         // Validate [gain] ranges against the representable volume span.
