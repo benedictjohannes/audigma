@@ -28,6 +28,10 @@ FAMILIES = {
         "Parametric EQ",
         "Parametric EQ sections as realised (`CompiledEq`, impulse through the processing path) against the analog prototype at the six cascade input rates; method check; auto-preamp; the production DSD chain's quality anchors with a boosting preset.",
     ),
+    "convolution": (
+        "Convolution",
+        "Per-channel FIR convolution (`audigma_dsp::convolution`): Convolver output against the delayed taps, IR resampling (magnitude, group delay, DC gain) against the source IR, auto-preamp on a dense grid.",
+    ),
 }
 
 # Specification citations per family; the default is Design.md alone. Links are relative to docs/measurements/.

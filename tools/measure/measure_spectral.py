@@ -26,6 +26,8 @@ Writes one report per measurement family to docs/measurements/ plus an index (RE
 - equalizer.md: the parametric EQ's realised sections (CompiledEq, impulse through the processing path) against the scipy analog
   prototype at the six cascade input rates, the method check against the library's |H|, the auto-preamp, and the quality
   anchors (Design.md §8.6) of the production DSD chain with a boosting preset at its auto-preamp (harness mode dsd-chain).
+- convolution.md: per-channel FIR convolution (Convolver, IR resampling, DC gain, auto-preamp) through the harness mode
+  convolution-impulse, against time-domain and DTFT references.
 Usage:
     uv run tools/measure/measure_spectral.py                       # all spectral families + index
     uv run tools/measure/measure_spectral.py --only resampler      # one family; the index is not updated
@@ -45,6 +47,7 @@ from spectral import (  # noqa: E402
     cascade,
     cascade_filters,
     compliance,
+    convolution,
     direct,
     eq_anchors,
     oracle,
@@ -60,7 +63,16 @@ from spectral import (  # noqa: E402
 from spectral.common import TMP_DIR, ensure_harness_binary  # noqa: E402
 from spectral.environment import get_system_environment  # noqa: E402
 
-SPECTRAL_FAMILIES = ["modulator", "cascade", "resampler", "signal", "presets", "remodulation", "equalizer"]
+SPECTRAL_FAMILIES = [
+    "modulator",
+    "cascade",
+    "resampler",
+    "signal",
+    "presets",
+    "remodulation",
+    "equalizer",
+    "convolution",
+]
 
 
 def main():
@@ -192,6 +204,13 @@ def main():
         headlines["equalizer"] = (
             f"{eq_anchors.headline(a_sec.failures)}; {parametric_eq.headline(eq, failures['equalizer'])}"
         )
+
+    if "convolution" in families or full:
+        conv = convolution.run(harness_bin)
+        conv_sec = convolution.render(conv)
+        report.write_family("convolution", [conv_sec])
+        failures["convolution"] = conv_sec.failures
+        headlines["convolution"] = convolution.headline(conv, conv_sec.failures)
 
     # Benchmark orchestration moved to tools/benchmark/benchmark.py
     if full:

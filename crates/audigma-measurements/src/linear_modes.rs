@@ -15,11 +15,16 @@
 //! - `eq-impulse`: unit impulse through `CompiledEq::process` (per channel, in blocks) for `--filters`
 //!   (+ `--overlay`) at `--rate-hz`; the JSON adds the chain's preamp, peak and its own `|H|` at
 //!   log-spaced FFT bins (method check).
+//! - `convolution-impulse`: a deterministic test IR (`--ir-kind minimum|linear|boost`) built at `--in-hz`,
+//!   resampled to `--out-hz` (`resample_ir`), compiled (`Auto` and `Fixed(0)`) and a unit impulse run through
+//!   `Convolver::process` in alternating 37- and 256-sample calls. The bin holds, in order: the source IR, the
+//!   resampled IR, the `Auto` output, the `Fixed(0)` output.
 
 use std::f64::consts::PI;
 use std::fs::File;
 use std::io::Write;
 
+use audigma_dsp::convolution::{CompiledConvolution, Convolver, resample_ir};
 use audigma_dsp::{
     Apodization, CompiledEq, EQ_MAX_SECTIONS_PER_CHANNEL, EqFilter, EqFilterType, FilterPhase,
     HalfBandCascade, PcmRateHz, PolyphaseResampler, PreampMode, SvfState,
@@ -32,6 +37,7 @@ pub const MODES: &[&str] = &[
     "src-tone",
     "src-tables",
     "eq-impulse",
+    "convolution-impulse",
 ];
 
 const TILE_BASEBAND: usize = 64;
@@ -73,6 +79,7 @@ struct Args {
     eq_preamp: PreampMode,
     /// `None` = auto.
     eq_frames: Option<usize>,
+    ir_kind: String,
 }
 
 fn parse(args: &[String]) -> Args {
@@ -97,6 +104,7 @@ fn parse(args: &[String]) -> Args {
         eq_positions: vec!["FL".to_string()],
         eq_preamp: PreampMode::Auto,
         eq_frames: None,
+        ir_kind: "minimum".to_string(),
     };
     let mut i = 1;
     while i < args.len() {
@@ -154,6 +162,7 @@ fn parse(args: &[String]) -> Args {
                     n => Some(n.parse().expect("Invalid frames")),
                 }
             }
+            "--ir-kind" => a.ir_kind = val,
             other => panic!("Unknown argument: {other}"),
         }
         i += 1;
@@ -177,6 +186,7 @@ pub fn dispatch(args: &[String]) -> bool {
         "src-tone" => src_tone(&a),
         "src-tables" => src_tables(&a),
         "eq-impulse" => eq_impulse(&a),
+        "convolution-impulse" => convolution_impulse(&a),
         _ => unreachable!(),
     }
     true
@@ -527,6 +537,136 @@ fn eq_impulse(a: &Args) {
                 .collect::<Vec<_>>()
                 .join(","),
             check_mag.join(",")
+        ),
+    );
+}
+
+/// `convolution-impulse`: seconds of source IR (the linear kind is symmetric about 20 ms).
+const CONV_IR_SECONDS: f64 = 0.25;
+const CONV_LINEAR_CENTRE_SECONDS: f64 = 0.02;
+/// `convolution-impulse`: call sizes the impulse is fed in, alternating (uneven, one below and one above a block).
+const CONV_CALLS: [usize; 2] = [37, 256];
+/// Output recorded after the resampled IR's last tap plus the block delay.
+const CONV_TAIL: usize = 1024;
+
+/// Damped resonances `(f_hz, tau_s, peak gain)`: tap `n` is `2 g / (tau fs) exp(-n / (tau fs)) cos(2 pi f n / fs +
+/// phi)`, whose magnitude peaks at about `g` independent of the rate, with energy at tap 0.
+const CONV_RESONANCES: [(f64, f64, f64, f64); 5] = [
+    (80.0, 0.040, 0.25, 0.3),
+    (450.0, 0.015, 0.30, -0.8),
+    (1_800.0, 0.006, 0.25, 1.2),
+    (6_000.0, 0.002, 0.20, 0.5),
+    (14_000.0, 0.0007, 0.15, -1.0),
+];
+
+/// The deterministic test IRs at `fs`:
+/// - `minimum`: `0.3 delta` plus the damped resonances; cut-only, energy at tap 0.
+/// - `linear`: symmetric about `CONV_LINEAR_CENTRE_SECONDS`, a Hann-windowed 16 kHz low-pass plus a Gaussian-windowed
+///   1 kHz bump, scaled by 0.5; cut-only.
+/// - `boost`: `delta` plus the resonances at 3.3 times the gain, a peak of about +5.5 dB.
+fn convolution_test_ir(kind: &str, fs: f64) -> Vec<f64> {
+    let resonances = |h: &mut [f64], gain: f64| {
+        for &(f, tau, g, phi) in &CONV_RESONANCES {
+            let t = tau * fs;
+            for (n, v) in h.iter_mut().enumerate() {
+                let n = n as f64;
+                *v += gain * 2.0 * g / t * (-n / t).exp() * (2.0 * PI * f * n / fs + phi).cos();
+            }
+        }
+    };
+    let sinc = |x: f64| {
+        if x == 0.0 {
+            1.0
+        } else {
+            (PI * x).sin() / (PI * x)
+        }
+    };
+    match kind {
+        "minimum" => {
+            let mut h = vec![0.0; (CONV_IR_SECONDS * fs) as usize];
+            h[0] = 0.3;
+            resonances(&mut h, 1.0);
+            h
+        }
+        "boost" => {
+            let mut h = vec![0.0; (CONV_IR_SECONDS * fs) as usize];
+            h[0] = 1.0;
+            resonances(&mut h, 3.3);
+            h
+        }
+        "linear" => {
+            let c = (CONV_LINEAR_CENTRE_SECONDS * fs).round() as i64;
+            let sigma = 0.002 * fs;
+            (-c..=c)
+                .map(|m| {
+                    let m = m as f64;
+                    let hann = 0.5 + 0.5 * (PI * m / (c as f64 + 1.0)).cos();
+                    let lowpass = 2.0 * 16_000.0 / fs * sinc(2.0 * 16_000.0 * m / fs);
+                    // Peak gain 0.3 at 1 kHz: a Gaussian of width sigma has the spectrum peak `sigma sqrt(2 pi) / 2`.
+                    let bump = 2.0 * 0.3 / (sigma * (2.0 * PI).sqrt())
+                        * (2.0 * PI * 1_000.0 * m / fs).cos()
+                        * (-0.5 * (m / sigma) * (m / sigma)).exp();
+                    0.5 * (hann * lowpass + bump)
+                })
+                .collect()
+        }
+        other => panic!("Unknown ir-kind: {other}"),
+    }
+}
+
+fn convolution_impulse(a: &Args) {
+    let source = convolution_test_ir(&a.ir_kind, f64::from(a.in_hz));
+    let resampled = resample_ir(&[source.as_slice()], a.in_hz, a.out_hz)
+        .unwrap_or_else(|e| panic!("resample_ir failed: {e}"));
+    let taps = &resampled.channels[0];
+    let compile = |mode| {
+        CompiledConvolution::compile(a.out_hz, &resampled.channels, resampled.lead_samples, mode)
+            .unwrap_or_else(|e| panic!("compile failed: {e}"))
+    };
+    let auto = compile(PreampMode::Auto);
+    let fixed = compile(PreampMode::Fixed(0.0));
+    let block = auto.filters[0].block_size();
+    let total = taps.len() + block + CONV_TAIL;
+
+    let run = |compiled: &CompiledConvolution| {
+        let mut convolver = Convolver::new(compiled.filters[0].clone());
+        let mut input = vec![0.0; total];
+        input[0] = 1.0;
+        let mut out = vec![0.0; total];
+        let (mut pos, mut call) = (0, 0);
+        while pos < total {
+            let n = CONV_CALLS[call % CONV_CALLS.len()].min(total - pos);
+            convolver.process(&input[pos..pos + n], &mut out[pos..pos + n]);
+            pos += n;
+            call += 1;
+        }
+        out
+    };
+    let out_auto = run(&auto);
+    let out_fixed = run(&fixed);
+
+    let mut all = Vec::with_capacity(source.len() + taps.len() + 2 * total);
+    for part in [&source, taps, &out_auto, &out_fixed] {
+        all.extend_from_slice(part);
+    }
+    write_f64(&a.out_bin, &all);
+    write_json(
+        &a.out_json,
+        &format!(
+            r#"{{"mode":"convolution-impulse","ir_kind":"{}","in_hz":{},"out_hz":{},"source_len":{},"resampled_len":{},"total":{},"block":{},"lead_samples":{},"latency_samples":{},"peak_gain_db":{},"preamp_db":{},"fixed_peak_gain_db":{},"fixed_preamp_db":{}}}"#,
+            a.ir_kind,
+            a.in_hz,
+            a.out_hz,
+            source.len(),
+            taps.len(),
+            total,
+            block,
+            resampled.lead_samples,
+            auto.latency_samples(),
+            auto.peak_gain_db,
+            auto.preamp_db,
+            fixed.peak_gain_db,
+            fixed.preamp_db
         ),
     );
 }
