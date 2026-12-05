@@ -16,6 +16,7 @@ use audigma_settings::{OutputBackend, OutputContainer, OutputTransport, Settings
 use clap::Args;
 use serde_json::json;
 
+use super::convolution::{ConvolutionArgs, attach_offline, latency_line, load_offline};
 use super::crossfeed::{CrossfeedArgs, CrossfeedReport};
 use super::eq::{EqArgs, eq_lines, validate_offline};
 use crate::error::CliError;
@@ -55,6 +56,9 @@ pub struct PlayArgs {
 
     #[command(flatten)]
     pub crossfeed: CrossfeedArgs,
+
+    #[command(flatten)]
+    pub convolution: ConvolutionArgs,
 }
 
 pub fn run_play(args: PlayArgs) -> Result<(), CliError> {
@@ -123,8 +127,11 @@ pub fn run_play(args: PlayArgs) -> Result<(), CliError> {
     }
     args.eq.apply(&mut settings);
     args.crossfeed.apply(&mut settings);
+    args.convolution.apply(&mut settings);
     // Before the input file or the device is opened.
     validate_offline(&settings)?;
+    // The IR files are read before the input file or the device is opened.
+    let active = load_offline(&settings, args.config.as_deref())?;
 
     // 3. Open AudioInput
     let (input, input_rate): (Box<dyn AudioInput>, PcmRateHz) = if args.input == "-" {
@@ -188,6 +195,15 @@ pub fn run_play(args: PlayArgs) -> Result<(), CliError> {
         }
         None => pipeline,
     };
+    // Compiled for the one rate this playback runs at; the stage's delay is part of the latency.
+    let (pipeline, convolution) = attach_offline(pipeline, active.as_ref())?;
+    if let Some(convolution) = &convolution {
+        stage_lines.extend(convolution.lines());
+        let latency = pipeline
+            .processor()
+            .latency(input.dsd_decode_config().is_some())?;
+        stage_lines.push(latency_line(&latency));
+    }
     // Static for the whole playback: the user volume is `-v`, 0 dB without it.
     let loudness = super::loudness::engine_settings(&settings);
     let pipeline = if loudness.enabled {

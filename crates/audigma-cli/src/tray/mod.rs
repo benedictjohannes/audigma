@@ -83,6 +83,11 @@ pub(crate) fn perform(ctx: &TrayContext, action: TrayAction) {
             .set_crossfeed(*enabled, *variant)
             .map(|_| ())
             .map_err(|e| e.to_string()),
+        TrayAction::SetConvolution { preset } => ctx
+            .config
+            .set_convolution(preset.clone())
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
         TrayAction::ReloadConfig => ctx
             .config
             .apply(crate::live_config::ApplySource::File, false)

@@ -11,6 +11,9 @@ use audigma_settings::{OutputContainer, Settings};
 use clap::Args;
 use serde_json::json;
 
+use super::convolution::{
+    ConvolutionArgs, ConvolutionReport, attach_offline, latency_json, latency_line, load_offline,
+};
 use super::crossfeed::{CrossfeedArgs, CrossfeedReport, report_json};
 use super::eq::{EqArgs, eq_json, eq_lines, validate_offline};
 use crate::error::CliError;
@@ -38,6 +41,9 @@ pub struct ConvertArgs {
 
     #[command(flatten)]
     pub crossfeed: CrossfeedArgs,
+
+    #[command(flatten)]
+    pub convolution: ConvolutionArgs,
 }
 
 pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
@@ -61,6 +67,7 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
     };
     args.eq.apply(&mut settings);
     args.crossfeed.apply(&mut settings);
+    args.convolution.apply(&mut settings);
     if let Some(target) = settings.target.as_ref() {
         container.check_target(target)?;
     }
@@ -91,6 +98,8 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
 
     // Before any input or output file is opened or created.
     validate_offline(&settings)?;
+    // The IR files are read before any input or output file is opened.
+    let active = load_offline(&settings, args.config.as_deref())?;
 
     // 2. Open AudioInput
     let mut input: Box<dyn AudioInput> = if args.input == "-" {
@@ -154,6 +163,12 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
         Some(params) => pipeline.with_crossfeed(params)?,
         None => pipeline,
     };
+    // The filters are compiled for the one rate this conversion runs at; the conversion trims
+    // the stage's delay like the cascade's, so the latency below is what the output is aligned by.
+    let (pipeline, convolution) = attach_offline(pipeline, active.as_ref())?;
+    let latency = pipeline
+        .processor()
+        .latency(input.dsd_decode_config().is_some())?;
     let eq = pipeline.eq_explain();
     let crossfeed = CrossfeedReport::new(
         crossfeed_config.as_ref(),
@@ -178,6 +193,8 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
             "eq": eq.as_ref().map(eq_json),
             "loudness": super::loudness::convert_json(loudness_enabled),
             "crossfeed": report_json(crossfeed.as_ref()),
+            "convolution": convolution.as_ref().map(ConvolutionReport::json),
+            "latency": latency_json(&latency),
         });
         eprintln!("{}", serde_json::to_string_pretty(&json_val).unwrap());
     } else {
@@ -198,6 +215,12 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
         }
         if let Some(crossfeed) = &crossfeed {
             eprintln!("  {}", crossfeed.line());
+        }
+        if let Some(convolution) = &convolution {
+            for line in convolution.lines() {
+                eprintln!("  {line}");
+            }
+            eprintln!("  {}", latency_line(&latency));
         }
         if loudness_enabled {
             eprintln!("  {}", super::loudness::CONVERT_NOT_APPLIED);

@@ -45,7 +45,8 @@ fn fixture(tag: &str) -> Fixture {
         control.clone(),
         BASE.to_string(),
         Settings::from_toml_str(BASE).unwrap(),
-    );
+    )
+    .unwrap();
     let server =
         ControlServer::start(inst.clone(), lock, control.clone(), Arc::clone(&config)).unwrap();
 

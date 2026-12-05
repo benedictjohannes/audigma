@@ -40,6 +40,10 @@ pub enum TrayAction {
         enabled: bool,
         variant: Option<CrossfeedVariant>,
     },
+    /// Select the convolution preset (`None`: off); applied live, not saved.
+    SetConvolution {
+        preset: Option<String>,
+    },
 }
 
 /// One entry of the neutral tray menu.
@@ -206,6 +210,74 @@ impl LoudnessMenu {
         MenuEntry::SubMenu {
             label,
             entries,
+            enabled,
+        }
+    }
+}
+
+/// The convolution presets and selection the tray offers, read from the running configuration
+/// when the menu opens.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConvolutionMenu {
+    pub enabled: bool,
+    /// `(name, label)` in name order; the label is the description when set, else the name.
+    pub presets: Vec<(String, String)>,
+    /// The selected preset; `None` is off.
+    pub selected: Option<String>,
+}
+
+impl ConvolutionMenu {
+    pub fn from_settings(settings: &Settings) -> Self {
+        let convolution = settings.convolution_config();
+        Self {
+            enabled: convolution.enabled(),
+            presets: convolution
+                .presets
+                .iter()
+                .map(|(name, preset)| {
+                    let label = preset.description.as_deref().unwrap_or(name);
+                    (name.clone(), label.to_string())
+                })
+                .collect(),
+            selected: convolution.selected_name().map(str::to_string),
+        }
+    }
+
+    /// Records a choice made in the menu before the daemon applied it, so the radio shows it at once.
+    pub fn select(&mut self, preset: Option<String>) {
+        self.selected = preset;
+    }
+
+    /// The *Convolution* submenu: one radio of *Off* and every preset, its label showing the
+    /// selection.
+    fn submenu(&self, enabled: bool) -> MenuEntry {
+        let choice = |preset: Option<String>| TrayAction::SetConvolution { preset };
+        let mut options = vec![RadioOption {
+            label: "Off".into(),
+            action: choice(None),
+        }];
+        options.extend(self.presets.iter().map(|(name, label)| RadioOption {
+            label: label.clone(),
+            action: choice(Some(name.clone())),
+        }));
+        // A name that is not a listed preset cannot happen after validation: show `Off`.
+        let index = self
+            .selected
+            .as_deref()
+            .and_then(|name| self.presets.iter().position(|(n, _)| n == name));
+        let selected = index.map_or(0, |i| i + 1);
+        let current = index.map_or("Off", |i| self.presets[i].1.as_str());
+        let mut label = format!("Convolution: {current}");
+        if !self.enabled {
+            label.push_str(" (disabled)");
+        }
+        MenuEntry::SubMenu {
+            label,
+            entries: vec![MenuEntry::Radio {
+                options,
+                selected,
+                enabled,
+            }],
             enabled,
         }
     }
@@ -420,7 +492,7 @@ impl TrayModel {
 
     /// Menu: status line, Mute or Unmute, Pause or Resume (by state), Stop, then (when `eq` has
     /// presets) the *EQ* and *EQ overlay* submenus, then the *Loudness* and *Crossfeed* submenus,
-    /// then *Configure (Web)*
+    /// then (when `convolution` has presets) the *Convolution* submenu, then *Configure (Web)*
     /// and, while the running configuration is unsaved, *Save configuration*. When the config
     /// file changed on disk (`file_changed`, checked when the menu opens) a save would be
     /// refused, so the user chooses between overwriting the file and loading it instead.
@@ -430,6 +502,7 @@ impl TrayModel {
         eq: &EqMenu,
         loudness: &LoudnessMenu,
         crossfeed: &CrossfeedMenu,
+        convolution: &ConvolutionMenu,
     ) -> Vec<MenuEntry> {
         let stopped = self.state == DaemonState::Stopped;
         let mute = if self.muted {
@@ -477,6 +550,9 @@ impl TrayModel {
         }
         entries.push(loudness.submenu(!stopped));
         entries.push(crossfeed.submenu(!stopped));
+        if !convolution.presets.is_empty() {
+            entries.push(convolution.submenu(!stopped));
+        }
         // The web page is the live editor's only graphical frontend; a build without it
         // has nothing to open.
         if cfg!(feature = "web") {
@@ -628,7 +704,7 @@ mod tests {
     #[test]
     fn menu_offers_pause_while_running_and_resume_while_paused() {
         let m = running();
-        let menu = m.menu(false, &EqMenu::default(), &off(), &cf_off());
+        let menu = m.menu(false, &EqMenu::default(), &off(), &cf_off(), &cv_none());
         assert_eq!(menu[0], MenuEntry::Status(m.status_line()));
         assert_eq!(menu[1], MenuEntry::Separator);
         assert_eq!(
@@ -659,7 +735,7 @@ mod tests {
         let mut p = running();
         p.state = DaemonState::Paused;
         assert_eq!(
-            p.menu(false, &EqMenu::default(), &off(), &cf_off())[3],
+            p.menu(false, &EqMenu::default(), &off(), &cf_off(), &cv_none())[3],
             MenuEntry::Action {
                 label: "Resume".into(),
                 action: TrayAction::Resume,
@@ -678,7 +754,7 @@ mod tests {
         };
         let m = running();
         assert_eq!(
-            m.menu(false, &EqMenu::default(), &off(), &cf_off())[8..],
+            m.menu(false, &EqMenu::default(), &off(), &cf_off(), &cv_none())[8..],
             [MenuEntry::Separator, configure.clone()]
         );
 
@@ -689,7 +765,7 @@ mod tests {
             "k17: Running - 96 kHz -> DSD256 - -12 dB (85%) - unsaved"
         );
         assert_eq!(
-            u.menu(false, &EqMenu::default(), &off(), &cf_off())[8..],
+            u.menu(false, &EqMenu::default(), &off(), &cf_off(), &cv_none())[8..],
             [
                 MenuEntry::Separator,
                 configure,
@@ -707,7 +783,7 @@ mod tests {
     fn changed_file_replaces_save_with_overwrite_or_load() {
         let mut m = running();
         m.unsaved = true;
-        let labels: Vec<_> = m.menu(true, &EqMenu::default(), &off(), &cf_off())[8..]
+        let labels: Vec<_> = m.menu(true, &EqMenu::default(), &off(), &cf_off(), &cv_none())[8..]
             .iter()
             .filter_map(|e| match e {
                 MenuEntry::Action { action, .. } => Some(action.clone()),
@@ -729,7 +805,7 @@ mod tests {
         let mut m = running();
         m.muted = true;
         assert_eq!(
-            m.menu(false, &EqMenu::default(), &off(), &cf_off())[2],
+            m.menu(false, &EqMenu::default(), &off(), &cf_off(), &cv_none())[2],
             MenuEntry::Action {
                 label: "Unmute".into(),
                 action: TrayAction::Unmute,
@@ -742,7 +818,7 @@ mod tests {
     fn stopped_disables_actions() {
         let mut m = running();
         m.state = DaemonState::Stopped;
-        for e in m.menu(false, &EqMenu::default(), &off(), &cf_off()) {
+        for e in m.menu(false, &EqMenu::default(), &off(), &cf_off(), &cv_none()) {
             if let MenuEntry::Action { enabled, .. } = e {
                 assert!(!enabled);
             }
@@ -770,6 +846,10 @@ mod tests {
             enabled: false,
             variant: CrossfeedVariant::Bauer,
         }
+    }
+
+    fn cv_none() -> ConvolutionMenu {
+        ConvolutionMenu::default()
     }
 
     /// `(label, entries, enabled)` of the *Crossfeed* submenu.
@@ -803,7 +883,7 @@ mod tests {
             ),
             other => panic!("{other:?}"),
         };
-        let menu = running().menu(false, &EqMenu::default(), &off(), &cf_off());
+        let menu = running().menu(false, &EqMenu::default(), &off(), &cf_off(), &cv_none());
         assert_eq!(crossfeed_submenu(&menu).0, "Crossfeed (off)");
         let (options, selected) = radio(&menu);
         assert_eq!(selected, 0);
@@ -829,7 +909,7 @@ mod tests {
                 enabled: true,
                 variant,
             };
-            let menu = running().menu(false, &EqMenu::default(), &off(), &on);
+            let menu = running().menu(false, &EqMenu::default(), &off(), &on, &cv_none());
             assert_eq!(crossfeed_submenu(&menu).0, label);
             assert_eq!(radio(&menu).1, index);
         }
@@ -838,7 +918,7 @@ mod tests {
             enabled: false,
             variant: CrossfeedVariant::Meier,
         };
-        let menu = running().menu(false, &EqMenu::default(), &off(), &off_meier);
+        let menu = running().menu(false, &EqMenu::default(), &off(), &off_meier, &cv_none());
         assert_eq!(crossfeed_submenu(&menu).0, "Crossfeed (off)");
         assert_eq!(radio(&menu).1, 0);
     }
@@ -847,7 +927,7 @@ mod tests {
     fn stopped_disables_the_crossfeed_submenu() {
         let mut m = running();
         m.state = DaemonState::Stopped;
-        let menu = m.menu(false, &EqMenu::default(), &off(), &cf_off());
+        let menu = m.menu(false, &EqMenu::default(), &off(), &cf_off(), &cv_none());
         let (_, entries, enabled) = crossfeed_submenu(&menu);
         assert!(!enabled);
         assert!(matches!(
@@ -917,7 +997,7 @@ variant = "meier"
 
     #[test]
     fn loudness_submenu_is_offered_without_eq_presets() {
-        let menu = running().menu(false, &EqMenu::default(), &off(), &cf_off());
+        let menu = running().menu(false, &EqMenu::default(), &off(), &cf_off(), &cv_none());
         assert!(eq_submenus(&menu).is_empty());
         assert_eq!(menu[5], MenuEntry::Separator);
         let (label, entries, enabled) = loudness_submenu(&menu);
@@ -937,6 +1017,7 @@ variant = "meier"
             &eq_menu(),
             &on(VolumeLevel::Percent(70.0)),
             &cf_off(),
+            &cv_none(),
         );
         let (label, entries, _) = loudness_submenu(&menu);
         assert_eq!(label, "Loudness (on, ref 70%)");
@@ -952,7 +1033,13 @@ variant = "meier"
             ]
         );
 
-        let menu = m.menu(false, &eq_menu(), &on(VolumeLevel::Db(-18.0)), &cf_off());
+        let menu = m.menu(
+            false,
+            &eq_menu(),
+            &on(VolumeLevel::Db(-18.0)),
+            &cf_off(),
+            &cv_none(),
+        );
         assert_eq!(loudness_submenu(&menu).0, "Loudness (on, ref -18 dB)");
     }
 
@@ -965,6 +1052,7 @@ variant = "meier"
             &EqMenu::default(),
             &on(VolumeLevel::Db(-18.0)),
             &cf_off(),
+            &cv_none(),
         );
         let (_, entries, enabled) = loudness_submenu(&menu);
         assert!(!enabled);
@@ -1028,18 +1116,21 @@ reference_volume = -18
     #[test]
     fn no_presets_means_no_eq_submenus() {
         let m = running();
-        let menu = m.menu(false, &EqMenu::default(), &off(), &cf_off());
+        let menu = m.menu(false, &EqMenu::default(), &off(), &cf_off(), &cv_none());
         assert!(eq_submenus(&menu).is_empty());
         let with_selection = EqMenu {
             primary: Some("a".into()),
             ..EqMenu::default()
         };
-        assert_eq!(m.menu(false, &with_selection, &off(), &cf_off()), menu);
+        assert_eq!(
+            m.menu(false, &with_selection, &off(), &cf_off(), &cv_none()),
+            menu
+        );
     }
 
     #[test]
     fn eq_submenus_follow_the_presets_and_selection() {
-        let menu = running().menu(false, &eq_menu(), &off(), &cf_off());
+        let menu = running().menu(false, &eq_menu(), &off(), &cf_off(), &cv_none());
         assert_eq!(menu[5], MenuEntry::Separator);
         let subs = eq_submenus(&menu);
         assert_eq!(subs.len(), 2);
@@ -1076,12 +1167,12 @@ reference_volume = -18
     fn eq_labels_flag_inactive_overlay_and_disabled_eq() {
         let mut eq = eq_menu();
         eq.overlay = Some("b".into());
-        let menu = running().menu(false, &eq, &off(), &cf_off());
+        let menu = running().menu(false, &eq, &off(), &cf_off(), &cv_none());
         assert_eq!(eq_submenus(&menu)[1].0, "EQ overlay: b (inactive)");
 
         eq.overlay = None;
         eq.enabled = false;
-        let menu = running().menu(false, &eq, &off(), &cf_off());
+        let menu = running().menu(false, &eq, &off(), &cf_off(), &cv_none());
         let subs = eq_submenus(&menu);
         assert!(subs[0].0.ends_with(" (disabled)"), "{}", subs[0].0);
         assert!(subs[1].0.ends_with(" (disabled)"), "{}", subs[1].0);
@@ -1091,7 +1182,7 @@ reference_volume = -18
     fn stopped_disables_eq_submenus() {
         let mut m = running();
         m.state = DaemonState::Stopped;
-        let menu = m.menu(false, &eq_menu(), &off(), &cf_off());
+        let menu = m.menu(false, &eq_menu(), &off(), &cf_off(), &cv_none());
         let subs = eq_submenus(&menu);
         assert_eq!(subs.len(), 2);
         for (_, entries, enabled) in subs {
@@ -1136,7 +1227,7 @@ description = "Alpha"
         let mut eq = eq_menu();
         eq.select(EqSlot::Primary, Some("a".into()));
         eq.select(EqSlot::Overlay, Some("b".into()));
-        let menu = running().menu(false, &eq, &off(), &cf_off());
+        let menu = running().menu(false, &eq, &off(), &cf_off(), &cv_none());
         let subs = eq_submenus(&menu);
         assert_eq!(subs[0].0, "EQ: Alpha");
         assert_eq!(radio(subs[0].1).1, 1);
@@ -1144,8 +1235,91 @@ description = "Alpha"
         assert_eq!(subs[1].0, "EQ overlay: b");
 
         eq.select(EqSlot::Primary, None);
-        let menu = running().menu(false, &eq, &off(), &cf_off());
+        let menu = running().menu(false, &eq, &off(), &cf_off(), &cv_none());
         assert_eq!(radio(eq_submenus(&menu)[0].1).1, 0);
+    }
+
+    fn convolution_settings() -> Settings {
+        Settings::from_toml_str(
+            r#"schema_version = 1
+[target]
+format = "pcm"
+pcm_rate_hz = 96000
+
+[convolution]
+preset = "room"
+
+[convolution.presets.room]
+description = "Living room"
+file = "ir/room.wav"
+
+[convolution.presets.hp]
+file = "ir/hp.wav"
+"#,
+        )
+        .unwrap()
+    }
+
+    /// `(label, options, selected)` of the *Convolution* submenu, if the menu has one.
+    fn convolution_submenu(menu: &[MenuEntry]) -> Option<(&str, &[RadioOption], usize)> {
+        menu.iter().find_map(|e| match e {
+            MenuEntry::SubMenu { label, entries, .. } if label.starts_with("Convolution") => {
+                match &entries[0] {
+                    MenuEntry::Radio {
+                        options, selected, ..
+                    } => Some((label.as_str(), options.as_slice(), *selected)),
+                    other => panic!("{other:?}"),
+                }
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_convolution_submenu_lists_off_and_the_presets_by_description() {
+        let cv = ConvolutionMenu::from_settings(&convolution_settings());
+        assert_eq!(
+            cv.presets,
+            [
+                ("hp".to_string(), "hp".to_string()),
+                ("room".to_string(), "Living room".to_string())
+            ]
+        );
+        let menu = running().menu(false, &EqMenu::default(), &off(), &cf_off(), &cv);
+        let (label, options, selected) = convolution_submenu(&menu).expect("a submenu");
+        assert_eq!(label, "Convolution: Living room");
+        let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, ["Off", "hp", "Living room"]);
+        assert_eq!(selected, 2);
+        assert_eq!(
+            options[0].action,
+            TrayAction::SetConvolution { preset: None }
+        );
+        assert_eq!(
+            options[2].action,
+            TrayAction::SetConvolution {
+                preset: Some("room".into())
+            }
+        );
+    }
+
+    #[test]
+    fn the_convolution_submenu_is_hidden_without_presets_and_follows_a_selection() {
+        let none = running().menu(false, &EqMenu::default(), &off(), &cf_off(), &cv_none());
+        assert!(convolution_submenu(&none).is_none());
+
+        let mut cv = ConvolutionMenu::from_settings(&convolution_settings());
+        cv.select(None);
+        let menu = running().menu(false, &EqMenu::default(), &off(), &cf_off(), &cv);
+        let (label, _, selected) = convolution_submenu(&menu).unwrap();
+        assert_eq!((label, selected), ("Convolution: Off", 0));
+        cv.enabled = false;
+        cv.select(Some("hp".into()));
+        let menu = running().menu(false, &EqMenu::default(), &off(), &cf_off(), &cv);
+        assert_eq!(
+            convolution_submenu(&menu).unwrap().0,
+            "Convolution: hp (disabled)"
+        );
     }
 
     #[test]

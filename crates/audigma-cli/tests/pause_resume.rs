@@ -34,7 +34,8 @@ fn fixture(tag: &str) -> Fixture {
         control.clone(),
         text.to_string(),
         Settings::from_toml_str(text).unwrap(),
-    );
+    )
+    .unwrap();
     let server = ControlServer::start(inst.clone(), lock, control.clone(), config).unwrap();
 
     let sessions = Arc::new(AtomicUsize::new(0));

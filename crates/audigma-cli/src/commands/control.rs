@@ -79,6 +79,8 @@ pub enum SetCommands {
     /// Switch the stereo crossfeed: `on` (the configured variant), `off`, `bauer` or `meier`
     /// (switch it on with that variant); applied live, not saved to the config file
     Crossfeed { state: CrossfeedChoice },
+    /// Select the convolution preset, or `off`; applied live, not saved to the config file
+    Convolution { preset: String },
 }
 
 /// `on` / `off` argument.
@@ -202,6 +204,12 @@ fn print_telemetry(telem: &audigma_engine::DaemonTelemetry) {
     if let Some(crossfeed) = &telem.crossfeed {
         println!("  Crossfeed:           {}", crossfeed_line(crossfeed));
     }
+    if let Some(convolution) = &telem.convolution {
+        println!("  Convolution:         {}", convolution_line(convolution));
+    }
+    if let Some(latency) = &telem.latency {
+        println!("  Latency:             {}", latency_line(latency));
+    }
     println!(
         "  Frames In / Out:     {} / {}",
         telem.total_input_frames, telem.total_output_frames
@@ -272,6 +280,51 @@ fn crossfeed_line(c: &audigma_engine::CrossfeedTelemetry) -> String {
         (true, ..) => format!("on, preamp {preamp:.1} dB"),
         (false, ..) => format!("off (gliding out), preamp {preamp:.1} dB"),
     }
+}
+
+/// The `status` line of the convolution stage: the selection, and the running filter's rates,
+/// preamp and lead while a stream uses it.
+fn convolution_line(c: &audigma_engine::ConvolutionTelemetry) -> String {
+    // `+ 0.0` turns a rounded `-0.0` into `0.0`.
+    let r = |v: f64| (v * 10.0).round() / 10.0 + 0.0;
+    let label = match (&c.preset, &c.description) {
+        (Some(p), Some(d)) => format!("{p} ({d})"),
+        (Some(p), None) => p.clone(),
+        (None, _) => String::new(),
+    };
+    let (Some(rate), Some(lead), Some(preamp), Some(peak)) = (
+        c.running_rate_hz,
+        c.lead_samples,
+        c.preamp_db,
+        c.peak_gain_db,
+    ) else {
+        return if c.enabled {
+            format!("{label}, not running")
+        } else {
+            format!("disabled ({})", c.preset.as_deref().unwrap_or(""))
+        };
+    };
+    let source = c
+        .source_rate_hz
+        .map_or_else(String::new, |s| format!("{s} -> "));
+    let running = format!(
+        "{source}{rate} Hz, preamp {:.1} dB, peak {:+.1} dB, lead {lead} samples",
+        r(preamp),
+        r(peak)
+    );
+    match (&c.preset, c.enabled) {
+        (Some(_), true) => format!("{label}, {running}"),
+        (Some(_), false) => format!("disabled ({label}), still running {running}"),
+        (None, _) => format!("switched off, still running {running}"),
+    }
+}
+
+/// The `status` line of the latency: the total and where it comes from.
+fn latency_line(l: &audigma_engine::LatencyTelemetry) -> String {
+    format!(
+        "{:.1} ms (input {:.1}, convolution {:.1}, cascade {:.1})",
+        l.total_ms, l.input_ms, l.convolution_ms, l.cascade_ms
+    )
 }
 
 /// The `status` line of the EQ.
@@ -574,6 +627,25 @@ fn crossfeed_set_message(choice: CrossfeedChoice, report: &ApplyReport) -> Strin
     applied_suffix(&format!("Crossfeed {what}"), report)
 }
 
+/// Sends `SetConvolution` for `preset` (`off` clears it) and reports what the daemon did. The
+/// daemon reads and compiles the preset's files before it answers, so a bad file is an error here.
+fn set_convolution(target: &Instance, preset: &str) -> Result<(), CliError> {
+    let request = IpcRequest::SetConvolution {
+        preset: super::convolution::preset_choice(preset),
+    };
+    let report = send_set_apply(target, request)?;
+    print!("{}", convolution_set_message(preset, &report));
+    Ok(())
+}
+
+/// What `audigma set convolution` prints for the daemon's report.
+fn convolution_set_message(preset: &str, report: &ApplyReport) -> String {
+    if report.changes.is_empty() {
+        return format!("Convolution is already {preset}.\n");
+    }
+    applied_suffix(&format!("Convolution set to {preset}"), report)
+}
+
 pub fn run_set(args: SetArgs) -> Result<(), CliError> {
     let target = resolve_target(args.instance.instance.as_deref())?;
     let req = match args.command {
@@ -581,6 +653,7 @@ pub fn run_set(args: SetArgs) -> Result<(), CliError> {
         SetCommands::EqOverlay { preset } => return set_eq(&target, EqSlot::Overlay, &preset),
         SetCommands::Loudness { state } => return set_loudness(&target, state == OnOff::On),
         SetCommands::Crossfeed { state } => return set_crossfeed(&target, state),
+        SetCommands::Convolution { preset } => return set_convolution(&target, &preset),
         SetCommands::LoudnessReference { value } => {
             return set_loudness_reference(&target, &value);
         }
@@ -693,6 +766,73 @@ mod tests {
         );
     }
 
+    fn convolution_telemetry(active: bool) -> audigma_engine::ConvolutionTelemetry {
+        audigma_engine::ConvolutionTelemetry {
+            enabled: true,
+            preset: Some("room".into()),
+            description: Some("Living room".into()),
+            active,
+            source_rate_hz: Some(48_000),
+            running_rate_hz: active.then_some(176_400),
+            lead_samples: active.then_some(123),
+            preamp_db: active.then_some(-3.24),
+            peak_gain_db: active.then_some(3.24),
+        }
+    }
+
+    #[test]
+    fn the_convolution_line_reports_the_selection_and_the_running_filter() {
+        assert_eq!(
+            convolution_line(&convolution_telemetry(true)),
+            "room (Living room), 48000 -> 176400 Hz, preamp -3.2 dB, peak +3.2 dB, lead 123 samples"
+        );
+        assert_eq!(
+            convolution_line(&convolution_telemetry(false)),
+            "room (Living room), not running"
+        );
+        let mut off = convolution_telemetry(false);
+        off.enabled = false;
+        assert_eq!(convolution_line(&off), "disabled (room)");
+        let mut gone = convolution_telemetry(true);
+        gone.preset = None;
+        assert!(convolution_line(&gone).starts_with("switched off, still running 48000"));
+    }
+
+    #[test]
+    fn the_latency_line_splits_the_total() {
+        let l = audigma_engine::LatencyTelemetry {
+            input_ms: 0.94,
+            convolution_ms: 5.3,
+            cascade_ms: 0.06,
+            total_ms: 6.3,
+        };
+        assert_eq!(
+            latency_line(&l),
+            "6.3 ms (input 0.9, convolution 5.3, cascade 0.1)"
+        );
+    }
+
+    #[test]
+    fn the_convolution_set_message_names_the_choice() {
+        let changed = report(
+            vec![audigma_settings::Change {
+                key: "convolution.preset".into(),
+                tier: audigma_settings::ApplyTier::Rebuild,
+                old: None,
+                new: Some(toml::Value::String("room".into())),
+            }],
+            false,
+        );
+        assert_eq!(
+            convolution_set_message("room", &changed),
+            "Convolution set to room (revision 7). Run `audigma config save` to keep it.\n"
+        );
+        assert_eq!(
+            convolution_set_message("off", &report(Vec::new(), false)),
+            "Convolution is already off.\n"
+        );
+    }
+
     #[test]
     fn the_eq_line_names_the_slots_and_the_preamp() {
         let line = |s| eq_line(&s);
@@ -727,6 +867,7 @@ mod tests {
             deferred,
             pending_restart: Vec::new(),
             revision: 7,
+            rebuild_reasons: Vec::new(),
         }
     }
 

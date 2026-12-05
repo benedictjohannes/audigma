@@ -297,7 +297,7 @@ pub fn run_run(args: RunArgs) -> Result<(), CliError> {
         control.clone(),
         config_text,
         desired,
-    );
+    )?;
     config.publish_live(&initial).map_err(CliError::Config)?;
 
     // Install SIGINT / SIGTERM handler to stop daemon cleanly
@@ -459,9 +459,11 @@ fn prepare_current(
     worker_setup: &audigma_engine::WorkerSetup,
 ) -> Result<(Settings, LivePipeline), CliError> {
     let rebuild = control.take_rebuild_request();
-    let settings = config.effective();
+    let (settings, convolution) = config.effective_with_convolution();
+    // The bank was compiled by the apply thread; this only picks the entry of `rate`.
     let prepared =
-        LivePipeline::prepare_with_workers(settings.clone(), rate, Some(worker_setup.clone()));
+        LivePipeline::prepare_with_workers(settings.clone(), rate, Some(worker_setup.clone()))
+            .and_then(|p| p.with_convolution(convolution));
     if rebuild {
         config.finish_pending(prepared.as_ref().map(|_| ()).map_err(ToString::to_string));
     }
@@ -758,10 +760,17 @@ fn run_session(
                         };
 
                     // Prepare and Run Live Pipeline
-                    let mut pipeline =
-                        LivePipeline::prepare_with_workers(settings.clone(), input_rate, Some(worker_setup.clone()))?;
+                    // The settings and the convolution bank read together: `pipeline` is prepared
+                    // from exactly this pair.
+                    let (pipeline_settings, convolution) = config.effective_with_convolution();
+                    let mut pipeline = LivePipeline::prepare_with_workers(
+                        pipeline_settings.clone(),
+                        input_rate,
+                        Some(worker_setup.clone()),
+                    )?
+                    .with_convolution(convolution)?;
                     // The settings `pipeline` was prepared from.
-                    let mut current_settings = settings.clone();
+                    let mut current_settings = pipeline_settings;
                     // Worker pool persists across rate switches and device reconnects.
                     let mut dsp_session = DspSession::new();
                     let mut current_input_rate = input_rate;

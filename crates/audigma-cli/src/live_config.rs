@@ -23,12 +23,17 @@ use audigma_configurator::live::{
 use audigma_configurator::writer::{self, CommentLevel, WriteOptions};
 use audigma_dsp::rates::PcmRateHz;
 use audigma_dsp::{CompiledEq, CrossfeedVariant, EqFilter, EqSlot, PreampMode, VolumeLevel};
-use audigma_engine::{ConfigStatus, DaemonControlHandle, DaemonState, EqSelection, LivePipeline};
+use audigma_engine::{
+    ConfigStatus, ConvolutionBank, ConvolutionSelection, DaemonControlHandle, DaemonState,
+    EqSelection, LivePipeline, PipelineTopology,
+};
 use audigma_settings::{ApplyTier, Change, EqPreset, Settings, SettingsError};
 use serde::{Deserialize, Serialize};
 
+use crate::commands::convolution::config_dir;
 use crate::error::CliError;
 use crate::ipc::{Instance, LoudnessReference};
+use crate::live_convolution::{self, Prepared, Wanted};
 
 /// How long an apply waits for the supervisor or the loop thread to take a rebuild or session
 /// restart (they normally take it within one drain).
@@ -73,6 +78,9 @@ pub fn build_id() -> &'static str {
 struct State {
     desired: Settings,
     effective: Settings,
+    /// The filters prepared for `effective`, `None` while convolution is off. Changes together
+    /// with `effective`.
+    convolution: Option<Arc<Prepared>>,
     revision: u64,
     /// The config file's text as last read or written by the daemon (`None`: missing).
     file_text: Option<String>,
@@ -187,8 +195,11 @@ impl DaemonConfig {
         control: DaemonControlHandle,
         text: String,
         desired: Settings,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, CliError> {
         let effective = runnable(&desired, &instance);
+        // The IR files are read and the filters compiled before anything streams: a preset that
+        // does not load is as fatal as an invalid config.
+        let convolution = live_convolution::startup(&effective, &path).map_err(CliError::Config)?;
         let eq_published = Mutex::new(EqSource::of(&effective));
         let config = Arc::new(Self {
             path,
@@ -197,6 +208,7 @@ impl DaemonConfig {
             state: Mutex::new(State {
                 desired,
                 effective,
+                convolution,
                 revision: 1,
                 file_text: Some(text),
             }),
@@ -206,7 +218,7 @@ impl DaemonConfig {
             eq_published,
         });
         config.publish_status();
-        config
+        Ok(config)
     }
 
     pub fn path(&self) -> &Path {
@@ -216,6 +228,16 @@ impl DaemonConfig {
     /// The settings that run.
     pub fn effective(&self) -> Settings {
         lock(&self.state).effective.clone()
+    }
+
+    /// The settings that run (a copy) with the convolution bank prepared for them, read under one
+    /// lock so a pipeline never pairs the settings of one apply with the bank of another.
+    pub fn effective_with_convolution(&self) -> (Settings, Option<Arc<ConvolutionBank>>) {
+        let state = lock(&self.state);
+        (
+            state.effective.clone(),
+            state.convolution.as_ref().map(|c| Arc::clone(&c.bank)),
+        )
     }
 
     /// Publishes the live-tier values of `settings` to the running pipeline: the configured
@@ -411,6 +433,18 @@ impl DaemonConfig {
         result
     }
 
+    /// Applies the desired configuration with `[convolution] preset` set (`None` writes `"off"`),
+    /// like [`Self::set_eq`] (`audigma set convolution`, the tray). Loads the preset's files and
+    /// compiles its filters first: a preset that does not load is refused.
+    pub fn set_convolution(&self, preset: Option<String>) -> Result<ApplyReport, ConfigError> {
+        let _serial = lock(&self.apply_lock);
+        let result = self.apply_edited(|new| new.set_convolution(preset));
+        if let Err(e) = &result {
+            log_apply_failed(e);
+        }
+        result
+    }
+
     /// Applies the desired configuration with `loudness.reference_volume` set, like
     /// [`Self::set_eq`]. [`LoudnessReference::Current`] is resolved here, under the apply lock,
     /// to the live volume in the unit it is held in (a percent stays a percent). A volume the
@@ -525,22 +559,51 @@ impl DaemonConfig {
         };
         let new_runnable = runnable(&new, &self.instance);
         let new_effective = new_runnable.effective_from(&old_effective)?;
+        // Files are read and filters compiled here, on the apply thread, before anything changes.
+        let current_convolution = lock(&self.state).convolution.clone();
+        let convolution = live_convolution::resolve(
+            current_convolution.as_ref(),
+            Wanted::of(
+                &new_effective,
+                &config_dir(&self.path),
+                &self.running_intermediate_rates(&old_effective, &new_effective),
+            ),
+            // A file apply re-reads the IR files: an overwritten file is a changed filter.
+            file_text.is_some(),
+            !dry_run,
+        )
+        .map_err(|message| ConfigError::Invalid {
+            path: None,
+            message,
+        })?;
+        let new_bank = convolution.next.as_ref().map(|c| Arc::clone(&c.bank));
         // Same planning as a session start or rate switch, at the current input rate, before
         // anything changes: a failure leaves the running audio untouched.
-        LivePipeline::prepare(new_effective.clone(), self.current_input_rate()).map_err(|e| {
-            ConfigError::Invalid {
-                path: None,
-                message: e.to_string(),
-            }
-        })?;
+        let invalid = |e: audigma_engine::traits::EngineError| ConfigError::Invalid {
+            path: None,
+            message: e.to_string(),
+        };
+        let probe = LivePipeline::prepare(new_effective.clone(), self.current_input_rate())
+            .map_err(invalid)?;
+        // A dry run holds no new bank to check against.
+        if !dry_run {
+            probe.with_convolution(new_bank).map_err(invalid)?;
+        }
 
         let changes = runnable(&old_desired, &self.instance).diff(&new_runnable);
-        let applied = old_effective
+        let mut applied = old_effective
             .diff(&new_effective)
             .iter()
             .map(|c| c.tier)
             .filter(|t| *t != ApplyTier::None)
             .max();
+        // Facts no key shows (an IR overwritten in place, a changed rate set) rebuild only when
+        // the changed keys do not already.
+        let mut rebuild_reasons = Vec::new();
+        if applied.is_none_or(|t| t < ApplyTier::Rebuild) && !convolution.reasons.is_empty() {
+            applied = Some(ApplyTier::Rebuild);
+            rebuild_reasons = convolution.reasons.clone();
+        }
         let pending_restart = keys(&new_effective.diff(&new_runnable));
         let deferred =
             self.control.state() == DaemonState::Paused || self.control.pause_requested();
@@ -551,6 +614,7 @@ impl DaemonConfig {
             deferred: deferred && applied.is_some(),
             pending_restart,
             revision,
+            rebuild_reasons,
         };
         if dry_run {
             return Ok(report);
@@ -563,6 +627,7 @@ impl DaemonConfig {
             }
             state.desired = new;
             state.effective = new_effective.clone();
+            state.convolution = convolution.next.clone();
             if let Some(text) = file_text {
                 state.file_text = Some(text);
             }
@@ -570,12 +635,21 @@ impl DaemonConfig {
         }
         self.changed.notify_all();
         self.publish_status();
+        if let Some(event) = &convolution.event {
+            live_convolution::log(event);
+        }
         tracing::info!(
             target: "audigma::daemon",
             event = audigma_log::CONFIG_APPLY,
             applied = ?report.applied,
             deferred = report.deferred,
             changes = %keys(&report.changes).join(", "),
+            rebuild_reasons = %report
+                .rebuild_reasons
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
             pending_restart = %report.pending_restart.join(", "),
             revision = report.revision,
             "configuration applied"
@@ -725,6 +799,22 @@ impl DaemonConfig {
         PcmRateHz::new(self.control.get_telemetry().input_rate_hz).unwrap_or(PcmRateHz::PCM_48000)
     }
 
+    /// The cascade input rates of the pipeline running now (under `old`) and of the one the same
+    /// input rate would get under `new`. A narrowed `allowed_rates` or a changed target must not
+    /// strand a stream that keeps its rate until the next rate change, so the convolution bank
+    /// also holds these. Rates that do not resolve are left out.
+    fn running_intermediate_rates(&self, old: &Settings, new: &Settings) -> Vec<u32> {
+        let rate = self.current_input_rate();
+        [old, new]
+            .into_iter()
+            .filter_map(|settings| {
+                let plan = settings.explain_for_input_rate(rate).ok()?;
+                let topology = PipelineTopology::resolve(rate, plan.stream_spec.target).ok()?;
+                Some(topology.intermediate_rate.get())
+            })
+            .collect()
+    }
+
     fn pending_restart(&self, state: &State) -> Vec<String> {
         keys(
             &state
@@ -740,7 +830,23 @@ impl DaemonConfig {
             state: file_comparison(&state).state(),
             pending_restart: self.pending_restart(&state),
             eq: eq_selection(&state.effective),
+            convolution: convolution_selection(&state.effective, state.convolution.as_deref()),
         });
+    }
+}
+
+/// The convolution selection of `settings` as `status` reports it, with the source rate of the
+/// loaded files.
+fn convolution_selection(settings: &Settings, prepared: Option<&Prepared>) -> ConvolutionSelection {
+    let config = settings.convolution_config();
+    let name = config.selected_name();
+    ConvolutionSelection {
+        enabled: config.enabled(),
+        preset: name.map(str::to_string),
+        description: name
+            .and_then(|n| config.presets.get(n))
+            .and_then(|p| p.description.clone()),
+        source_rate_hz: prepared.map(|p| p.source_rate_hz),
     }
 }
 
@@ -896,6 +1002,7 @@ mod tests {
         State {
             effective: desired.clone(),
             desired,
+            convolution: None,
             revision: 1,
             file_text: file_text.map(str::to_string),
         }
@@ -949,7 +1056,8 @@ mod tests {
             control.clone(),
             FILE.to_string(),
             e1.clone(),
-        );
+        )
+        .unwrap();
         // The pipeline was prepared from E1; an apply then makes E2 effective with no site set.
         lock(&config.state).effective = runnable(&e2, &config.instance);
         let g0 = control.eq_generation();
@@ -1006,7 +1114,8 @@ mod tests {
             control.clone(),
             FILE.to_string(),
             base.clone(),
-        );
+        )
+        .unwrap();
         control.set_eq_running_site(Some((PcmRateHz::PCM_44100, 2)));
         let g0 = control.eq_generation();
 

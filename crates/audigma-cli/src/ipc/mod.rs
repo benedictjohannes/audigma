@@ -9,8 +9,8 @@
 //! - `SetVolume` / `SetVolumePercent` /  `SetMute` / `Stop` -> `Ok`
 //! - `ConfigGet` -> `ConfigDocument`; `ConfigApply` -> `ConfigApplied`; `ConfigSave` ->
 //!   `ConfigSaved`; any of them may answer `ConfigError`
-//! - `SetEq` / `SetLoudness` / `SetLoudnessReference` / `SetCrossfeed` -> `ConfigApplied` (or
-//!   `ConfigError`)
+//! - `SetEq` / `SetLoudness` / `SetLoudnessReference` / `SetCrossfeed` / `SetConvolution` ->
+//!   `ConfigApplied` (or `ConfigError`)
 //! - `ConfigWait` -> `ConfigDocument` once the revision differs from the one given, else
 //!   `ConfigUnchanged` after the (capped) timeout
 //!
@@ -98,6 +98,11 @@ pub enum IpcRequest {
     SetCrossfeed {
         enabled: bool,
         variant: Option<CrossfeedVariant>,
+    },
+    /// Select the convolution preset (`None`: off); applied like `ConfigApply`, never saved. The
+    /// daemon loads the preset's files and compiles its filters first.
+    SetConvolution {
+        preset: Option<String>,
     },
     /// Write the desired configuration to the daemon's config file. `base_revision` and
     /// `build_id` come from an editor's `ConfigGet`; the CLI sends neither.
@@ -396,6 +401,10 @@ fn handle_client(
                     Err(e) => IpcResponse::ConfigError(e),
                 }
             }
+            Ok(IpcRequest::SetConvolution { preset }) => match config.set_convolution(preset) {
+                Ok(report) => IpcResponse::ConfigApplied(Box::new(report)),
+                Err(e) => IpcResponse::ConfigError(e),
+            },
             Ok(IpcRequest::ConfigSave {
                 base_revision,
                 build_id,

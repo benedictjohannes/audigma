@@ -34,7 +34,8 @@ fn start(name: &str, dir: &Path, control: &DaemonControlHandle) -> ControlServer
         control.clone(),
         text.to_string(),
         Settings::from_toml_str(text).unwrap(),
-    );
+    )
+    .unwrap();
     ControlServer::start(inst, lock, control.clone(), config).expect("start server")
 }
 
@@ -173,5 +174,40 @@ fn test_instance_name_validation() {
             matches!(Instance::new(bad), Err(IpcError::InvalidInstanceName(_))),
             "{bad:?} should be rejected"
         );
+    }
+}
+
+#[test]
+fn test_set_convolution_over_the_socket() {
+    let dir = test_dir("set-convolution");
+    let control = handle(48000);
+    let _server = start("test-set-convolution", &dir, &control);
+    let inst = Instance::with_base_dir("test-set-convolution", dir).unwrap();
+
+    // The request travels as JSON, `null` for off.
+    let json = serde_json::to_string(&IpcRequest::SetConvolution { preset: None }).unwrap();
+    assert_eq!(
+        json,
+        r#"{"command":"SetConvolution","payload":{"preset":null}}"#
+    );
+
+    // No presets are defined: a name is refused with the validation error, off changes nothing.
+    match ControlClient::send(
+        &inst,
+        IpcRequest::SetConvolution {
+            preset: Some("room".into()),
+        },
+    ) {
+        Ok(IpcResponse::ConfigError(e)) => {
+            assert!(e.to_string().contains("room"), "{e}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match ControlClient::send(&inst, IpcRequest::SetConvolution { preset: None }) {
+        Ok(IpcResponse::ConfigApplied(report)) => {
+            assert!(report.changes.is_empty(), "{report:?}");
+            assert_eq!(report.applied, None);
+        }
+        other => panic!("unexpected {other:?}"),
     }
 }

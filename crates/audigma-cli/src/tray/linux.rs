@@ -11,8 +11,8 @@ use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 
 use super::model::{
-    CrossfeedMenu, EqMenu, LoudnessMenu, MenuEntry, ScrollAccumulator, TrayAction, TrayModel,
-    step_percent,
+    ConvolutionMenu, CrossfeedMenu, EqMenu, LoudnessMenu, MenuEntry, ScrollAccumulator, TrayAction,
+    TrayModel, step_percent,
 };
 use super::{REFRESH_INTERVAL, TrayContext, perform};
 use crate::live_config::DaemonConfig;
@@ -30,6 +30,8 @@ struct DaemonTray {
     loudness: LoudnessMenu,
     /// Crossfeed state; refreshed each time the menu opens.
     crossfeed: CrossfeedMenu,
+    /// Convolution presets and selection; refreshed each time the menu opens.
+    convolution: ConvolutionMenu,
     /// False while no StatusNotifierWatcher (tray host) is reachable.
     host_available: Arc<AtomicBool>,
     scroll: ScrollAccumulator,
@@ -114,13 +116,17 @@ impl ksni::Tray for DaemonTray {
         self.eq = EqMenu::from_settings(&effective);
         self.loudness = LoudnessMenu::from_settings(&effective);
         self.crossfeed = CrossfeedMenu::from_settings(&effective);
+        self.convolution = ConvolutionMenu::from_settings(&effective);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        menu_items(
-            self.model
-                .menu(self.file_changed, &self.eq, &self.loudness, &self.crossfeed),
-        )
+        menu_items(self.model.menu(
+            self.file_changed,
+            &self.eq,
+            &self.loudness,
+            &self.crossfeed,
+            &self.convolution,
+        ))
     }
 }
 
@@ -200,6 +206,9 @@ fn menu_items(entries: Vec<MenuEntry>) -> Vec<MenuItem<DaemonTray>> {
                         if let TrayAction::SetCrossfeed { enabled, variant } = action {
                             tray.crossfeed.select(*enabled, *variant);
                         }
+                        if let TrayAction::SetConvolution { preset } = action {
+                            tray.convolution.select(preset.clone());
+                        }
                         spawn_action(tray, action.clone());
                     }),
                     options: items,
@@ -237,6 +246,7 @@ impl LinuxTray {
             eq: EqMenu::from_settings(&config.effective()),
             loudness: LoudnessMenu::from_settings(&config.effective()),
             crossfeed: CrossfeedMenu::from_settings(&config.effective()),
+            convolution: ConvolutionMenu::from_settings(&config.effective()),
             ctx: TrayContext {
                 control: control.clone(),
                 config: Arc::clone(config),

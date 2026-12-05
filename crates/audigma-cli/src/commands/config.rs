@@ -3,12 +3,16 @@
 use std::path::PathBuf;
 
 use audigma_dsp::rates::PcmRateHz;
-use audigma_engine::PipelineTopology;
-use audigma_settings::{ApplyTier, Settings};
+use audigma_engine::{LivePipeline, PipelineTopology};
+use audigma_settings::{ApplyTier, Settings, load_convolution};
 use clap::{Args, Subcommand};
 use serde_json::json;
 
 use super::control::resolve_target;
+use super::convolution::{
+    ConvolutionReport, config_dir, latency_json, latency_line, load_active, none_line,
+    prepare_single,
+};
 use super::crossfeed::{CrossfeedReport, report_json, report_line};
 use super::eq::{eq_json, eq_lines};
 use super::loudness::{ExplainLoudness, explain_lines};
@@ -91,6 +95,7 @@ pub fn run_config(args: ConfigArgs) -> Result<(), CliError> {
             for warning in settings.warnings() {
                 eprintln!("warning: {warning}");
             }
+            check_convolution(&settings, &path)?;
             Ok(())
         }
         ConfigCommands::Explain {
@@ -123,6 +128,25 @@ pub fn run_config(args: ConfigArgs) -> Result<(), CliError> {
             // The crossfeed runs on the decimated input, ahead of the SRC.
             let crossfeed =
                 CrossfeedReport::new(settings.crossfeed.as_ref(), topology.baseband_rate());
+            // The convolution runs at the cascade input rate; the pipeline reports the latency of
+            // the stages it builds.
+            let positions = settings
+                .input
+                .clone()
+                .unwrap_or_default()
+                .resolved_channel_positions();
+            let active = load_active(&settings, &positions, Some(&config_dir(&path)))?;
+            let bank = active
+                .as_ref()
+                .map(|a| prepare_single(&a.loaded, topology.intermediate_rate.get()))
+                .transpose()?;
+            let conv = active.as_ref().zip(bank.as_ref()).and_then(|(a, b)| {
+                b.get(topology.intermediate_rate.get())
+                    .map(|c| ConvolutionReport::new(a, c))
+            });
+            let latency = LivePipeline::prepare(settings.clone(), pcm_rate)?
+                .with_convolution(bank)?
+                .latency(false)?;
 
             if json {
                 let json_val = json!({
@@ -143,6 +167,8 @@ pub fn run_config(args: ConfigArgs) -> Result<(), CliError> {
                         .as_ref()
                         .map_or_else(|| json!({"enabled": false}), ExplainLoudness::json),
                     "crossfeed": report_json(crossfeed.as_ref()),
+                    "convolution": conv.as_ref().map(ConvolutionReport::json),
+                    "latency": latency_json(&latency),
                 });
                 println!("{}", serde_json::to_string_pretty(&json_val).unwrap());
             } else {
@@ -176,6 +202,11 @@ pub fn run_config(args: ConfigArgs) -> Result<(), CliError> {
                 );
                 println!("Dither:        {:?}", plan.dsp_config.dither);
                 println!("Overload:      {:?}", plan.dsp_config.overload_policy);
+                println!("{}", conv.as_ref().map_or_else(none_line, |c| c.line()));
+                for file in conv.iter().flat_map(|c| &c.files) {
+                    println!("               file: {}", file.display());
+                }
+                println!("{}", latency_line(&latency));
             }
             Ok(())
         }
@@ -265,8 +296,32 @@ fn show(v: &Option<toml::Value>) -> String {
         .map_or_else(|| "(unset)".to_string(), ToString::to_string)
 }
 
+/// Reads every `[convolution]` preset's files with the shared loader, relative to the config
+/// file's directory. A failure of the active preset is an error; of any other preset a warning,
+/// since it is not what runs.
+fn check_convolution(settings: &Settings, path: &std::path::Path) -> Result<(), CliError> {
+    let config = settings.convolution_config();
+    let active = config.active().map(|(name, _)| name);
+    let positions = settings
+        .input
+        .clone()
+        .unwrap_or_default()
+        .resolved_channel_positions();
+    let base = config_dir(path);
+    for (name, preset) in &config.presets {
+        match load_convolution(name, preset, &positions, Some(&base)) {
+            Ok(_) => {}
+            Err(e) if active == Some(name.as_str()) => {
+                return Err(CliError::Config(e.to_string()));
+            }
+            Err(e) => eprintln!("warning: {e}"),
+        }
+    }
+    Ok(())
+}
+
 fn print_report(instance: &str, report: &ApplyReport) {
-    if report.changes.is_empty() {
+    if report.changes.is_empty() && report.rebuild_reasons.is_empty() {
         println!("No changes: instance '{instance}' already runs this configuration.");
         return;
     }
@@ -296,6 +351,19 @@ fn print_report(instance: &str, report: &ApplyReport) {
         println!(
             "Applied to instance '{instance}' ({how}); revision {}.",
             report.revision
+        );
+    }
+    for reason in &report.rebuild_reasons {
+        println!("rebuild: {reason}");
+    }
+    let convolution_involved = !report.rebuild_reasons.is_empty()
+        || report
+            .changes
+            .iter()
+            .any(|c| c.key.starts_with("convolution."));
+    if report.dry_run && convolution_involved {
+        println!(
+            "Convolution files were read and checked; the filters were not compiled in a dry run."
         );
     }
     if !report.pending_restart.is_empty() {
