@@ -13,8 +13,8 @@ import {
   setFilterChannels,
 } from "../lib/eq";
 import { ChannelToggles, StepperInput, TypeButtons } from "./EqWidgets";
-import { control } from "./Form";
 import { Btn } from "./Navbar";
+import { control } from "./ui";
 
 const WIDTH = 260;
 const GAP = 14;

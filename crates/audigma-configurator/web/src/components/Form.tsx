@@ -24,13 +24,17 @@ import {
   type Values,
 } from "../lib/catalog";
 import { api } from "../lib/client";
+import { convolutionPresetNames, presetRows, selectedConvolution } from "../lib/convolution";
 import { presetNames, slotPreset } from "../lib/eq";
 import { keyed } from "../lib/keys";
 import { TIER_CHIP, TIER_EFFECT, TIER_TONE } from "../lib/live";
 import type { ViewControls } from "../lib/view";
+import { ImportButton } from "./ConvolutionImport";
+import { ConvolutionPresets } from "./ConvolutionPresets";
+import { ConvolutionPreview } from "./ConvolutionPreview";
 import { Markdown } from "./Markdown";
 import { Btn } from "./Navbar";
-import { Alert, Switch, Tag } from "./ui";
+import { Alert, control, Switch, Tag } from "./ui";
 
 export interface FormProps {
   catalog: Catalog;
@@ -54,8 +58,6 @@ export interface FormProps {
   live: boolean;
   /** Opens the EQ editor page. */
   onEq: () => void;
-  /** Opens the convolution panel page. */
-  onConvolution: () => void;
 }
 
 const optionLabel = (key: string, label: string) =>
@@ -67,9 +69,6 @@ function recommendedFor(f: Field, u: UseCase | null) {
 }
 
 // ---- editors --------------------------------------------------------------------------
-
-export const control =
-  "h-8 rounded-ant border border-line bg-card px-2 text-fg disabled:opacity-50";
 
 function Editor(p: {
   f: Field;
@@ -86,6 +85,8 @@ function Editor(p: {
   const id = `ctl-${f.path}`;
 
   if (f.widget === "eq-preset-ref") return <EqSlotPicker f={f} id={id} set={set} edit={p.edit} />;
+  if (f.widget === "convolution-preset-ref")
+    return <ConvolutionSlotPicker f={f} id={id} set={set} edit={p.edit} />;
   if (f.options.length > 0) {
     const options = p.catalog.visibleOptions(f, resolved);
     const key = p.catalog.optionKeyOf(f, cur);
@@ -152,6 +153,30 @@ export function EqSlotPicker(p: { f: Field; id: string; set: Values; edit: FormP
       {names.map((n) => (
         <option key={n} value={n}>
           {label(n)}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+/** The picker of `convolution.preset`: off, or one of the draft's presets. */
+function ConvolutionSlotPicker(p: { f: Field; id: string; set: Values; edit: FormProps["edit"] }) {
+  const cur = selectedConvolution(p.set);
+  const rows = presetRows(p.set);
+  const missing = cur !== null && !rows.some((r) => r.name === cur);
+  return (
+    <select
+      id={p.id}
+      aria-label={p.f.key}
+      className={`${control} max-w-full`}
+      value={cur ?? "off"}
+      onChange={(e) => void p.edit({ [p.f.path]: e.target.value }, [])}
+    >
+      <option value="off">off</option>
+      {missing && <option value={cur}>{cur} (missing)</option>}
+      {rows.map((r) => (
+        <option key={r.name} value={r.name}>
+          {r.description === "" ? r.name : `${r.name} | ${r.description}`}
         </option>
       ))}
     </select>
@@ -609,7 +634,7 @@ export function FieldRow(p: {
   required: boolean;
   expanded: boolean;
   onExpand: (open: boolean) => void;
-  fp: Omit<FormProps, "controls" | "onReview" | "onSave" | "onEq" | "onConvolution">;
+  fp: Omit<FormProps, "controls" | "onReview" | "onSave" | "onEq">;
   resolved: Values;
   issues: Issue[];
   findings: CapabilityFinding[];
@@ -705,6 +730,11 @@ export function FieldRow(p: {
           )}
         </div>
       </div>
+      {f.widget === "convolution-preset-ref" && selectedConvolution(fp.set) !== null && (
+        <div className="mt-2">
+          <ConvolutionPreview name={selectedConvolution(fp.set) as string} />
+        </div>
+      )}
       {(local ?? serverErr) && (
         <div className="mt-2">
           <Alert kind="error">{local ?? serverErr}</Alert>
@@ -844,7 +874,10 @@ export function Form(fp: FormProps) {
                   )}
                   {s.name === "convolution" && (
                     <div>
-                      <Btn onClick={fp.onConvolution}>Open convolution panel</Btn>
+                      <ImportButton
+                        existing={convolutionPresetNames(fp.set)}
+                        refresh={fp.refresh}
+                      />
                     </div>
                   )}
                   <ul className="space-y-2">
@@ -881,6 +914,7 @@ export function Form(fp: FormProps) {
                       );
                     })}
                   </ul>
+                  {s.name === "convolution" && <ConvolutionPresets set={fp.set} edit={fp.edit} />}
                 </div>
               )}
             </section>

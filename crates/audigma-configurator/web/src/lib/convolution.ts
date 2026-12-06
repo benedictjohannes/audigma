@@ -1,12 +1,13 @@
-// Pure helpers of the convolution panel: preset names, curves, texts and the import request.
+// Pure helpers of the convolution UI: preset rows, curves, texts and the import request.
 
 import type {
   ConvolutionImportExists,
   ConvolutionImportRequest,
+  ConvolutionPreset,
   ConvolutionResponse,
 } from "../generated/types";
 import type { Values } from "./catalog";
-import { type Curve, positionColor } from "./eq";
+import { type Curve, channelColor, dbRange, positionColor } from "./eq";
 
 /** Names of the draft's convolution presets, sorted. */
 export function convolutionPresetNames(set: Values): string[] {
@@ -21,17 +22,33 @@ export function selectedConvolution(set: Values): string | null {
   return typeof v === "string" && v !== "off" ? v : null;
 }
 
-/** The preset the panel shows: the URL's choice when it exists, else the selected one, else the first. */
-export function pickConvolution(set: Values, chosen: string | null): string | null {
-  const names = convolutionPresetNames(set);
-  if (chosen !== null && names.includes(chosen)) return chosen;
-  const sel = selectedConvolution(set);
-  if (sel !== null && names.includes(sel)) return sel;
-  return names[0] ?? null;
+/** Whether every channel has the same magnitude curve (one IR serves every channel). */
+export function isUniform(r: ConvolutionResponse): boolean {
+  const first = r.channels[0];
+  return (
+    first !== undefined &&
+    r.channels.every((c) => c.magnitude_db.every((v, i) => v === first.magnitude_db[i]))
+  );
 }
 
-/** One solid curve per channel position, colored like the EQ plots. */
+/**
+ * Solid curves colored like the EQ plots: one per channel position, or a single curve for every
+ * channel when they all coincide (so the first is not hidden under the next).
+ */
 export function convolutionCurves(r: ConvolutionResponse): Curve[] {
+  const first = r.channels[0];
+  if (first !== undefined && isUniform(r)) {
+    return [
+      {
+        key: "preset:all",
+        part: "preset",
+        position: null,
+        color: channelColor(0),
+        style: "solid",
+        magnitudeDb: first.magnitude_db,
+      },
+    ];
+  }
   const positions = r.channels.map((c) => c.position);
   return r.channels.map((c, i) => ({
     key: `preset:${c.position}:${i}`,
@@ -41,6 +58,87 @@ export function convolutionCurves(r: ConvolutionResponse): Curve[] {
     style: "solid" as const,
     magnitudeDb: c.magnitude_db,
   }));
+}
+
+/**
+ * Where the plotted curves peak: the frequency of the highest sample and its level. `null` without
+ * samples. The response carries no frequency for `peak_gain_db`, so the marker is the plotted max.
+ */
+export function peakMarker(r: ConvolutionResponse): { freqHz: number; db: number } | null {
+  let best: { freqHz: number; db: number } | null = null;
+  for (const c of r.channels)
+    c.magnitude_db.forEach((db, i) => {
+      const f = r.freqs_hz[i];
+      if (f !== undefined && (best === null || db > best.db)) best = { freqHz: f, db };
+    });
+  return best;
+}
+
+/**
+ * The plot's dB range: the EQ plot's range for the curves, widened in 6 dB steps (without the EQ
+ * plot's cap) so the peak and auto preamp reference lines stay inside.
+ */
+export function convolutionRange(
+  r: ConvolutionResponse,
+  curves: readonly Curve[],
+): [number, number] {
+  let [lo, hi] = dbRange(curves);
+  if (r.peak_gain_db !== null && r.peak_gain_db + 1 > hi)
+    hi += Math.ceil((r.peak_gain_db + 1 - hi) / 6) * 6;
+  if (r.preamp_db !== null && r.preamp_db - 1 < lo) lo -= Math.ceil((lo - r.preamp_db + 1) / 6) * 6;
+  return [lo, hi];
+}
+
+/** The legend of `convolutionCurves`: positions, or "all channels" for the single curve. */
+export function convolutionLegend(curves: readonly Curve[]) {
+  return curves.map((c) => ({
+    key: c.key,
+    label: c.position ?? "all channels",
+    color: c.color,
+    style: c.style,
+  }));
+}
+
+export type PinState = "pinned" | "partial" | "unpinned";
+
+export interface PresetRow {
+  name: string;
+  description: string;
+  /** `file`: one IR for every channel; `channels`: one file per position. */
+  files: { position: string | null; file: string }[];
+  pin: PinState;
+}
+
+const text = (v: unknown): v is string => typeof v === "string" && v !== "";
+
+/** One row per draft preset, sorted by name: description, source files (read only) and pin state. */
+export function presetRows(set: Values): PresetRow[] {
+  const table = set["convolution.presets"] as Record<string, unknown> | undefined;
+  return convolutionPresetNames(set).map((name) => {
+    const p = (table?.[name] ?? {}) as ConvolutionPreset;
+    const files: PresetRow["files"] = [];
+    const pins: boolean[] = [];
+    if (p.channels != null && typeof p.channels === "object") {
+      for (const [position, c] of Object.entries(p.channels)) {
+        const file = typeof c === "string" ? c : (c?.file ?? "");
+        files.push({ position, file });
+        pins.push(typeof c === "object" && c !== null && text(c.sha256));
+      }
+    } else if (text(p.file)) {
+      files.push({ position: null, file: p.file });
+      pins.push(text(p.sha256));
+    }
+    const some = pins.some(Boolean);
+    const pin = some ? (pins.every(Boolean) ? "pinned" : "partial") : "unpinned";
+    return { name, description: text(p.description) ? p.description : "", files, pin };
+  });
+}
+
+/** The edit that deletes a preset; deleting the selected one also unsets `convolution.preset`. */
+export function deletePresetEdit(set: Values, name: string): { set: Values; unset: string[] } {
+  const unset = [`convolution.presets.${name}`];
+  if (selectedConvolution(set) === name) unset.push("convolution.preset");
+  return { set: {}, unset };
 }
 
 function signed(db: number): string {

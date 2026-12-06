@@ -1,6 +1,10 @@
 import { AlertCircle, AlertTriangle, CheckCircle2, Info } from "lucide-react";
 import { type ReactNode, useEffect, useRef } from "react";
 
+/** Class of a text input or select. */
+export const control =
+  "h-8 rounded-ant border border-line bg-card px-2 text-fg disabled:opacity-50";
+
 export type Tone = "default" | "primary" | "success" | "warning" | "danger";
 
 const TAG: Record<Tone, string> = {

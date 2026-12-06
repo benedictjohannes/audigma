@@ -152,7 +152,7 @@ export function inputHint(f: Field): string {
 
 /** Whether the widget replaces the key's row in the generic form (mirrors `Widget::replaces_row`). */
 function replacesRow(widget: Widget | null): boolean {
-  return widget === "eq-presets";
+  return widget === "eq-presets" || widget === "convolution-presets";
 }
 
 /** Everything the form derives from the metadata and the draft's values. */

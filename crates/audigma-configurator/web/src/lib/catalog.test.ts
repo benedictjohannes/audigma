@@ -92,6 +92,18 @@ const meta: MetaBundle = {
       ],
     },
     {
+      name: "convolution",
+      title: "C",
+      summary: "",
+      description: "",
+      advanced: false,
+      applies_to: [],
+      fields: [
+        f({ path: "convolution.preset", key: "preset", widget: "convolution-preset-ref" }),
+        f({ path: "convolution.presets", key: "presets", widget: "convolution-presets" }),
+      ],
+    },
+    {
       name: "resampler",
       title: "R",
       summary: "",
@@ -141,6 +153,10 @@ describe("values", () => {
     const paths = cat.formFields(cat.section("eq") as never).map((x) => x.path);
     expect(paths).toEqual(["eq.enabled", "eq.primary", "eq.overlay"]);
     expect(() => cat.resolved({ "eq.presets": { a: { filters: [] } } })).not.toThrow();
+  });
+  test("the generic form keeps the convolution-preset-ref and drops the convolution-presets row", () => {
+    const paths = cat.formFields(cat.section("convolution") as never).map((x) => x.path);
+    expect(paths).toEqual(["convolution.preset"]);
   });
   test("parseInput reads TOML-like scalars and arrays, else a bare string", () => {
     expect(parseInput("5")).toBe(5);

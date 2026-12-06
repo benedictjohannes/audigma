@@ -12,9 +12,8 @@ import {
   presetNames,
   presetTable,
 } from "../lib/eq";
-import { control } from "./Form";
 import { Btn } from "./Navbar";
-import { Alert, Modal } from "./ui";
+import { Alert, control, Modal } from "./ui";
 
 interface SourceError {
   message: string;

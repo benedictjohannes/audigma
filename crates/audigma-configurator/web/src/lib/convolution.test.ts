@@ -3,11 +3,17 @@ import type { ConvolutionResponse } from "../generated/types";
 import {
   convolutionCurves,
   convolutionGainText,
+  convolutionLegend,
   convolutionPresetNames,
+  convolutionRange,
+  deletePresetEdit,
   existsText,
   fileToBase64,
   importRequest,
-  pickConvolution,
+  isUniform,
+  peakMarker,
+  presetRows,
+  selectedConvolution,
   suggestPresetName,
 } from "./convolution";
 
@@ -28,15 +34,40 @@ const response = (over: Partial<ConvolutionResponse> = {}): ConvolutionResponse 
 describe("presets", () => {
   const set = {
     "convolution.preset": "room",
-    "convolution.presets": { room: { file: "a.wav" }, cans: { file: "b.wav" } },
+    "convolution.presets": {
+      room: { file: "a.wav", sha256: "ab", description: "Living room" },
+      cans: { channels: { FL: "l.wav", FR: { file: "r.wav", sha256: "cd" } } },
+      plain: { file: "p.wav" },
+    },
   };
-  test("names are sorted and pick prefers the URL, then the selected preset", () => {
-    expect(convolutionPresetNames(set)).toEqual(["cans", "room"]);
+  test("names are sorted; the selected preset ignores off", () => {
+    expect(convolutionPresetNames(set)).toEqual(["cans", "plain", "room"]);
     expect(convolutionPresetNames({})).toEqual([]);
-    expect(pickConvolution(set, "cans")).toBe("cans");
-    expect(pickConvolution(set, "gone")).toBe("room");
-    expect(pickConvolution({ ...set, "convolution.preset": "off" }, null)).toBe("cans");
-    expect(pickConvolution({}, null)).toBeNull();
+    expect(selectedConvolution(set)).toBe("room");
+    expect(selectedConvolution({ "convolution.preset": "off" })).toBeNull();
+  });
+  test("rows carry the description, the files and the pin state", () => {
+    const rows = presetRows(set);
+    expect(rows.map((r) => [r.name, r.description, r.pin])).toEqual([
+      ["cans", "", "partial"],
+      ["plain", "", "unpinned"],
+      ["room", "Living room", "pinned"],
+    ]);
+    expect(rows[0]?.files).toEqual([
+      { position: "FL", file: "l.wav" },
+      { position: "FR", file: "r.wav" },
+    ]);
+    expect(rows[2]?.files).toEqual([{ position: null, file: "a.wav" }]);
+  });
+  test("deleting the selected preset also unsets the selection", () => {
+    expect(deletePresetEdit(set, "cans")).toEqual({
+      set: {},
+      unset: ["convolution.presets.cans"],
+    });
+    expect(deletePresetEdit(set, "room").unset).toEqual([
+      "convolution.presets.room",
+      "convolution.preset",
+    ]);
   });
 });
 
@@ -46,6 +77,31 @@ describe("curves and text", () => {
     expect(c.map((x) => x.position)).toEqual(["FL", "FR"]);
     expect(c[0]?.color).not.toBe(c[1]?.color);
     expect(c[1]?.magnitudeDb).toEqual([0, -2]);
+  });
+  test("identical channels draw one curve", () => {
+    const same = response({
+      channels: [
+        { position: "FL", magnitude_db: [0, -1] },
+        { position: "FR", magnitude_db: [0, -1] },
+      ],
+    });
+    expect(isUniform(same)).toBe(true);
+    const c = convolutionCurves(same);
+    expect(c).toHaveLength(1);
+    expect(c[0]?.position).toBeNull();
+    expect(convolutionLegend(c)[0]?.label).toBe("all channels");
+    expect(isUniform(response())).toBe(false);
+    expect(isUniform(response({ channels: [] }))).toBe(false);
+  });
+  test("the peak marker is the highest plotted sample", () => {
+    expect(peakMarker(response())).toEqual({ freqHz: 10, db: 0 });
+    expect(peakMarker(response({ channels: [] }))).toBeNull();
+  });
+  test("the range keeps the peak and preamp lines inside, beyond the EQ cap", () => {
+    const r = response({ peak_gain_db: 31.5, preamp_db: -31.6 });
+    expect(convolutionRange(r, convolutionCurves(r))).toEqual([-36, 36]);
+    const calm = response({ peak_gain_db: 1, preamp_db: -1 });
+    expect(convolutionRange(calm, convolutionCurves(calm))).toEqual([-12, 12]);
   });
   test("gain text names the rate and uses a real minus sign", () => {
     expect(convolutionGainText(response())).toBe(

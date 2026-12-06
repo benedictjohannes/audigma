@@ -17,10 +17,7 @@ import { ChannelViewToggle, EqPlot, Legend, useLatest } from "./EqPlot";
 import { FieldRow, type FormProps } from "./Form";
 import { Alert, Tag } from "./ui";
 
-export type EqPageProps = Omit<
-  FormProps,
-  "controls" | "onReview" | "onSave" | "onEq" | "onConvolution"
->;
+export type EqPageProps = Omit<FormProps, "controls" | "onReview" | "onSave" | "onEq">;
 
 const PATHS = ["eq.enabled", "eq.primary", "eq.overlay"];
 

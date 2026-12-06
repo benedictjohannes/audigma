@@ -11,9 +11,8 @@ import {
   presetTable,
   uniqueName,
 } from "../lib/eq";
-import { control } from "./Form";
 import { Btn } from "./Navbar";
-import { Alert, Modal } from "./ui";
+import { Alert, control, Modal } from "./ui";
 
 /** The name offered for a new preset: parametric when `layout` is null, else `graphic-<name>`. */
 export function suggestedName(layout: EqLayout | null, taken: readonly string[]): string {

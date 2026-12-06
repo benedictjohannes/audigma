@@ -13,7 +13,7 @@ import {
   stepValue,
   wheelSteps,
 } from "../lib/eq";
-import { control } from "./Form";
+import { control } from "./ui";
 
 const DANGER = "border-danger";
 

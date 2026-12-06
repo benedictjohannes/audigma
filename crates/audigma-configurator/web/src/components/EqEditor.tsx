@@ -52,9 +52,8 @@ import { ChannelViewToggle, EqPlot, Legend, useLatest } from "./EqPlot";
 import { BandPopover } from "./EqPopover";
 import { GraphicalView } from "./EqSliders";
 import { ChannelToggles, StepperInput } from "./EqWidgets";
-import { control } from "./Form";
 import { Btn } from "./Navbar";
-import { Alert, Tag } from "./ui";
+import { Alert, control, Tag } from "./ui";
 
 export interface EditorProps {
   set: Values;
