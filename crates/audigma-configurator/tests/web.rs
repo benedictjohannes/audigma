@@ -1990,3 +1990,25 @@ fn convolution_import_body_limit_is_for_authenticated_import_requests_only() {
         "413"
     );
 }
+
+#[test]
+fn convolution_import_refuses_an_ir_over_the_length_cap_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, PCM_FILE).unwrap();
+    let t = T::new(Session::open(&path).unwrap());
+    let before = t.get("/api/draft").json()["values"].clone();
+    // 2.1 s at 48 kHz is over `max_ir_len` (2 s at the file's own rate).
+    let long = wav_bytes(48_000, &vec![0.1; 100_800]);
+    let r = t.post("/api/convolution/import", import_body("long", &long, false));
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert!(
+        !dir.path().join("ir").exists(),
+        "nothing may be written to ir/"
+    );
+    assert_eq!(t.get("/api/draft").json()["values"], before);
+    // The cap itself (exactly 2 s) is accepted.
+    let cap = wav_bytes(48_000, &vec![0.1; 96_000]);
+    let r = t.post("/api/convolution/import", import_body("cap", &cap, false));
+    assert_eq!(r.status, 200, "{}", r.body);
+}

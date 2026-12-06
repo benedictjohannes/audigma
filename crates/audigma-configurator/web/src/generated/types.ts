@@ -188,7 +188,7 @@ all: Condition[]
 } | {
 any: Condition[]
 })
-export type Widget = ("eq-presets" | "eq-preset-ref")
+export type Widget = ("eq-presets" | "eq-preset-ref" | "convolution-presets" | "convolution-preset-ref")
 
 export interface MetaBundle {
 assists: Assist[]

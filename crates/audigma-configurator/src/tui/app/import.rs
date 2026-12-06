@@ -112,7 +112,7 @@ fn preset_value(preset: &EqPreset) -> Result<Value, String> {
 }
 
 /// Why `name` cannot name a preset, worded as the web does.
-fn name_problem(name: &str) -> Option<&'static str> {
+pub(super) fn name_problem(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         Some("Enter a name.")
     } else if name.len() > NAME_MAX {

@@ -22,8 +22,8 @@ use audigma_dsp::PreampMode;
 use audigma_dsp::convolution::{CompiledConvolution, magnitude_db};
 use audigma_settings::{
     CONVOLUTION_PRESET_OFF, ConvolutionConfig, ConvolutionLoadError, ConvolutionLoadErrorKind,
-    ConvolutionPreset, IrFile, IrSource, format_sha256, is_valid_instance_name, load_convolution,
-    load_convolution_bytes, max_ir_file_bytes,
+    ConvolutionPreset, IrFile, IrSource, Settings, format_sha256, is_valid_instance_name,
+    load_convolution, load_convolution_bytes, max_ir_file_bytes,
 };
 use base64::Engine;
 use schemars::JsonSchema;
@@ -33,7 +33,8 @@ use sha2::{Digest, Sha256};
 
 use super::Shared;
 use super::api::resolved_positions;
-use super::session::{ApiError, DraftEdit};
+use super::session::{ApiError, DraftEdit, Session};
+use crate::draft::Draft;
 
 /// The import route, which alone may carry a body larger than the generic limit.
 pub const IMPORT_PATH: &str = "/api/convolution/import";
@@ -272,7 +273,58 @@ struct Staged {
 /// by comparing bytes, never silently reused.
 const NAME_HASH_HEX: usize = 8;
 
-/// Validates the upload and writes it next to the config file, then adds the preset to the draft.
+/// One file of an import, already in memory.
+pub struct ImportFile {
+    /// The channel position the file serves; `None` for the single file of a `file` preset.
+    pub position: Option<String>,
+    /// The name on the user's disk, for the default description only (never used as a path).
+    pub file_name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// What [`prepare`] takes: [`ConvolutionImportRequest`] with the files decoded.
+pub struct ImportRequest {
+    pub name: String,
+    pub description: Option<String>,
+    pub overwrite: bool,
+    pub files: Vec<ImportFile>,
+}
+
+/// What an import needs to know about the draft, copied out so no lock is held while the files
+/// are validated.
+pub struct ImportEnv {
+    pub config_path: PathBuf,
+    pub positions: Vec<String>,
+    /// The draft already has a preset of the imported name.
+    pub preset_exists: bool,
+}
+
+impl ImportEnv {
+    pub fn of(config_path: &Path, settings: &Settings, name: &str) -> Self {
+        Self {
+            config_path: config_path.to_path_buf(),
+            positions: resolved_positions(settings),
+            preset_exists: settings.convolution_config().presets.contains_key(name),
+        }
+    }
+}
+
+/// An import that passed validation: its files are staged as temporary files in `ir/` (removed
+/// if this is dropped) and its draft edit is ready. See [`Prepared::commit`].
+pub struct Prepared {
+    name: String,
+    overwrite: bool,
+    base: PathBuf,
+    staged: Vec<Staged>,
+    temps: Vec<tempfile::NamedTempFile>,
+    preset_json: serde_json::Map<String, Value>,
+    preset: ConvolutionPreset,
+    source_rate_hz: u32,
+}
+
+/// Validates an import and stages its files next to the config file; [`Prepared::commit`] then adds
+/// the preset to the draft and moves the files into place. The one core behind the web upload and
+/// the TUI's typed file path.
 ///
 /// 1. The config file must exist (files go into `<config dir>/ir/`).
 /// 2. The name and positions are checked (the name with the settings crate's name rule, positions
@@ -284,8 +336,8 @@ const NAME_HASH_HEX: usize = 8;
 ///    before this succeeds.
 /// 4. An existing preset of the name, or a file of the same name with other content, is refused
 ///    unless `overwrite`. A file of the same name and content is reused.
-/// 5. The files are staged as temporary files in `ir/`, the draft edit is applied (all or
-///    nothing), and only then are the files renamed into place (a new file never replaces one
+/// 5. The files are staged as temporary files in `ir/`; [`Prepared::commit`] applies the draft
+///    edit (all or nothing), and only then renames the files into place (a new file never replaces one
 ///    that appeared meanwhile unless `overwrite`).
 ///
 /// The file name follows the content so that re-importing a preset never changes a file the
@@ -295,23 +347,13 @@ const NAME_HASH_HEX: usize = 8;
 ///
 /// The preset uses relative paths and `sha256` pins; `convolution.preset` and
 /// `convolution.enabled` are not touched.
-pub fn import(
-    sh: &Shared,
-    req: &ConvolutionImportRequest,
-) -> Result<ConvolutionImportResponse, ImportFailure> {
-    let (config_path, positions, preset_exists) = {
-        let s = sh.session();
-        let settings = s.draft.settings();
-        (
-            s.path.clone(),
-            resolved_positions(settings),
-            settings
-                .convolution_config()
-                .presets
-                .contains_key(&req.name),
-        )
-    };
-    let Some(base) = base_dir(&config_path) else {
+pub fn prepare(env: &ImportEnv, req: ImportRequest) -> Result<Prepared, ImportFailure> {
+    let ImportEnv {
+        config_path,
+        positions,
+        preset_exists,
+    } = env;
+    let Some(base) = base_dir(config_path) else {
         return Err(refuse(
             422,
             "the config file does not exist yet; save the config first (imported files are \
@@ -338,9 +380,9 @@ pub fn import(
         ));
     }
 
-    let engine = base64::engine::general_purpose::STANDARD;
+    let first_name = req.files[0].file_name.clone();
     let mut staged: Vec<Staged> = Vec::with_capacity(req.files.len());
-    for f in &req.files {
+    for f in req.files {
         if let Some(p) = &f.position {
             if !positions.contains(p) {
                 return Err(refuse(
@@ -361,12 +403,7 @@ pub fn import(
                 return Err(refuse(422, format!("position `{p}` is given twice")));
             }
         }
-        let bytes = engine.decode(&f.data_base64).map_err(|e| {
-            refuse(
-                400,
-                format!("`{}` is not valid base64: {e}", one_line(&f.file_name)),
-            )
-        })?;
+        let bytes = f.bytes;
         if bytes.len() as u64 > max_ir_file_bytes() {
             return Err(refuse(
                 422,
@@ -427,7 +464,7 @@ pub fn import(
                 .collect(),
         )
     };
-    let loaded = load_convolution_bytes(&req.name, &positions, &source)
+    let loaded = load_convolution_bytes(&req.name, positions, &source)
         .map_err(|e| refuse(422, load_error_text(&e)))?;
 
     let ir_dir = base.join("ir");
@@ -441,11 +478,11 @@ pub fn import(
             }
         }
     }
-    if !req.overwrite && (!existing.is_empty() || preset_exists) {
+    if !req.overwrite && (!existing.is_empty() || *preset_exists) {
         return Err(ImportFailure::Exists(ConvolutionImportExists {
             error: "already exists; set `overwrite` to replace it".to_string(),
             files: existing,
-            preset: preset_exists,
+            preset: *preset_exists,
         }));
     }
 
@@ -455,11 +492,7 @@ pub fn import(
         .map(one_line)
         .filter(|d| !d.is_empty())
         .unwrap_or_else(|| {
-            let leaf = req.files[0]
-                .file_name
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or_default();
+            let leaf = first_name.rsplit(['/', '\\']).next().unwrap_or_default();
             Some(one_line(leaf))
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| req.name.clone())
@@ -499,7 +532,7 @@ pub fn import(
         .map_err(|e| refuse(500, format!("cannot create `{}`: {e}", ir_dir.display())))?;
     // `tempfile` creates 0600; imported files sit next to the config and share its audience, so
     // they take its mode (minus exec bits). Best-effort, as in `writer::save`.
-    let mode = file_mode_of(&config_path);
+    let mode = file_mode_of(config_path);
     let mut temps = Vec::with_capacity(staged.len());
     for s in staged.iter().filter(|s| !s.present) {
         let mut tmp = tempfile::Builder::new()
@@ -516,57 +549,161 @@ pub fn import(
         temps.push(tmp);
     }
 
-    let mut session = sh.session();
-    let edit = DraftEdit {
-        set: [(
-            format!("convolution.presets.{}", req.name),
-            Value::Object(preset_json),
-        )]
-        .into_iter()
-        .collect(),
-        ..DraftEdit::default()
-    };
-    let before = session.draft.clone();
-    session
-        .edit(&edit)
-        .map_err(|e| ImportFailure::Error(409, e))?;
-    let mut created: Vec<PathBuf> = Vec::new();
-    for (tmp, s) in temps.into_iter().zip(staged.iter().filter(|s| !s.present)) {
-        let target = base.join(&s.rel);
-        let fresh = target.symlink_metadata().is_err();
-        let done = if req.overwrite {
-            tmp.persist(&target).map(|_| ())
-        } else {
-            tmp.persist_noclobber(&target).map(|_| ())
-        };
-        match done {
-            Ok(()) => {
-                if fresh {
-                    created.push(target);
+    Ok(Prepared {
+        name: req.name,
+        overwrite: req.overwrite,
+        base,
+        staged,
+        temps,
+        preset_json,
+        preset,
+        source_rate_hz: loaded.source_rate_hz,
+    })
+}
+
+/// The draft an import writes its preset into: the web session, or the TUI's app.
+pub trait ImportDraft {
+    /// Sets the keys, all or nothing: an `Err` leaves the draft as it was.
+    fn set(&mut self, edits: Vec<(String, Value)>) -> Result<(), ApiError>;
+    /// Puts the draft back to before the last successful [`ImportDraft::set`].
+    fn undo(&mut self);
+    /// Every file is in place: the draft's change may now be pushed to a live daemon.
+    fn done(&mut self);
+}
+
+impl Prepared {
+    /// Applies the draft edit, then moves the staged files into place; a failure puts the draft
+    /// back and removes the files this import created. The caller holds whatever lock guards
+    /// `draft` across the call.
+    pub fn commit(
+        self,
+        draft: &mut impl ImportDraft,
+    ) -> Result<ConvolutionImportResponse, ImportFailure> {
+        draft
+            .set(vec![(
+                format!("convolution.presets.{}", self.name),
+                Value::Object(self.preset_json),
+            )])
+            .map_err(|e| ImportFailure::Error(409, e))?;
+        let mut created: Vec<PathBuf> = Vec::new();
+        for (tmp, s) in self
+            .temps
+            .into_iter()
+            .zip(self.staged.iter().filter(|s| !s.present))
+        {
+            let target = self.base.join(&s.rel);
+            let fresh = target.symlink_metadata().is_err();
+            let done = if self.overwrite {
+                tmp.persist(&target).map(|_| ())
+            } else {
+                tmp.persist_noclobber(&target).map(|_| ())
+            };
+            match done {
+                Ok(()) => {
+                    if fresh {
+                        created.push(target);
+                    }
                 }
-            }
-            Err(e) => {
-                session.draft = before;
-                for p in created {
-                    let _ = std::fs::remove_file(p);
+                Err(e) => {
+                    draft.undo();
+                    for p in created {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(refuse(
+                        500,
+                        format!("cannot write `{}`: {}", s.rel, e.error),
+                    ));
                 }
-                return Err(refuse(
-                    500,
-                    format!("cannot write `{}`: {}", s.rel, e.error),
-                ));
             }
         }
+        draft.done();
+        Ok(ConvolutionImportResponse {
+            name: self.name,
+            written: self
+                .staged
+                .iter()
+                .filter(|s| !s.present)
+                .map(|s| s.rel.clone())
+                .collect(),
+            source_rate_hz: self.source_rate_hz,
+            preset: self.preset,
+        })
     }
-    session.live_edited(Instant::now());
-    Ok(ConvolutionImportResponse {
-        name: req.name.clone(),
-        written: staged
-            .iter()
-            .filter(|s| !s.present)
-            .map(|s| s.rel.clone())
-            .collect(),
-        source_rate_hz: loaded.source_rate_hz,
-        preset,
+}
+
+/// The web session as an [`ImportDraft`]: the edit goes through [`Session::edit`], so a running
+/// benchmark or guided setup refuses it.
+struct SessionDraft<'a> {
+    session: &'a mut Session,
+    before: Option<Draft>,
+}
+
+impl ImportDraft for SessionDraft<'_> {
+    fn set(&mut self, edits: Vec<(String, Value)>) -> Result<(), ApiError> {
+        let before = self.session.draft.clone();
+        self.session.edit(&DraftEdit {
+            set: edits.into_iter().collect(),
+            ..DraftEdit::default()
+        })?;
+        self.before = Some(before);
+        Ok(())
+    }
+
+    fn undo(&mut self) {
+        if let Some(before) = self.before.take() {
+            self.session.draft = before;
+        }
+    }
+
+    fn done(&mut self) {
+        self.session.live_edited(Instant::now());
+    }
+}
+
+/// The web import: decodes the upload, prepares it against the draft the session holds, then
+/// commits into that draft.
+pub fn import(
+    sh: &Shared,
+    req: &ConvolutionImportRequest,
+) -> Result<ConvolutionImportResponse, ImportFailure> {
+    if req.files.len() > IMPORT_MAX_FILES {
+        return Err(refuse(
+            422,
+            format!("an import takes 1 to {IMPORT_MAX_FILES} files"),
+        ));
+    }
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut files = Vec::with_capacity(req.files.len());
+    for f in &req.files {
+        let bytes = engine.decode(&f.data_base64).map_err(|e| {
+            refuse(
+                400,
+                format!("`{}` is not valid base64: {e}", one_line(&f.file_name)),
+            )
+        })?;
+        files.push(ImportFile {
+            position: f.position.clone(),
+            file_name: f.file_name.clone(),
+            bytes,
+        });
+    }
+    let env = {
+        let s = sh.session();
+        ImportEnv::of(&s.path, s.draft.settings(), &req.name)
+    };
+    let prepared = prepare(
+        &env,
+        ImportRequest {
+            name: req.name.clone(),
+            description: req.description.clone(),
+            overwrite: req.overwrite,
+            files,
+        },
+    )?;
+    let mut session = sh.session();
+    prepared.commit(&mut SessionDraft {
+        session: &mut session,
+        before: None,
     })
 }
 

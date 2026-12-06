@@ -141,13 +141,19 @@ pub enum Widget {
     /// `eq.primary` / `eq.overlay`: a preset name of `eq.presets`, or `off`; frontends offer the
     /// defined presets and `off`.
     EqPresetRef,
+    /// `convolution.presets`: the named convolution presets, one read-only row per preset (the
+    /// files and pins are written by the import, not typed).
+    ConvolutionPresets,
+    /// `convolution.preset`: a preset name of `convolution.presets`, or `off`; frontends offer
+    /// the defined presets, `off` and the import.
+    ConvolutionPresetRef,
 }
 
 impl Widget {
     /// The widget replaces the key's row in the generic forms (it edits a table-valued key
     /// elsewhere); otherwise the row stays and the frontend renders the widget in it.
     pub const fn replaces_row(self) -> bool {
-        matches!(self, Self::EqPresets)
+        matches!(self, Self::EqPresets | Self::ConvolutionPresets)
     }
 }
 
@@ -930,7 +936,7 @@ mod tests {
             assert!(!m.title.is_empty() && !m.summary.is_empty() && !m.description.is_empty());
         }
         assert_eq!(c.sections(), all);
-        // The slots are picked from the presets; the table-valued `eq.presets` has its own editor.
+        // The slots are picked from the presets; the table-valued preset keys have their own editors.
         let widgets: Vec<_> = c
             .fields()
             .iter()
@@ -941,11 +947,15 @@ mod tests {
             [
                 ("eq.primary", Widget::EqPresetRef),
                 ("eq.overlay", Widget::EqPresetRef),
-                ("eq.presets", Widget::EqPresets)
+                ("eq.presets", Widget::EqPresets),
+                ("convolution.preset", Widget::ConvolutionPresetRef),
+                ("convolution.presets", Widget::ConvolutionPresets)
             ]
         );
         assert!(Widget::EqPresets.replaces_row());
         assert!(!Widget::EqPresetRef.replaces_row());
+        assert!(Widget::ConvolutionPresets.replaces_row());
+        assert!(!Widget::ConvolutionPresetRef.replaces_row());
         // Every non-advanced section comes before every advanced one.
         let adv: Vec<bool> = c
             .sections()

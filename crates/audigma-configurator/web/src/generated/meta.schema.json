@@ -556,7 +556,9 @@
       "type": "string",
       "enum": [
         "eq-presets",
-        "eq-preset-ref"
+        "eq-preset-ref",
+        "convolution-presets",
+        "convolution-preset-ref"
       ]
     }
   }

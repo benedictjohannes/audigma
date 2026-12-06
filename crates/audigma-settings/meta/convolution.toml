@@ -30,6 +30,7 @@ default = true
 [[field]]
 key = "preset"
 apply = "rebuild"
+widget = "convolution-preset-ref"
 summary = "Name of the selected preset."
 description = """
 The name of one of the presets defined in this section, or `off`. A missing key also means off.
@@ -39,6 +40,7 @@ default_text = "off"
 [[field]]
 key = "presets"
 apply = "rebuild"
+widget = "convolution-presets"
 summary = "Named convolution presets."
 description = """
 Each preset is a table `[convolution.presets.NAME]` with an optional one-line `description` and exactly one of `file` and `channels`. Names use letters, digits, `_` and `-` (at most 32 characters); `off` is reserved.

@@ -830,41 +830,57 @@ fn draw_popup(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
             f.render_widget(Paragraph::new(lines), inner);
         }
         Popup::ConfirmReplace { name, sel, .. } => {
-            let rows = [
-                (
-                    format!("Replace {name}"),
-                    "Takes the new filters and description and stays in its slots.",
-                ),
-                ("Choose another name".to_string(), ""),
-            ];
-            let mut lines = vec![
-                Line::from(format!("A preset named {name} already exists.")),
-                Line::default(),
-            ];
-            for (i, (label, summary)) in rows.iter().enumerate() {
-                let st = if i == *sel { selected() } else { BOLD };
-                lines.push(Line::from(vec![
-                    Span::raw(if i == *sel { "> " } else { "  " }),
-                    Span::styled(label.clone(), st),
-                ]));
-                if !summary.is_empty() {
-                    lines.extend(render(summary, 56, DIM).into_iter().map(|l| {
-                        let mut spans = vec![Span::raw("    ")];
-                        spans.extend(l.spans);
-                        Line::from(spans)
-                    }));
-                }
-            }
-            let r = centered(area, 64, lines.len() as u16 + 2);
-            f.render_widget(Clear, r);
-            let b = Block::default()
-                .borders(Borders::ALL)
-                .title(" Replace preset ");
-            let inner = b.inner(r);
-            f.render_widget(b, r);
-            f.render_widget(Paragraph::new(lines), inner);
+            draw_replace(
+                f,
+                area,
+                name,
+                *sel,
+                "Takes the new filters and description and stays in its slots.",
+            );
+        }
+        Popup::ConfirmReplaceIr { name, sel, .. } => {
+            draw_replace(
+                f,
+                area,
+                name,
+                *sel,
+                "Takes the new files and description; the old files stay in ir/.",
+            );
         }
     }
+}
+
+fn draw_replace(f: &mut Frame, area: Rect, name: &str, sel: usize, replace_summary: &str) {
+    let rows = [
+        (format!("Replace {name}"), replace_summary),
+        ("Choose another name".to_string(), ""),
+    ];
+    let mut lines = vec![
+        Line::from(format!("A preset named {name} already exists.")),
+        Line::default(),
+    ];
+    for (i, (label, summary)) in rows.iter().enumerate() {
+        let st = if i == sel { selected() } else { BOLD };
+        lines.push(Line::from(vec![
+            Span::raw(if i == sel { "> " } else { "  " }),
+            Span::styled(label.clone(), st),
+        ]));
+        if !summary.is_empty() {
+            lines.extend(render(summary, 56, DIM).into_iter().map(|l| {
+                let mut spans = vec![Span::raw("    ")];
+                spans.extend(l.spans);
+                Line::from(spans)
+            }));
+        }
+    }
+    let r = centered(area, 64, lines.len() as u16 + 2);
+    f.render_widget(Clear, r);
+    let b = Block::default()
+        .borders(Borders::ALL)
+        .title(" Replace preset ");
+    let inner = b.inner(r);
+    f.render_widget(b, r);
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_list_popup(

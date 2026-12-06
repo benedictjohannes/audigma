@@ -20,9 +20,11 @@ use crate::writer::text::{option_text, show_value};
 use crate::writer::{CommentLevel, SaveReport, WriteOptions, save};
 
 mod import;
+mod import_ir;
 mod live;
 
 pub use import::{PendingImport, expand_path};
+pub use import_ir::PendingIr;
 pub use live::{Last, LiveState, effect, key_list, report_effect};
 
 /// Work the runner has to do for the app.
@@ -135,6 +137,8 @@ pub enum ListAction {
     Integer(String),
     /// Ask for an APO / AutoEQ file to import into this EQ slot.
     ImportFile(String),
+    /// Ask for impulse-response file(s) to import into this convolution preset slot.
+    ImportImpulse(String),
     Close,
 }
 
@@ -158,6 +162,12 @@ pub enum InputTarget {
     },
     /// The name of the imported preset, which is waiting here until it is applied.
     ImportName(Box<PendingImport>),
+    /// The file path(s) to import into the convolution slot `slot` (`convolution.preset`).
+    IrPath {
+        slot: String,
+    },
+    /// The name of the imported convolution preset, whose files wait here until it is applied.
+    IrName(Box<PendingIr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +196,13 @@ pub enum Popup {
     /// The imported preset's name is taken: replace it or choose another name.
     ConfirmReplace {
         pending: Box<PendingImport>,
+        name: String,
+        /// 0 replaces, 1 goes back to the name.
+        sel: usize,
+    },
+    /// The imported convolution preset's name (or one of its `ir/` files) is taken.
+    ConfirmReplaceIr {
+        pending: Box<PendingIr>,
         name: String,
         /// 0 replaces, 1 goes back to the name.
         sel: usize,
@@ -569,7 +586,10 @@ impl App {
         if f.kind == FieldKind::Group {
             return;
         }
-        if f.widget == Some(Widget::EqPresetRef) {
+        if matches!(
+            f.widget,
+            Some(Widget::EqPresetRef | Widget::ConvolutionPresetRef)
+        ) {
             self.popup = Some(self.preset_picker(&f));
         } else if !f.options.is_empty() {
             let recommended = self
@@ -677,18 +697,33 @@ impl App {
             action: ListAction::Set(vec![(f.path.clone(), Value::String(label.to_string()))]),
         };
         let mut items = vec![item(EQ_SLOT_OFF, "No preset in this slot")];
-        let presets = &self.draft.settings().eq_config().presets;
-        items.extend(
-            presets
-                .iter()
-                .map(|(name, p)| item(name, p.description.as_deref().unwrap_or_default())),
-        );
-        items.push(ListItem {
-            label: "Import APO / AutoEQ file…".into(),
-            summary: "Create a preset from a file and select it in this slot".into(),
-            option: None,
-            action: ListAction::ImportFile(f.path.clone()),
-        });
+        if f.widget == Some(Widget::ConvolutionPresetRef) {
+            let presets = &self.draft.settings().convolution_config().presets;
+            items.extend(
+                presets
+                    .iter()
+                    .map(|(name, p)| item(name, p.description.as_deref().unwrap_or_default())),
+            );
+            items.push(ListItem {
+                label: "Import impulse response…".into(),
+                summary: "Create a preset from WAV or FLAC file(s) and select it".into(),
+                option: None,
+                action: ListAction::ImportImpulse(f.path.clone()),
+            });
+        } else {
+            let presets = &self.draft.settings().eq_config().presets;
+            items.extend(
+                presets
+                    .iter()
+                    .map(|(name, p)| item(name, p.description.as_deref().unwrap_or_default())),
+            );
+            items.push(ListItem {
+                label: "Import APO / AutoEQ file…".into(),
+                summary: "Create a preset from a file and select it in this slot".into(),
+                option: None,
+                action: ListAction::ImportFile(f.path.clone()),
+            });
+        }
         let sel = self
             .set
             .get(&f.path)
@@ -1377,6 +1412,20 @@ impl App {
                                 Err(e) => error = Some(e),
                             }
                         }
+                        InputTarget::IrPath { slot } => match self.commit_ir_path(slot, &buf) {
+                            Ok(next) => {
+                                self.popup = Some(next);
+                                return Vec::new();
+                            }
+                            Err(e) => error = Some(e),
+                        },
+                        InputTarget::IrName(pending) => match self.commit_ir_name(pending, &buf) {
+                            Ok(next) => {
+                                self.popup = next;
+                                return Vec::new();
+                            }
+                            Err(e) => error = Some(e),
+                        },
                         InputTarget::ImportName(pending) => {
                             match self.commit_import_name(pending, &buf) {
                                 Ok(next) => {
@@ -1404,6 +1453,10 @@ impl App {
                 self.replace_key(key, pending, name, sel);
                 Vec::new()
             }
+            Popup::ConfirmReplaceIr { pending, name, sel } => {
+                self.replace_ir_key(key, pending, name, sel);
+                Vec::new()
+            }
         }
     }
 
@@ -1426,6 +1479,7 @@ impl App {
                     integer_only: false,
                 });
             }
+            ListAction::ImportImpulse(slot) => self.popup = Some(import_ir::path_popup(slot)),
             ListAction::Unset(p) => self.unset(&p),
             ListAction::Close => {}
             ListAction::Integer(path) => {

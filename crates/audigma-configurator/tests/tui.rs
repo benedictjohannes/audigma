@@ -1760,3 +1760,125 @@ fn a_live_eq_slot_pick_is_applied_to_the_daemon() {
         running_toml(&daemon)
     );
 }
+
+// ---- impulse-response import -----------------------------------------------------------
+
+const IR_LABEL: &str = "Import impulse response…";
+
+/// A mono 32-bit float WAV of `len` samples at `rate`.
+fn ir_wav(rate: u32, len: usize) -> Vec<u8> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut w = hound::WavWriter::new(&mut out, spec).unwrap();
+    for _ in 0..len {
+        w.write_sample(0.1f32).unwrap();
+    }
+    w.finalize().unwrap();
+    out.into_inner()
+}
+
+/// An app on a config file that exists in `dir` (imported files go next to it), on the form.
+fn conv_app(dir: &Path) -> App {
+    let text = "schema_version = 1\n[target]\nformat = \"pcm\"\npcm_rate_hz = 192000\n";
+    let path = write_file(dir, "config.toml", text.as_bytes());
+    let mut app = App::new(&path, Some(text)).unwrap();
+    into_form(&mut app);
+    key(&mut app, KeyCode::Esc);
+    app
+}
+
+/// Opens `convolution.preset`'s picker, chooses the import item and types `path`.
+fn open_ir_import(app: &mut App, path: &str) {
+    focus(app, "convolution.preset");
+    enter(app);
+    down(app, 10);
+    assert_eq!(slot_labels(app).last(), Some(&IR_LABEL));
+    enter(app);
+    press(app, path);
+}
+
+#[test]
+fn the_convolution_preset_picker_ends_with_the_import_item_and_the_presets_have_no_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = conv_app(dir.path());
+    let rows = app.rows();
+    assert!(rows.contains(&Row::Field("convolution.preset".into())));
+    assert!(!rows.contains(&Row::Field("convolution.presets".into())));
+    focus(&mut app, "convolution.preset");
+    enter(&mut app);
+    assert_eq!(slot_labels(&app), ["off", IR_LABEL]);
+}
+
+#[test]
+fn an_impulse_response_import_writes_the_file_and_selects_the_preset() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = conv_app(dir.path());
+    let src = write_file(dir.path(), "My Room.wav", &ir_wav(48_000, 64));
+    open_ir_import(&mut app, src.to_str().unwrap());
+    let (title, _, _, error) = input_popup(&app);
+    assert_eq!(title, "Import impulse response");
+    assert_eq!(error, None);
+    enter(&mut app);
+    let (title, hint, buf, _) = input_popup(&app);
+    assert_eq!(
+        (title, hint, buf),
+        ("Preset name", "My Room.wav", "my-room")
+    );
+    assert!(!dir.path().join("ir").exists(), "nothing before the name");
+    enter(&mut app);
+    assert!(app.popup.is_none(), "{:?}", app.popup);
+    assert!(app.dirty());
+    assert_eq!(slot_value(&app, "convolution.preset"), Some("my-room"));
+    let preset = app.set_value("convolution.presets").unwrap()["my-room"].clone();
+    let file = preset["file"].as_str().unwrap();
+    assert!(
+        file.starts_with("ir/my-room-") && file.ends_with(".wav"),
+        "{file}"
+    );
+    assert_eq!(preset["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(preset["description"], "My Room.wav");
+    assert!(dir.path().join(file).exists());
+
+    // The name is taken now: asks before replacing, and the same bytes need no new file.
+    open_ir_import(&mut app, src.to_str().unwrap());
+    enter(&mut app);
+    enter(&mut app);
+    assert!(matches!(app.popup, Some(Popup::ConfirmReplaceIr { .. })));
+    key(&mut app, KeyCode::Up);
+    enter(&mut app);
+    assert!(app.popup.is_none(), "{:?}", app.popup);
+}
+
+#[test]
+fn an_impulse_response_longer_than_the_cap_is_refused_and_nothing_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = conv_app(dir.path());
+    // 2.1 s at 48 kHz: over `max_ir_len` (2 s).
+    let src = write_file(dir.path(), "long.wav", &ir_wav(48_000, 100_800));
+    open_ir_import(&mut app, src.to_str().unwrap());
+    enter(&mut app);
+    enter(&mut app);
+    let (title, _, _, error) = input_popup(&app);
+    assert_eq!(title, "Preset name");
+    assert!(error.is_some(), "{:?}", app.popup);
+    assert!(!dir.path().join("ir").exists(), "nothing may be written");
+    assert!(!app.dirty());
+    assert_eq!(slot_value(&app, "convolution.preset"), None);
+}
+
+#[test]
+fn an_impulse_response_path_that_cannot_be_read_stays_on_the_path_popup() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = conv_app(dir.path());
+    open_ir_import(&mut app, dir.path().join("missing.wav").to_str().unwrap());
+    enter(&mut app);
+    let (title, _, _, error) = input_popup(&app);
+    assert_eq!(title, "Import impulse response");
+    assert!(error.is_some());
+    assert!(!dir.path().join("ir").exists());
+}

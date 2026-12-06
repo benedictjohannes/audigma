@@ -1,7 +1,7 @@
  audigma configure  new file · use case: not set · mode: all
 ┌ Settings ──────────────────────────┐┌ Help ──────────────────────────────────┐
-│ enabled             false          ││Filter phase response.                  │
-│ reference_volume    (auto)         ││                                        │
+│▾ Loudness                          ││Filter phase response.                  │
+│ enabled             false          ││                                        │
 ┌ phase ───────────────────────────────────────────────────────────────────────┐
 │Filter phase response.                                                        │
 │                                                                              │
