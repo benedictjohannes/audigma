@@ -497,6 +497,9 @@ pub fn import(
 
     std::fs::create_dir_all(&ir_dir)
         .map_err(|e| refuse(500, format!("cannot create `{}`: {e}", ir_dir.display())))?;
+    // `tempfile` creates 0600; imported files sit next to the config and share its audience, so
+    // they take its mode (minus exec bits). Best-effort, as in `writer::save`.
+    let mode = file_mode_of(&config_path);
     let mut temps = Vec::with_capacity(staged.len());
     for s in staged.iter().filter(|s| !s.present) {
         let mut tmp = tempfile::Builder::new()
@@ -507,6 +510,9 @@ pub fn import(
         std::io::Write::write_all(&mut tmp, &s.bytes)
             .and_then(|()| tmp.as_file().sync_all())
             .map_err(|e| refuse(500, format!("cannot write `{}`: {e}", s.rel)))?;
+        if let Some(p) = &mode {
+            let _ = std::fs::set_permissions(tmp.path(), p.clone());
+        }
         temps.push(tmp);
     }
 
@@ -562,6 +568,22 @@ pub fn import(
         source_rate_hz: loaded.source_rate_hz,
         preset,
     })
+}
+
+/// The config file's permissions with the execute bits cleared; `None` where not applicable.
+fn file_mode_of(config: &Path) -> Option<std::fs::Permissions> {
+    let meta = std::fs::metadata(config).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(std::fs::Permissions::from_mode(
+            meta.permissions().mode() & 0o666,
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(meta.permissions())
+    }
 }
 
 /// The draft's `[convolution]` section and channel positions, cloned so the lock is not held

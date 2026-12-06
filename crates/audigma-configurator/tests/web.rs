@@ -1823,6 +1823,31 @@ fn convolution_import_refuses_to_overwrite_unless_confirmed() {
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
+/// Imported files take the config file's permissions (not the temp file's 0600), minus exec bits.
+#[cfg(unix)]
+#[test]
+fn convolution_import_gives_files_the_config_files_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode_of = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    for (config_mode, expected) in [(0o640, 0o640), (0o755, 0o644)] {
+        let (dir, session) = conv_session();
+        std::fs::set_permissions(
+            dir.path().join("config.toml"),
+            std::fs::Permissions::from_mode(config_mode),
+        )
+        .unwrap();
+        let t = T::new(session);
+        let bytes = wav_bytes(48_000, &[1.0]);
+        let r = t.post("/api/convolution/import", import_body("m", &bytes, false));
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(
+            mode_of(&dir.path().join(imported("m", &bytes))),
+            expected,
+            "config mode {config_mode:o}"
+        );
+    }
+}
+
 /// Re-importing a saved preset with new content must not touch the file the saved config pins:
 /// discarding the draft or restarting the daemon would otherwise fail on a `sha256` mismatch.
 #[test]
