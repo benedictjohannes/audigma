@@ -11,7 +11,7 @@ use audigma_engine::traits::{MockAudioInput, SeekableSink};
 use audigma_format::AudioStreamInfo;
 use audigma_settings::{
     EqConfig, EqFilterConfig, EqPreset, OutputContainer, OutputTransport, PeakAnalysisMode,
-    Settings,
+    Settings, TargetRateFamily,
 };
 
 /// Left channel of the conversion of `frames` frames holding one impulse at `at`. `eq`: `None` leaves
@@ -26,6 +26,12 @@ fn convert(
     let mut settings = Settings::default_offline(OutputContainer::Wav);
     let target = settings.target.as_mut().unwrap();
     target.pcm_rate_hz = Some(out_rate);
+    // The default offline target is the 48 kHz family, which overrides `pcm_rate_hz`.
+    target.rate_family = if out_rate.get() % 441 == 0 {
+        TargetRateFamily::Hz44100
+    } else {
+        TargetRateFamily::Hz48000
+    };
     target.sample_format = Some(SampleFormat::F32);
     target.dither = Some(DitherType::None);
     settings.output.as_mut().unwrap().transport = Some(OutputTransport::Pcm);
@@ -82,7 +88,13 @@ fn peak(x: &[f32]) -> (usize, f32) {
 /// at the impulse, and the delay it adds is trimmed and flushed.
 #[test]
 fn linear_eq_keeps_length_and_alignment() {
-    for (in_hz, out_hz) in [(44_100u32, 48_000u32), (96_000, 48_000), (44_100, 96_000)] {
+    for (in_hz, out_hz) in [
+        (44_100u32, 48_000u32),
+        (96_000, 48_000),
+        (44_100, 96_000),
+        (44_100, 44_100),
+        (44_100, 88_200),
+    ] {
         let (in_rate, out_rate) = (
             PcmRateHz::new(in_hz).unwrap(),
             PcmRateHz::new(out_hz).unwrap(),
