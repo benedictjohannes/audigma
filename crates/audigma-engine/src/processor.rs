@@ -6,13 +6,12 @@ use std::time::{Duration, Instant};
 
 use audigma_dsp::config::{Apodization, FilterPhase, TargetRateSpec};
 
-use crate::convolution::ConvolutionBank;
 use crate::late::LateTileTelemetry;
 use crate::pipeline_topology::PipelineTopology;
 use crate::traits::EngineError;
 use crate::worker::{
     ChannelWorkerPool, InputDspConfig, InputResampling, InputTileControls, TargetDsdConfig,
-    WorkerSetup,
+    TileProcessorExtras, WorkerSetup,
 };
 
 /// Pool entry point taking one block of raw planar DSD input.
@@ -59,14 +58,14 @@ impl TileProcessor {
             is_realtime,
             None,
             worker_setup,
-            None,
+            TileProcessorExtras::default(),
         )
     }
 
     /// Includes input decimation, lifecycle gain, and SRC in worker execution
     /// and timing. A full job's budget is its duration before SRC, so cross-family
     /// conversion does not mistake a larger SRC result for additional input time.
-    /// `convolution` adds the per-channel FIR stage ([`ChannelWorkerPool::new_with_input`]).
+    /// `extras` adds the per-channel FIR stage and sets the EQ phase ([`ChannelWorkerPool::new_with_input`]).
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_input(
         channels: usize,
@@ -78,7 +77,7 @@ impl TileProcessor {
         is_realtime: bool,
         input_config: InputDspConfig,
         worker_setup: Option<WorkerSetup>,
-        convolution: Option<&ConvolutionBank>,
+        extras: TileProcessorExtras<'_>,
     ) -> Result<Self, EngineError> {
         Self::new_configured(
             channels,
@@ -90,7 +89,7 @@ impl TileProcessor {
             is_realtime,
             Some(input_config),
             worker_setup,
-            convolution,
+            extras,
         )
     }
 
@@ -105,7 +104,7 @@ impl TileProcessor {
         is_realtime: bool,
         input_config: Option<InputDspConfig>,
         worker_setup: Option<WorkerSetup>,
-        convolution: Option<&ConvolutionBank>,
+        extras: TileProcessorExtras<'_>,
     ) -> Result<Self, EngineError> {
         let worker_pool = ChannelWorkerPool::new_with_input(
             channels,
@@ -117,7 +116,7 @@ impl TileProcessor {
             target_dsd,
             input_config,
             worker_setup,
-            convolution,
+            extras,
         )?;
 
         let (tile_budget, late_telemetry) =
@@ -173,7 +172,7 @@ impl TileProcessor {
     /// Re-targets the persistent worker pool to a new stream configuration
     /// (rate switch, reconnect) without respawning worker threads. Telemetry
     /// counters start fresh, as they did with a newly built processor.
-    /// `convolution` is given again on every call: the bank's entry for the new cascade input rate
+    /// `extras` is given again on every call: the bank's entry for the new cascade input rate
     /// is picked, or the stage is dropped with `None` ([`ChannelWorkerPool::reconfigure`]).
     #[allow(clippy::too_many_arguments)]
     pub fn reconfigure(
@@ -185,7 +184,7 @@ impl TileProcessor {
         target_dsd: Option<TargetDsdConfig>,
         is_realtime: bool,
         input_config: Option<InputDspConfig>,
-        convolution: Option<&ConvolutionBank>,
+        extras: TileProcessorExtras<'_>,
     ) -> Result<(), EngineError> {
         self.worker_pool.reconfigure(
             phase,
@@ -195,7 +194,7 @@ impl TileProcessor {
             tile_baseband_frames,
             target_dsd,
             input_config,
-            convolution,
+            extras,
         )?;
         let (tile_budget, late_telemetry) =
             Self::timing_for(&topology, tile_baseband_frames, is_realtime, input_config);

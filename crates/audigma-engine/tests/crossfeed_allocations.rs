@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use audigma_dsp::crossfeed::CrossfeedParams;
 use audigma_dsp::{AppliedApodization, FilterPhase, PcmRateHz};
+use audigma_engine::TileProcessorExtras;
 use audigma_engine::lifecycle::FrameGain;
 use audigma_engine::worker::{
     ChannelWorkerPool, EqControls, InputDspConfig, InputResampling, InputTileControls,
@@ -67,7 +68,7 @@ fn crossfeed_allocates_nothing_in_steady_state() {
             resampling: InputResampling::None,
         }),
         None,
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap();
     let mut left: Vec<f64> = (0..TILE).map(|n| 0.2 * (n as f64 * 0.05).sin()).collect();

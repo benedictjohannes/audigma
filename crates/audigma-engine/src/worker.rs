@@ -752,6 +752,26 @@ struct PoolShape {
     input_stage_delay: InputStageDelay,
 }
 
+/// Optional pieces of a [`ChannelWorkerPool`] / [`crate::TileProcessor`] configuration beyond the
+/// core cascade, given again on every `reconfigure`.
+#[derive(Clone, Copy)]
+pub struct TileProcessorExtras<'a> {
+    /// The FIR convolution stage: the bank's entry for the cascade input rate is picked, or the
+    /// stage is absent with `None`.
+    pub convolution: Option<&'a ConvolutionBank>,
+    /// Phase of the EQ stage.
+    pub eq_phase: FilterPhase,
+}
+
+impl Default for TileProcessorExtras<'_> {
+    fn default() -> Self {
+        Self {
+            convolution: None,
+            eq_phase: FilterPhase::Minimum,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_channel_states(
     channels: usize,
@@ -762,7 +782,7 @@ fn build_channel_states(
     tile_baseband_frames: usize,
     target_dsd: Option<&TargetDsdConfig>,
     input_config: Option<InputDspConfig>,
-    convolution: Option<&ConvolutionBank>,
+    extras: TileProcessorExtras<'_>,
 ) -> Result<(Vec<ChannelState>, PoolShape), EngineError> {
     if channels == 0 {
         return Err(EngineError::InvalidTopology {
@@ -776,7 +796,8 @@ fn build_channel_states(
     }
     // Picked before anything is allocated: a missing rate or a channel mismatch fails the build, it
     // never bypasses the stage.
-    let convolution = convolution
+    let convolution = extras
+        .convolution
         .map(|bank| bank.select(cascade_input_rate, channels))
         .transpose()?;
     let convolution_latency_samples = convolution.map_or(0, |compiled| compiled.latency_samples());
@@ -953,6 +974,8 @@ pub struct ChannelWorkerPool {
     group_delay_output_samples: usize,
     /// `B + lead` of the convolution stage at the cascade input rate; 0 when there is none.
     convolution_latency_samples: usize,
+    /// Phase of the EQ stage this pool was configured with.
+    eq_phase: FilterPhase,
     /// Rate of the site ahead of the cascade, where the EQ runs.
     cascade_input_rate: PcmRateHz,
     input_stage_delay: InputStageDelay,
@@ -997,7 +1020,7 @@ impl ChannelWorkerPool {
             target_dsd,
             None,
             worker_setup,
-            None,
+            TileProcessorExtras::default(),
         )
     }
 
@@ -1024,7 +1047,7 @@ impl ChannelWorkerPool {
         target_dsd: Option<TargetDsdConfig>,
         input_config: Option<InputDspConfig>,
         worker_setup: Option<WorkerSetup>,
-        convolution: Option<&ConvolutionBank>,
+        extras: TileProcessorExtras<'_>,
     ) -> Result<Self, EngineError> {
         let (states, shape) = build_channel_states(
             channels,
@@ -1035,7 +1058,7 @@ impl ChannelWorkerPool {
             tile_baseband_frames,
             target_dsd.as_ref(),
             input_config,
-            convolution,
+            extras,
         )?;
 
         let setup = worker_setup.unwrap_or_default();
@@ -1189,6 +1212,7 @@ impl ChannelWorkerPool {
             mult: shape.mult,
             group_delay_output_samples: shape.group_delay_output_samples,
             convolution_latency_samples: shape.convolution_latency_samples,
+            eq_phase: extras.eq_phase,
             cascade_input_rate,
             input_stage_delay: shape.input_stage_delay,
             input_config,
@@ -1245,7 +1269,7 @@ impl ChannelWorkerPool {
         tile_baseband_frames: usize,
         target_dsd: Option<TargetDsdConfig>,
         input_config: Option<InputDspConfig>,
-        convolution: Option<&ConvolutionBank>,
+        extras: TileProcessorExtras<'_>,
     ) -> Result<(), EngineError> {
         self.ensure_ready()?;
         let (mut states, shape) = build_channel_states(
@@ -1257,7 +1281,7 @@ impl ChannelWorkerPool {
             tile_baseband_frames,
             target_dsd.as_ref(),
             input_config,
-            convolution,
+            extras,
         )?;
         let new_buffers: Vec<Arc<WorkerBuffers>> =
             states.iter().map(|s| Arc::clone(&s.buffers)).collect();
@@ -1290,6 +1314,7 @@ impl ChannelWorkerPool {
         self.mult = shape.mult;
         self.group_delay_output_samples = shape.group_delay_output_samples;
         self.convolution_latency_samples = shape.convolution_latency_samples;
+        self.eq_phase = extras.eq_phase;
         self.cascade_input_rate = cascade_input_rate;
         self.input_stage_delay = shape.input_stage_delay;
         self.input_config = input_config;
@@ -1394,6 +1419,12 @@ impl ChannelWorkerPool {
         self.convolution_latency_samples
     }
 
+    /// Phase of the EQ stage, as given at construction or the last `reconfigure`.
+    #[inline]
+    pub fn eq_phase(&self) -> FilterPhase {
+        self.eq_phase
+    }
+
     /// The convolution's delay in frames of the decimated input, the unit
     /// [`LifecycleController`](crate::LifecycleController) counts its drain in: the lifecycle gain
     /// runs after decimation and ahead of the SRC, at [`Self::input_baseband_rate`], so the stage's
@@ -1438,19 +1469,22 @@ impl ChannelWorkerPool {
             output_samples: samples * mult,
         };
         let input = at_cascade_input(input_samples);
+        let eq = StageDelay::default();
         let convolution = at_cascade_input(self.convolution_latency_samples as f64);
         let cascade = StageDelay {
             seconds: self.group_delay_output_samples as f64 / (rate * mult),
             output_samples: self.group_delay_output_samples as f64,
         };
         let total = StageDelay {
-            seconds: input.seconds + convolution.seconds + cascade.seconds,
+            seconds: input.seconds + eq.seconds + convolution.seconds + cascade.seconds,
             output_samples: input.output_samples
+                + eq.output_samples
                 + convolution.output_samples
                 + cascade.output_samples,
         };
         Ok(PipelineLatency {
             input,
+            eq,
             convolution,
             cascade,
             total,

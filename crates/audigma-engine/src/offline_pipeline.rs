@@ -18,10 +18,13 @@ use crate::pipeline_topology::PipelineTopology;
 use crate::processor::TileProcessor;
 use crate::tail::TailManager;
 use crate::traits::{AudioInput, AudioOutput, DsdDecodeConfig, EngineError};
+use crate::worker::TileProcessorExtras;
 use crate::worker::{InputDspConfig, InputResampling};
 use audigma_dsp::DSD_IDLE_BYTE;
 use audigma_dsp::PcmQuantizer;
-use audigma_dsp::config::{DspConfiguration, SampleFormat, TargetFormat, TargetRateSpec};
+use audigma_dsp::config::{
+    DspConfiguration, FilterPhase, SampleFormat, TargetFormat, TargetRateSpec,
+};
 use audigma_dsp::crossfeed::CrossfeedParams;
 use audigma_dsp::ftz::ScopedFtzDaz;
 use audigma_dsp::rates::PcmRateHz;
@@ -485,6 +488,8 @@ pub struct OfflinePipeline {
     crossfeed: Option<CrossfeedParams>,
     /// The input stage the processor was built with, kept to rebuild it ([`Self::with_convolution`]).
     input_config: InputDspConfig,
+    /// The EQ phase the processor was built with, given again when it is re-targeted.
+    eq_phase: FilterPhase,
 }
 
 impl OfflinePipeline {
@@ -560,6 +565,7 @@ impl OfflinePipeline {
         };
 
         let target_dsd = topology.target_dsd_config(&plan.dsp_config);
+        let eq_phase = TileProcessorExtras::default().eq_phase;
 
         let processor = TileProcessor::new_with_input(
             2,
@@ -571,7 +577,10 @@ impl OfflinePipeline {
             false,
             input_config,
             worker_setup,
-            None,
+            TileProcessorExtras {
+                convolution: None,
+                eq_phase,
+            },
         )?;
         let mult = processor.rate_multiplier();
 
@@ -587,6 +596,7 @@ impl OfflinePipeline {
             loudness: None,
             crossfeed: None,
             input_config,
+            eq_phase,
         })
     }
 
@@ -691,7 +701,10 @@ impl OfflinePipeline {
             target_dsd,
             false,
             Some(self.input_config),
-            Some(bank),
+            TileProcessorExtras {
+                convolution: Some(bank),
+                eq_phase: self.eq_phase,
+            },
         )?;
         Ok(self)
     }

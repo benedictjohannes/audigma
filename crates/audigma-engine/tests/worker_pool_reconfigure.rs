@@ -5,6 +5,7 @@ use audigma_dsp::config::{
     AppliedApodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy,
 };
 use audigma_dsp::rates::{DsdBitRateHz, PcmRateHz};
+use audigma_engine::TileProcessorExtras;
 use audigma_engine::worker::{ChannelWorkerPool, TargetDsdConfig};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -64,7 +65,7 @@ fn reconfigure(pool: &mut ChannelWorkerPool, cfg: &Cfg) {
         FRAMES,
         cfg.dsd.map(dsd_cfg),
         None,
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap();
 }

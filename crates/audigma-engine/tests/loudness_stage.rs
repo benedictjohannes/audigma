@@ -16,6 +16,7 @@ use audigma_dsp::{
     Apodization, AppliedApodization, DcBlocker, DitherType, DsdBitRateHz, FilterPhase,
     ModulatorNtf, OverloadPolicy, PcmRateHz, SampleFormat, SvfSection, SvfState, TargetRateSpec,
 };
+use audigma_engine::TileProcessorExtras;
 use audigma_engine::lifecycle::FrameGain;
 use audigma_engine::pipeline_topology::PipelineTopology;
 use audigma_engine::processor::TileProcessor;
@@ -58,7 +59,7 @@ fn pcm_rig(rate: PcmRateHz, tile: usize) -> TileProcessor {
             resampling: InputResampling::None,
         },
         None,
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap()
 }
@@ -241,7 +242,7 @@ fn dsd_rig() -> DsdRig {
             resampling: InputResampling::None,
         },
         None,
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap();
     DsdRig {
@@ -610,7 +611,7 @@ fn off_stage_is_bit_identical_to_no_stage_pcm_and_dsd() {
             resampling: InputResampling::None,
         },
         None,
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap();
     let x = noise(4000, 6, 0.3);

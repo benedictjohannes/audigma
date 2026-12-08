@@ -5,6 +5,7 @@ use audigma_dsp::config::{AppliedApodization, FilterPhase};
 use audigma_dsp::rates::PcmRateHz;
 use audigma_dsp::{Apodization, SampleFormat, TargetRateSpec};
 use audigma_engine::GainRamp;
+use audigma_engine::TileProcessorExtras;
 use audigma_engine::lifecycle::FrameGain;
 use audigma_engine::pipeline_topology::PipelineTopology;
 use audigma_engine::processor::TileProcessor;
@@ -56,7 +57,7 @@ fn pool_records_one_sample_per_worker_and_dispatch_per_tile() {
         FRAMES,
         None,
         None,
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap();
     pool.process_tile_pcm(&inputs).unwrap();
@@ -92,7 +93,7 @@ fn interpolated_dsd_input_tiles_are_timed() {
         false,
         config,
         None,
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap();
     let mut tracker = TimingTracker::new(processor.timings(), MaxSlot::Health);

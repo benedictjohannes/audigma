@@ -31,6 +31,7 @@ use crate::processor::TileProcessor;
 use crate::traits::DsdDecodeConfig;
 use crate::traits::{AudioInput, AudioOutput, EngineError};
 use crate::transport::{pack_and_write_stereo_dsd, write_output_all};
+use crate::worker::TileProcessorExtras;
 use crate::worker::{
     InputDspConfig, InputResampling, InputTileControls, TargetDsdConfig, WorkerSetup,
 };
@@ -1760,7 +1761,7 @@ impl DspSession {
         tile_baseband_frames: usize,
         target_dsd: Option<TargetDsdConfig>,
         input_config: InputDspConfig,
-        convolution: Option<&ConvolutionBank>,
+        extras: TileProcessorExtras<'_>,
         worker_setup: Option<WorkerSetup>,
     ) -> Result<&mut TileProcessor, EngineError> {
         if self
@@ -1780,7 +1781,7 @@ impl DspSession {
                 target_dsd,
                 true,
                 Some(input_config),
-                convolution,
+                extras,
             )?,
             None => {
                 self.processor = Some(TileProcessor::new_with_input(
@@ -1793,7 +1794,7 @@ impl DspSession {
                     true,
                     input_config,
                     worker_setup,
-                    convolution,
+                    extras,
                 )?);
             }
         }
@@ -1960,7 +1961,10 @@ impl LivePipeline {
                 workers: Some(0),
                 ..WorkerSetup::default()
             }),
-            self.convolution.as_deref(),
+            TileProcessorExtras {
+                convolution: self.convolution.as_deref(),
+                ..TileProcessorExtras::default()
+            },
         )?;
         pool.latency(raw_dsd)
     }
@@ -2058,7 +2062,10 @@ impl LivePipeline {
             TILE_BASEBAND_FRAMES,
             target_dsd,
             input_config,
-            self.convolution.as_deref(),
+            TileProcessorExtras {
+                convolution: self.convolution.as_deref(),
+                ..TileProcessorExtras::default()
+            },
             self.worker_setup.clone(),
         )?;
         let mult = processor.rate_multiplier();

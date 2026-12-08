@@ -17,10 +17,12 @@ pub struct StageDelay {
 pub struct PipelineLatency {
     /// Input decimation (DSD and PCM) and rational SRC, from [`crate::InputStageDelay`].
     pub input: StageDelay,
+    /// The EQ stage's own delay (zero until the EQ has a linear-phase mode).
+    pub eq: StageDelay,
     /// The FIR convolution stage: `B + lead` samples at the cascade input rate; zero when off.
     pub convolution: StageDelay,
     /// The half-band interpolation cascade ([`crate::ChannelWorkerPool::total_group_delay_output_samples`]).
     pub cascade: StageDelay,
-    /// `input + convolution + cascade`.
+    /// `input + eq + convolution + cascade`.
     pub total: StageDelay,
 }

@@ -5,6 +5,7 @@ use audigma_dsp::config::{
     AppliedApodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy,
 };
 use audigma_dsp::rates::{DsdBitRateHz, PcmRateHz};
+use audigma_engine::TileProcessorExtras;
 use audigma_engine::timing::{MaxSlot, TimingTracker};
 use audigma_engine::worker::{ChannelWorkerPool, TargetDsdConfig};
 use audigma_engine::{ThreadInitHook, WorkerSetup};
@@ -125,7 +126,7 @@ fn reconfigure_with_fewer_workers_matches_fresh_pool_and_keeps_threads() {
         FRAMES,
         Some(dsd_cfg()),
         None,
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap();
     let got = run(&mut pool, true, 5);
@@ -190,7 +191,7 @@ fn inline_mode_matches_threaded_pool_and_reconfigures() {
         FRAMES,
         Some(dsd_cfg()),
         None,
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap();
     let after = run(&mut pool, true, 3);

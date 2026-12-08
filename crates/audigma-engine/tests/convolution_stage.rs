@@ -14,6 +14,7 @@ use audigma_dsp::{
     Apodization, AppliedApodization, DcBlocker, DitherType, DsdBitRateHz, FilterPhase,
     ModulatorNtf, OverloadPolicy, PcmRateHz, PreampMode, SampleFormat, TargetRateSpec,
 };
+use audigma_engine::TileProcessorExtras;
 use audigma_engine::pipeline_topology::PipelineTopology;
 use audigma_engine::processor::TileProcessor;
 use audigma_engine::traits::DsdDecodeConfig;
@@ -94,7 +95,10 @@ fn pool(
         dsd.map(dsd_cfg),
         None,
         None,
-        convolution,
+        TileProcessorExtras {
+            convolution,
+            ..TileProcessorExtras::default()
+        },
     )
     .unwrap()
 }
@@ -274,7 +278,7 @@ fn reconfigure_to_none_removes_the_stage() {
         FRAMES,
         None,
         None,
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap();
     assert_eq!(p.convolution_latency_samples(), 0);
@@ -303,7 +307,10 @@ fn reconfigure_picks_the_entry_of_the_new_rate() {
             FRAMES,
             None,
             None,
-            Some(bank),
+            TileProcessorExtras {
+                convolution: Some(bank),
+                ..TileProcessorExtras::default()
+            },
         )
     };
     rebuild(&mut p, high, &both).unwrap();
@@ -336,7 +343,10 @@ fn rate_and_channel_mismatches_are_errors() {
         None,
         None,
         None,
-        Some(&other),
+        TileProcessorExtras {
+            convolution: Some(&other),
+            ..TileProcessorExtras::default()
+        },
     )
     .err()
     .expect("missing rate must fail");
@@ -364,7 +374,10 @@ fn rate_and_channel_mismatches_are_errors() {
         None,
         None,
         None,
-        Some(&stereo),
+        TileProcessorExtras {
+            convolution: Some(&stereo),
+            ..TileProcessorExtras::default()
+        },
     )
     .err()
     .expect("channel mismatch must fail");
@@ -441,7 +454,10 @@ fn processor(
         false,
         config,
         None,
-        convolution,
+        TileProcessorExtras {
+            convolution,
+            ..TileProcessorExtras::default()
+        },
     )
     .unwrap()
 }

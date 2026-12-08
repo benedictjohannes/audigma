@@ -40,6 +40,7 @@ use audigma_dsp::{
     HalfBandDecimationCascade, Modulator, ModulatorNtf, OverloadPolicy, PcmRateHz, PreampMode,
     STABILITY_THRESHOLD, TargetRateSpec, max_stable_input_dbfs, select_dsd_intermediate_rate,
 };
+use audigma_engine::TileProcessorExtras;
 use audigma_engine::{
     DsdDecodeConfig, EqControls, FrameGain, GainRamp, InputDspConfig, InputResampling,
     InputTileControls, PipelineTopology, TileProcessor, WorkerSetup,
@@ -366,7 +367,7 @@ fn run(a: &Args) {
             workers: Some(0),
             ..Default::default()
         }),
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap_or_else(|e| panic!("Failed to build the processor: {e}"));
 

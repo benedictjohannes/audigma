@@ -7,6 +7,7 @@ use std::io::Cursor;
 
 use audigma_dsp::loudness::sections;
 use audigma_dsp::{CompiledEq, EqFilter, EqFilterType, EqSlot, PcmRateHz, PreampMode};
+use audigma_engine::TileProcessorExtras;
 use audigma_engine::traits::{MockAudioInput, SeekableSink};
 use audigma_engine::{
     EngineError, InputDspConfig, InputResampling, OFFLINE_CHANNEL_POSITIONS, OfflinePipeline,
@@ -123,7 +124,7 @@ fn pass1_peak_and_gain_include_a_boosting_eq() {
             },
         },
         None,
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap();
     let mut peak = EqFilter::new(EqFilterType::Peaking, 1_000.0);
@@ -291,7 +292,7 @@ fn pass1_peak_includes_the_loudness_stage() {
             resampling: InputResampling::None,
         },
         None,
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap();
     // Hardware-style volume (no digital attenuation): the preamp takes the whole boost.

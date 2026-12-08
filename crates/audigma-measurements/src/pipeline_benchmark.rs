@@ -33,6 +33,7 @@ use audigma_dsp::{
 };
 use audigma_engine::ConvolutionBank;
 use audigma_engine::CrossfeedSlew;
+use audigma_engine::TileProcessorExtras;
 use audigma_engine::{
     ChannelInputDecimator, DsdDecodeConfig, EqControls, FrameGain, GainRamp, InputDspConfig,
     InputResampling, InputTileControls, LoudnessSlew, LoudnessTarget, PipelineTopology,
@@ -413,7 +414,10 @@ fn run(a: &Args) {
             workers: Some(0),
             ..Default::default()
         }),
-        bank.as_ref(),
+        TileProcessorExtras {
+            convolution: bank.as_ref(),
+            ..TileProcessorExtras::default()
+        },
     )
     .unwrap_or_else(|e| panic!("Failed to build the processor: {e}"));
     let convolution_latency_samples = processor.convolution_latency_samples();

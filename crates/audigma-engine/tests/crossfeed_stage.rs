@@ -4,6 +4,7 @@
 
 use audigma_dsp::crossfeed::{Crossfeed, CrossfeedParams, CrossfeedState};
 use audigma_dsp::{AppliedApodization, FilterPhase, PcmRateHz};
+use audigma_engine::TileProcessorExtras;
 use audigma_engine::lifecycle::FrameGain;
 use audigma_engine::worker::{
     ChannelWorkerPool, EqControls, InputDspConfig, InputResampling, InputTileControls,
@@ -31,7 +32,7 @@ fn pool(channels: usize) -> ChannelWorkerPool {
             resampling: InputResampling::None,
         }),
         None,
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap()
 }

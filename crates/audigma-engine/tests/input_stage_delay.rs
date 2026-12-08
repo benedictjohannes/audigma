@@ -12,6 +12,7 @@ use audigma_dsp::{
     Apodization, AppliedApodization, FilterPhase, PcmRateHz, SampleFormat, TargetRateSpec,
 };
 use audigma_engine::GainRamp;
+use audigma_engine::TileProcessorExtras;
 use audigma_engine::lifecycle::FrameGain;
 use audigma_engine::pipeline_topology::PipelineTopology;
 use audigma_engine::processor::TileProcessor;
@@ -70,7 +71,7 @@ fn processor(
         false,
         config,
         None,
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap()
 }

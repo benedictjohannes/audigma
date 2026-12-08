@@ -9,6 +9,7 @@ use audigma_dsp::{
     ModulatorNtf, OverloadPolicy, PreampMode,
 };
 use audigma_engine::GainRamp;
+use audigma_engine::TileProcessorExtras;
 use audigma_engine::lifecycle::FrameGain;
 use audigma_engine::traits::DsdDecodeConfig;
 use audigma_engine::worker::{ChannelWorkerPool, TargetDsdConfig};
@@ -123,7 +124,7 @@ fn check_input_dsp_allocations() {
                 },
             }),
             None,
-            None,
+            TileProcessorExtras::default(),
         )
         .unwrap();
         let dsd = [0x69; 4096];

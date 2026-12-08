@@ -21,6 +21,7 @@ use audigma_dsp::{
     PcmRateHz, PreampMode, SampleFormat, SvfState, TargetRateSpec,
 };
 use audigma_engine::GainRamp;
+use audigma_engine::TileProcessorExtras;
 use audigma_engine::decimator::ChannelDecimatorPool;
 use audigma_engine::lifecycle::FrameGain;
 use audigma_engine::pipeline_topology::PipelineTopology;
@@ -401,7 +402,7 @@ impl Rig {
             false,
             config,
             None,
-            None,
+            TileProcessorExtras::default(),
         )
         .unwrap();
         Self {
@@ -924,7 +925,7 @@ fn incoming_chain_must_match_the_pool_channels_and_rate() {
         None,
         Some(config),
         None,
-        None,
+        TileProcessorExtras::default(),
     )
     .unwrap();
     let mut peak = EqFilter::new(EqFilterType::Peaking, 1_000.0);

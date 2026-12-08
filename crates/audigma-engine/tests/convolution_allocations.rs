@@ -13,6 +13,7 @@ use audigma_dsp::{
     PcmRateHz, PreampMode,
 };
 use audigma_engine::ConvolutionBank;
+use audigma_engine::TileProcessorExtras;
 use audigma_engine::worker::{ChannelWorkerPool, TargetDsdConfig};
 
 struct CountingAllocator;
@@ -86,7 +87,10 @@ fn convolution_stage_allocates_nothing_in_steady_state() {
                 workers: Some(workers),
                 ..Default::default()
             }),
-            Some(&bank),
+            TileProcessorExtras {
+                convolution: Some(&bank),
+                ..TileProcessorExtras::default()
+            },
         )
         .unwrap();
         let input = [0.3; 512];
