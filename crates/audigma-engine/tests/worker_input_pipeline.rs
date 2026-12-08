@@ -178,7 +178,8 @@ impl SerialChannel {
                         self.eq_states.fill(SvfState::ZERO);
                         self.eq_id = Some(chain.id());
                     }
-                    chain.process(self.channel, &mut self.eq_states, &mut baseband);
+                    let processed = chain.process(self.channel, &mut self.eq_states, &mut baseband);
+                    debug_assert!(processed, "the stage runs minimum-phase chains only");
                 }
                 None => self.eq_id = None,
             }
@@ -962,6 +963,7 @@ fn boost_chain(rate: PcmRateHz) -> CompiledEq {
         &["FL", "FR"],
         rate,
         PreampMode::Auto,
+        audigma_dsp::FilterPhase::Minimum,
     )
     .unwrap()
     .unwrap()
@@ -1143,9 +1145,16 @@ fn eq_chain_must_match_the_pool_channels_and_rate() {
     let mut peak = EqFilter::new(EqFilterType::Peaking, 1_000.0);
     peak.gain_db = Some(3.0);
     let compile = |positions: &[&str], rate| {
-        CompiledEq::compile(&[peak.clone()], None, positions, rate, PreampMode::Auto)
-            .unwrap()
-            .unwrap()
+        CompiledEq::compile(
+            &[peak.clone()],
+            None,
+            positions,
+            rate,
+            PreampMode::Auto,
+            audigma_dsp::FilterPhase::Minimum,
+        )
+        .unwrap()
+        .unwrap()
     };
     let input = [0.1; FRAMES];
     let gains = [FrameGain::Preserve; FRAMES];

@@ -43,10 +43,13 @@ pub use defaults::{
 };
 pub use eq::{
     Biquad, CompiledEq, EQ_CROSSFADE_SECONDS, EQ_DEFAULT_Q, EQ_FC_CLAMP_FRACTION, EQ_FREQ_MAX_HZ,
-    EQ_FREQ_MIN_HZ, EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EQ_MAX_FILTERS_PER_PRESET,
+    EQ_FREQ_MIN_HZ, EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EQ_LINEAR_GRID_OVERSAMPLING,
+    EQ_LINEAR_KAISER_BETA, EQ_LINEAR_MIN_BANDWIDTH_HZ, EQ_MAX_FILTERS_PER_PRESET,
     EQ_MAX_SECTIONS_PER_CHANNEL, EQ_MIN_RATE_HZ, EQ_Q_MAX, EQ_Q_MIN, EqChannelChain, EqError,
     EqFilter, EqFilterType, EqSlot, FilterProblem, GRAPHIC_SLIDER_LIMIT_DB, GraphicBand,
-    GraphicLayout, PreampMode, SvfSection, SvfState, eq_fade_samples, prototype_magnitude,
+    GraphicLayout, LinearWarning, PreampMode, Realisation, SvfSection, SvfState, eq_fade_samples,
+    linear_delay_samples, linear_stage_delay_samples, linear_taps, prototype_magnitude,
+    render_linear_taps,
 };
 pub use fir::{
     DSD_BYTE_TO_FLOATS, FirError, HalfBandCascade, HalfBandDecimationCascade,

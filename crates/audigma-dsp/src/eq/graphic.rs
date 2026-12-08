@@ -667,6 +667,7 @@ mod tests {
                     &["FL", "FR"],
                     PcmRateHz::PCM_384000,
                     PreampMode::Fixed(0.0),
+                    crate::config::FilterPhase::Minimum,
                 )
                 .unwrap()
                 .unwrap();

@@ -210,9 +210,16 @@ impl Chains {
     /// between the chains and from the dry signal.
     fn new(rate: PcmRateHz) -> Self {
         let compile = |filters: &[EqFilter]| {
-            CompiledEq::compile(filters, None, &["FL", "FR"], rate, PreampMode::Auto)
-                .unwrap()
-                .unwrap()
+            CompiledEq::compile(
+                filters,
+                None,
+                &["FL", "FR"],
+                rate,
+                PreampMode::Auto,
+                audigma_dsp::FilterPhase::Minimum,
+            )
+            .unwrap()
+            .unwrap()
         };
         let mut peak = EqFilter::new(EqFilterType::Peaking, 1_000.0);
         peak.gain_db = Some(6.0);
@@ -261,7 +268,8 @@ struct Fade {
 /// `buf` through `chain` (or untouched for `None`) with `states` carried.
 fn run_chain(chain: Option<&CompiledEq>, channel: usize, states: &mut [SvfState], buf: &mut [f64]) {
     if let Some(chain) = chain {
-        chain.process(channel, states, buf);
+        let processed = chain.process(channel, states, buf);
+        debug_assert!(processed, "the stage runs minimum-phase chains only");
     }
 }
 
@@ -884,7 +892,8 @@ fn fade_placed_to_end_at_an_input_frame() {
             // B alone from the global fade start, zero states.
             let mut states = vec![SvfState::ZERO; EQ_MAX_SECTIONS_PER_CHANNEL];
             let mut incoming = x[fade.start..].to_vec();
-            chains.b.process(ch, &mut states, &mut incoming);
+            let processed = chains.b.process(ch, &mut states, &mut incoming);
+            debug_assert!(processed, "the stage runs minimum-phase chains only");
             for g in s..x.len() {
                 assert_eq!(
                     y[ch][g].to_bits(),
@@ -931,9 +940,16 @@ fn incoming_chain_must_match_the_pool_channels_and_rate() {
     let mut peak = EqFilter::new(EqFilterType::Peaking, 1_000.0);
     peak.gain_db = Some(3.0);
     let compile = |positions: &[&str], rate| {
-        CompiledEq::compile(&[peak.clone()], None, positions, rate, PreampMode::Auto)
-            .unwrap()
-            .unwrap()
+        CompiledEq::compile(
+            &[peak.clone()],
+            None,
+            positions,
+            rate,
+            PreampMode::Auto,
+            audigma_dsp::FilterPhase::Minimum,
+        )
+        .unwrap()
+        .unwrap()
     };
     let good = compile(&["FL", "FR"], PcmRateHz::PCM_44100);
     let other_good = compile(&["FL", "FR"], PcmRateHz::PCM_44100);

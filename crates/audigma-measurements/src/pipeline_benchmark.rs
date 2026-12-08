@@ -185,10 +185,14 @@ fn full_chain(rate: PcmRateHz, shift: f64) -> CompiledEq {
         &["FL"],
         rate,
         PreampMode::Auto,
+        audigma_dsp::FilterPhase::Minimum,
     )
     .expect("benchmark chain compiles")
     .expect("benchmark chain is not flat");
-    assert_eq!(chain.chain(0).sections().len(), EQ_MAX_SECTIONS_PER_CHANNEL);
+    assert_eq!(
+        chain.chain(0).unwrap().sections().len(),
+        EQ_MAX_SECTIONS_PER_CHANNEL
+    );
     chain
 }
 

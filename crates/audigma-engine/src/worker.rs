@@ -172,11 +172,12 @@ impl EqStage {
         let out = &mut self.scratch[..n];
         out[..current_end].copy_from_slice(&tile[..current_end]);
         if let (Some(chain), Some(bank)) = (eq.current, current_bank) {
-            chain.process(
+            let processed = chain.process(
                 self.channel,
                 &mut self.banks[bank].states,
                 &mut out[..current_end],
             );
+            debug_assert!(processed, "the stage runs minimum-phase chains only");
         }
         let Some(fade) = eq.fade else {
             return out;
@@ -184,7 +185,8 @@ impl EqStage {
         let inc = &mut self.incoming[..n - incoming_begin];
         inc.copy_from_slice(&tile[incoming_begin..]);
         if let (Some(chain), Some(bank)) = (fade.incoming, incoming_bank) {
-            chain.process(self.channel, &mut self.banks[bank].states, inc);
+            let processed = chain.process(self.channel, &mut self.banks[bank].states, inc);
+            debug_assert!(processed, "the stage runs minimum-phase chains only");
         }
         let f = self.fade_samples as f64;
         for (i, out) in out.iter_mut().enumerate().skip(incoming_begin) {
@@ -2497,9 +2499,16 @@ mod tests {
         let mut shelf = EqFilter::new(EqFilterType::LowShelf, 120.0);
         shelf.gain_db = Some(4.0);
         shelf.channels = Some(vec!["FL".into()]);
-        CompiledEq::compile(&[peak, shelf], None, &["FL", "FR"], rate, PreampMode::Auto)
-            .unwrap()
-            .unwrap()
+        CompiledEq::compile(
+            &[peak, shelf],
+            None,
+            &["FL", "FR"],
+            rate,
+            PreampMode::Auto,
+            audigma_dsp::FilterPhase::Minimum,
+        )
+        .unwrap()
+        .unwrap()
     }
 
     #[test]
@@ -2535,7 +2544,8 @@ mod tests {
                 |states: &mut [SvfState], dc: &mut DcBlocker, chain: Option<&CompiledEq>| {
                     let mut buf = input.clone();
                     if let Some(chain) = chain {
-                        chain.process(channel, states, &mut buf);
+                        let processed = chain.process(channel, states, &mut buf);
+                        debug_assert!(processed, "the stage runs minimum-phase chains only");
                     }
                     let mut out = vec![0.0; buf.len()];
                     dc.process(&buf, &mut out);

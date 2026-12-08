@@ -142,6 +142,7 @@ fn check_input_dsp_allocations() {
                 &["FL", "FR"],
                 PcmRateHz::PCM_48000,
                 PreampMode::Auto,
+                audigma_dsp::FilterPhase::Minimum,
             )
             .unwrap()
         };

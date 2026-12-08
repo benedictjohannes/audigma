@@ -497,6 +497,7 @@ impl Settings {
             channel_positions,
             rate,
             preamp,
+            audigma_dsp::FilterPhase::Minimum,
         )
         .map_err(|e| {
             let name = |slot| match slot {

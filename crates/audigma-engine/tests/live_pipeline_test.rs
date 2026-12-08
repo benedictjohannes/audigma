@@ -464,8 +464,8 @@ fn live_pipeline_compiles_the_eq_for_the_running_rate_and_positions() {
         let chain = pipeline.eq().unwrap();
         assert_eq!(chain.rate(), pipeline.intermediate_rate());
         // Channel 1 is FL.
-        assert!(chain.chain(0).sections().is_empty());
-        assert_eq!(chain.chain(1).sections().len(), 1);
+        assert!(chain.chain(0).unwrap().sections().is_empty());
+        assert_eq!(chain.chain(1).unwrap().sections().len(), 1);
         assert!((chain.preamp_db() + 4.0).abs() < 0.1);
     }
 
@@ -510,9 +510,16 @@ fn live_pipeline_takes_published_eq_chains_and_returns_retired_ones() {
         let mut peak = EqFilter::new(EqFilterType::Peaking, 1000.0);
         peak.gain_db = Some(gain_db);
         Arc::new(
-            CompiledEq::compile(&[peak], None, &["FL", "FR"], rate, PreampMode::Auto)
-                .unwrap()
-                .unwrap(),
+            CompiledEq::compile(
+                &[peak],
+                None,
+                &["FL", "FR"],
+                rate,
+                PreampMode::Auto,
+                audigma_dsp::FilterPhase::Minimum,
+            )
+            .unwrap()
+            .unwrap(),
         )
     };
     let control = DaemonControlHandle::new(
@@ -575,9 +582,16 @@ fn telemetry_reports_the_eq_selection_and_the_running_preamp() {
     let mut peak = EqFilter::new(EqFilterType::Peaking, 1000.0);
     peak.gain_db = Some(3.0);
     let chain = Arc::new(
-        CompiledEq::compile(&[peak], None, &["FL", "FR"], rate, PreampMode::Auto)
-            .unwrap()
-            .unwrap(),
+        CompiledEq::compile(
+            &[peak],
+            None,
+            &["FL", "FR"],
+            rate,
+            PreampMode::Auto,
+            audigma_dsp::FilterPhase::Minimum,
+        )
+        .unwrap()
+        .unwrap(),
     );
     assert!(chain.preamp_db() < 0.0);
     let control = DaemonControlHandle::new(

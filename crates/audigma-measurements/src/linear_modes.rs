@@ -433,6 +433,7 @@ fn eq_impulse(a: &Args) {
         &a.eq_positions,
         rate,
         a.eq_preamp,
+        audigma_dsp::FilterPhase::Minimum,
     )
     .unwrap_or_else(|e| panic!("EQ compile failed: {e}"));
     let channels = a.eq_positions.len();
@@ -450,7 +451,8 @@ fn eq_impulse(a: &Args) {
                 block[0] = 1.0;
             }
             if let Some(eq) = &eq {
-                eq.process(ch, &mut states[ch], &mut block);
+                let processed = eq.process(ch, &mut states[ch], &mut block);
+                debug_assert!(processed, "minimum-phase chain");
             }
             block_peak = block_peak.max(block.iter().fold(0.0, |m, x| m.max(x.abs())));
             response.extend_from_slice(&block);

@@ -30,6 +30,15 @@ pub struct ConvolutionFilter {
     pub(super) inverse: Arc<dyn ComplexToReal<f64>>,
 }
 
+impl std::fmt::Debug for ConvolutionFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConvolutionFilter")
+            .field("block", &self.block)
+            .field("partitions", &self.partitions)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ConvolutionFilter {
     fn build(
         taps: &[f64],
@@ -98,6 +107,7 @@ impl ConvolutionFilter {
 }
 
 /// The result of compiling all channels: shareable filters and the levels they were built with.
+#[derive(Debug, Clone)]
 pub struct CompiledConvolution {
     /// The running rate in Hz the taps were compiled for, as passed to [`Self::compile`]. A consumer
     /// checks it against the rate it runs at: the block size, and so the latency, depend on it.

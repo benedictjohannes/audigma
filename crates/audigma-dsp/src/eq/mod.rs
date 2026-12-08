@@ -15,10 +15,15 @@ mod compile;
 mod design;
 mod graphic;
 mod graphic_tables;
+mod linear;
 
-pub use compile::{CompiledEq, EqChannelChain, PreampMode};
+pub use compile::{CompiledEq, EqChannelChain, PreampMode, Realisation};
 pub use design::{Biquad, SvfSection, SvfState};
 pub use graphic::{GRAPHIC_SLIDER_LIMIT_DB, GraphicBand, GraphicLayout};
+pub use linear::{
+    EQ_LINEAR_GRID_OVERSAMPLING, EQ_LINEAR_KAISER_BETA, EQ_LINEAR_MIN_BANDWIDTH_HZ, LinearWarning,
+    linear_delay_samples, linear_stage_delay_samples, linear_taps, render_linear_taps,
+};
 
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::fmt;
@@ -209,6 +214,26 @@ impl EqFilter {
         self.design_freq_hz(rate) < self.freq_hz
     }
 
+    /// What is worth a warning when the filter runs under `phase = "linear"` (`config explain` and
+    /// validation report it by key path, like [`Self::is_clamped_at`]): an all-pass has no effect, and any
+    /// other type with `freq_hz / q` below [`EQ_LINEAR_MIN_BANDWIDTH_HZ`] is realised with a larger error.
+    /// Never an error: the filter stays valid in both modes. Flat filters (dropped at compile time) are
+    /// not reported.
+    pub fn linear_warning(&self) -> Option<LinearWarning> {
+        if self.is_flat() {
+            return None;
+        }
+        if self.filter_type == EqFilterType::AllPass {
+            return Some(LinearWarning::AllPass);
+        }
+        let bandwidth_hz = self.freq_hz / self.q;
+        (bandwidth_hz < EQ_LINEAR_MIN_BANDWIDTH_HZ).then_some(LinearWarning::NarrowBand {
+            bandwidth_hz,
+            // Worst measured error by bandwidth class (5-10 Hz: 2.64 dB, 10-20 Hz: 0.96 dB).
+            max_error_db: if bandwidth_hz >= 10.0 { 1.0 } else { 2.7 },
+        })
+    }
+
     /// Analog prototype magnitude `|H(j 2 pi f)|` at `freq_hz` (rate independent, unclamped `freq_hz`).
     ///
     /// RBJ cookbook transfer functions with `s` normalised to `w0 = 2 pi freq_hz`, `A = 10^(gain_db/40)`:
@@ -301,6 +326,8 @@ pub enum EqError {
     RateTooLow(u32),
     #[error("fixed EQ preamp {0} dB is not finite")]
     InvalidPreamp(f64),
+    #[error("linear-phase EQ filter: {0}")]
+    Fir(#[from] crate::convolution::ConvolutionError),
 }
 
 /// An analog biquad `(n2 s^2 + n1 s + n0) / (d2 s^2 + d1 s + d0)` in `s` normalised to `w0`.
@@ -344,5 +371,7 @@ impl Prototype {
     }
 }
 
+#[cfg(test)]
+mod linear_tests;
 #[cfg(test)]
 mod tests;

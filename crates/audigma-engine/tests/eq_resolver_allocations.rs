@@ -52,9 +52,16 @@ fn chain(rate: PcmRateHz, channels: usize, gain_db: f64) -> Arc<CompiledEq> {
     peak.gain_db = Some(gain_db);
     let positions = &["FL", "FR", "FC", "LFE"][..channels];
     Arc::new(
-        CompiledEq::compile(&[peak], None, positions, rate, PreampMode::Auto)
-            .unwrap()
-            .unwrap(),
+        CompiledEq::compile(
+            &[peak],
+            None,
+            positions,
+            rate,
+            PreampMode::Auto,
+            audigma_dsp::FilterPhase::Minimum,
+        )
+        .unwrap()
+        .unwrap(),
     )
 }
 

@@ -30,7 +30,15 @@ fn db(x: f64) -> f64 {
 }
 
 fn compile(primary: &[EqFilter], overlay: Option<&[EqFilter]>) -> Option<CompiledEq> {
-    CompiledEq::compile(primary, overlay, &["FL", "FR"], R48, PreampMode::Auto).unwrap()
+    CompiledEq::compile(
+        primary,
+        overlay,
+        &["FL", "FR"],
+        R48,
+        PreampMode::Auto,
+        crate::config::FilterPhase::Minimum,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -70,9 +78,9 @@ fn all_pass_has_unity_magnitude() {
 fn flat_sections_are_dropped_and_a_flat_preset_is_no_chain() {
     let lp = filt(EqFilterType::LowPass, 15_000.0, EQ_DEFAULT_Q, None);
     let eq = compile(&[peaking(1000.0, 0.0), lp.clone()], None).unwrap();
-    assert_eq!(eq.chain(0).sections().len(), 1);
+    assert_eq!(eq.chain(0).unwrap().sections().len(), 1);
     assert_eq!(
-        eq.chain(0).sections()[0],
+        eq.chain(0).unwrap().sections()[0],
         lp.section(R48).unwrap(),
         "the remaining section is the low-pass"
     );
@@ -85,7 +93,15 @@ fn flat_sections_are_dropped_and_a_flat_preset_is_no_chain() {
     assert!(compile(&[], None).is_none());
     assert!(compile(&[], Some(&flat)).is_none());
     // No chain even with a fixed preamp: flat is bit-identical to no EQ.
-    let fixed = CompiledEq::compile(&flat, None, &["FL"], R48, PreampMode::Fixed(-6.0)).unwrap();
+    let fixed = CompiledEq::compile(
+        &flat,
+        None,
+        &["FL"],
+        R48,
+        PreampMode::Fixed(-6.0),
+        crate::config::FilterPhase::Minimum,
+    )
+    .unwrap();
     assert!(fixed.is_none());
 }
 
@@ -94,13 +110,16 @@ fn overlay_equal_to_primary_is_ignored() {
     let p = [peaking(1000.0, 3.0), peaking(5000.0, -2.0)];
     let eq = compile(&p, Some(&p)).unwrap();
     assert!(!eq.overlay_active());
-    assert_eq!(eq.chain(0).sections().len(), 2);
+    assert_eq!(eq.chain(0).unwrap().sections().len(), 2);
 
     let o = [peaking(200.0, 1.0)];
     let eq = compile(&p, Some(&o)).unwrap();
     assert!(eq.overlay_active());
-    assert_eq!(eq.chain(1).sections().len(), 3);
-    assert_eq!(eq.chain(1).sections()[2], o[0].section(R48).unwrap());
+    assert_eq!(eq.chain(1).unwrap().sections().len(), 3);
+    assert_eq!(
+        eq.chain(1).unwrap().sections()[2],
+        o[0].section(R48).unwrap()
+    );
 }
 
 #[test]
@@ -110,9 +129,16 @@ fn fixed_preamp_is_verbatim_and_peak_still_reports_the_boost() {
     assert!((auto.peak_gain_db() - 6.0).abs() < 1e-3);
     assert_eq!(auto.preamp_db(), -auto.peak_gain_db());
 
-    let fixed = CompiledEq::compile(&p, None, &["FL"], R48, PreampMode::Fixed(-1.5))
-        .unwrap()
-        .unwrap();
+    let fixed = CompiledEq::compile(
+        &p,
+        None,
+        &["FL"],
+        R48,
+        PreampMode::Fixed(-1.5),
+        crate::config::FilterPhase::Minimum,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(fixed.preamp_db(), -1.5);
     assert_eq!(fixed.peak_gain_db(), auto.peak_gain_db());
     assert!((db(fixed.magnitude(0, 1000.0)) - 4.5).abs() < 1e-3);
@@ -142,9 +168,16 @@ fn auto_preamp_bounds_the_realised_peak_on_every_channel() {
         filt(EqFilterType::LowPass, 18_000.0, 2.0, None),
     ];
     for rate in [R441, R48, R384] {
-        let eq = CompiledEq::compile(&p, None, &["FL", "FR"], rate, PreampMode::Auto)
-            .unwrap()
-            .unwrap();
+        let eq = CompiledEq::compile(
+            &p,
+            None,
+            &["FL", "FR"],
+            rate,
+            PreampMode::Auto,
+            crate::config::FilterPhase::Minimum,
+        )
+        .unwrap()
+        .unwrap();
         let nyq = 0.5 * f64::from(rate.get());
         let mut brute = f64::NEG_INFINITY;
         for ch in 0..2 {
@@ -171,16 +204,17 @@ fn channel_tokens_follow_labels() {
         &positions,
         R48,
         PreampMode::Auto,
+        crate::config::FilterPhase::Minimum,
     )
     .unwrap()
     .unwrap();
     let sa = a.section(R48).unwrap();
     let sb = b.section(R48).unwrap();
     let sc = c.section(R48).unwrap();
-    assert_eq!(eq.chain(0).sections(), [sa, sc]);
-    assert_eq!(eq.chain(1).sections(), [sc]);
-    assert_eq!(eq.chain(2).sections(), [sb, sc]);
-    assert_eq!(eq.chain(3).sections(), [sb, sc]);
+    assert_eq!(eq.chain(0).unwrap().sections(), [sa, sc]);
+    assert_eq!(eq.chain(1).unwrap().sections(), [sc]);
+    assert_eq!(eq.chain(2).unwrap().sections(), [sb, sc]);
+    assert_eq!(eq.chain(3).unwrap().sections(), [sb, sc]);
 
     // Repeated MONO slots both take a MONO filter.
     let mono = CompiledEq::compile(
@@ -189,10 +223,11 @@ fn channel_tokens_follow_labels() {
         &["MONO", "MONO"],
         R48,
         PreampMode::Auto,
+        crate::config::FilterPhase::Minimum,
     )
     .unwrap()
     .unwrap();
-    assert_eq!(mono.chain(1).sections().len(), 1);
+    assert_eq!(mono.chain(1).unwrap().sections().len(), 1);
 
     let err = CompiledEq::compile(
         std::slice::from_ref(&c),
@@ -200,6 +235,7 @@ fn channel_tokens_follow_labels() {
         &["FL", "FR"],
         R48,
         PreampMode::Auto,
+        crate::config::FilterPhase::Minimum,
     )
     .unwrap_err();
     assert_eq!(
@@ -223,7 +259,15 @@ fn more_than_32_filters_is_an_error() {
     let ok = &many[..EQ_MAX_FILTERS_PER_PRESET];
     assert!(compile(ok, Some(ok)).is_some());
     assert_eq!(
-        CompiledEq::compile(ok, Some(&many), &["FL"], R48, PreampMode::Auto).unwrap_err(),
+        CompiledEq::compile(
+            ok,
+            Some(&many),
+            &["FL"],
+            R48,
+            PreampMode::Auto,
+            crate::config::FilterPhase::Minimum
+        )
+        .unwrap_err(),
         EqError::TooManyFilters {
             slot: EqSlot::Overlay,
             count: EQ_MAX_FILTERS_PER_PRESET + 1
@@ -232,7 +276,10 @@ fn more_than_32_filters_is_an_error() {
     // A full primary + a different full overlay fills the 64-section chain.
     let other = vec![peaking(2000.0, 1.0); EQ_MAX_FILTERS_PER_PRESET];
     let eq = compile(ok, Some(&other)).unwrap();
-    assert_eq!(eq.chain(0).sections().len(), EQ_MAX_SECTIONS_PER_CHANNEL);
+    assert_eq!(
+        eq.chain(0).unwrap().sections().len(),
+        EQ_MAX_SECTIONS_PER_CHANNEL
+    );
 }
 
 #[test]
@@ -337,10 +384,17 @@ fn auto_preamp_covers_the_range_below_10_hz() {
     // further down at high Q); the preamp must cover it.
     for q in [EQ_DEFAULT_Q, 4.0] {
         let shelf = filt(EqFilterType::LowShelf, 10.0, q, Some(12.0));
-        let eq = CompiledEq::compile(&[shelf], None, &["FL"], R48, PreampMode::Auto)
-            .unwrap()
-            .unwrap();
-        let dc_gain_db = db(eq.chain(0).sections()[0].magnitude(0.0, R48));
+        let eq = CompiledEq::compile(
+            &[shelf],
+            None,
+            &["FL"],
+            R48,
+            PreampMode::Auto,
+            crate::config::FilterPhase::Minimum,
+        )
+        .unwrap()
+        .unwrap();
+        let dc_gain_db = db(eq.chain(0).unwrap().sections()[0].magnitude(0.0, R48));
         assert!((dc_gain_db - 12.0).abs() < 1e-9, "DC gain {dc_gain_db} dB");
         assert!(
             eq.preamp_db() <= -dc_gain_db,

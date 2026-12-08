@@ -197,6 +197,7 @@ pub fn response(
         positions,
         EQ_PREAMP_RATE,
         PreampMode::Auto,
+        audigma_dsp::FilterPhase::Minimum,
     ) {
         Ok(Some(c)) => c.preamp_db(),
         Ok(None) => 0.0,
@@ -509,6 +510,7 @@ mod tests {
             &lr(),
             EQ_PREAMP_RATE,
             PreampMode::Auto,
+            audigma_dsp::FilterPhase::Minimum,
         )
         .unwrap()
         .unwrap();
@@ -590,6 +592,7 @@ mod tests {
             &lr(),
             EQ_PREAMP_RATE,
             PreampMode::Auto,
+            audigma_dsp::FilterPhase::Minimum,
         )
         .unwrap()
         .unwrap()

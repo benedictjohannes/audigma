@@ -30,6 +30,9 @@ mod convolver;
 mod filter;
 mod resample;
 mod response;
+mod state;
+#[cfg(test)]
+mod state_tests;
 #[cfg(test)]
 mod tests;
 
@@ -39,6 +42,7 @@ pub use convolver::Convolver;
 pub use filter::{CompiledConvolution, ConvolutionFilter};
 pub use resample::{ResampledIr, resample_ir, resample_lead_samples};
 pub use response::{MAGNITUDE_FLOOR_DB, magnitude_db};
+pub use state::{ConvolverState, Crossfade, FadePath, Incoming};
 
 use crate::tables::SRC_TAPS_UNITY;
 
@@ -46,7 +50,7 @@ use crate::tables::SRC_TAPS_UNITY;
 pub const MAX_IR_SECONDS: f64 = 2.0;
 
 /// Errors of IR validation, resampling and compilation.
-#[derive(Debug, Error, PartialEq)]
+#[derive(Debug, Clone, Error, PartialEq)]
 pub enum ConvolutionError {
     #[error("sample rate must be non-zero")]
     ZeroRate,

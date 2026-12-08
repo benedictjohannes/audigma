@@ -200,9 +200,16 @@ mod tests {
         peak.gain_db = Some(gain_db);
         let positions = &["FL", "FR", "FC", "LFE"][..channels];
         Arc::new(
-            CompiledEq::compile(&[peak], None, positions, rate(hz), PreampMode::Auto)
-                .unwrap()
-                .expect("non-flat"),
+            CompiledEq::compile(
+                &[peak],
+                None,
+                positions,
+                rate(hz),
+                PreampMode::Auto,
+                audigma_dsp::FilterPhase::Minimum,
+            )
+            .unwrap()
+            .expect("non-flat"),
         )
     }
 

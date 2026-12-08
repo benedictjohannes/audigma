@@ -379,6 +379,7 @@ fn run(a: &Args) {
         &a.positions,
         eq_rate,
         PreampMode::Auto,
+        audigma_dsp::FilterPhase::Minimum,
     )
     .unwrap_or_else(|e| panic!("the EQ does not compile: {e:?}"));
 

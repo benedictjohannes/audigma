@@ -135,6 +135,7 @@ fn pass1_peak_and_gain_include_a_boosting_eq() {
         &OFFLINE_CHANNEL_POSITIONS,
         topology.intermediate_rate,
         PreampMode::Fixed(0.0),
+        audigma_dsp::FilterPhase::Minimum,
     )
     .unwrap()
     .unwrap();
