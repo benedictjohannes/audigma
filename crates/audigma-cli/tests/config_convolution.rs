@@ -535,11 +535,18 @@ fn config_explain_json_reports_the_convolution_and_the_latency() {
     assert_eq!(c["files"].as_array().unwrap().len(), 1);
 
     let l = &json["latency"];
-    for key in ["input_ms", "convolution_ms", "cascade_ms", "total_ms"] {
+    for key in [
+        "input_ms",
+        "eq_ms",
+        "convolution_ms",
+        "cascade_ms",
+        "total_ms",
+    ] {
         assert!(l[key].is_f64(), "{key}: {l}");
     }
     assert!(l["convolution_ms"].as_f64().unwrap() > 0.0);
     let sum = l["input_ms"].as_f64().unwrap()
+        + l["eq_ms"].as_f64().unwrap()
         + l["convolution_ms"].as_f64().unwrap()
         + l["cascade_ms"].as_f64().unwrap();
     assert!((sum - l["total_ms"].as_f64().unwrap()).abs() < 1e-9);

@@ -322,8 +322,8 @@ fn convolution_line(c: &audigma_engine::ConvolutionTelemetry) -> String {
 /// The `status` line of the latency: the total and where it comes from.
 fn latency_line(l: &audigma_engine::LatencyTelemetry) -> String {
     format!(
-        "{:.1} ms (input {:.1}, convolution {:.1}, cascade {:.1})",
-        l.total_ms, l.input_ms, l.convolution_ms, l.cascade_ms
+        "{:.1} ms (input {:.1}, eq {:.1}, convolution {:.1}, cascade {:.1})",
+        l.total_ms, l.input_ms, l.eq_ms, l.convolution_ms, l.cascade_ms
     )
 }
 
@@ -802,14 +802,14 @@ mod tests {
     fn the_latency_line_splits_the_total() {
         let l = audigma_engine::LatencyTelemetry {
             input_ms: 0.94,
-            eq_ms: 0.0,
+            eq_ms: 14.2,
             convolution_ms: 5.3,
             cascade_ms: 0.06,
-            total_ms: 6.3,
+            total_ms: 20.5,
         };
         assert_eq!(
             latency_line(&l),
-            "6.3 ms (input 0.9, convolution 5.3, cascade 0.1)"
+            "20.5 ms (input 0.9, eq 14.2, convolution 5.3, cascade 0.1)"
         );
     }
 

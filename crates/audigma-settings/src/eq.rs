@@ -9,9 +9,9 @@
 use std::collections::BTreeMap;
 
 use audigma_dsp::{
-    CompiledEq, EQ_DEFAULT_Q, EQ_FC_CLAMP_FRACTION, EQ_MAX_FILTERS_PER_PRESET, EqError, EqFilter,
-    EqFilterType, EqSlot, FilterPhase, FilterProblem, GRAPHIC_SLIDER_LIMIT_DB, GraphicLayout,
-    PcmRateHz, PreampMode,
+    CompiledEq, EQ_DEFAULT_Q, EQ_FC_CLAMP_FRACTION, EQ_LINEAR_MIN_BANDWIDTH_HZ,
+    EQ_MAX_FILTERS_PER_PRESET, EqError, EqFilter, EqFilterType, EqSlot, FilterPhase, FilterProblem,
+    GRAPHIC_SLIDER_LIMIT_DB, GraphicLayout, LinearWarning, PcmRateHz, PreampMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -321,6 +321,11 @@ impl EqConfig {
     }
 
     pub(crate) fn warnings(&self, out: &mut Vec<FieldIssue>) {
+        if self.phase() == FilterPhase::Linear {
+            for (name, preset) in &self.presets {
+                out.extend(linear_issues(name, preset));
+            }
+        }
         if let (Some(primary), Some(overlay)) =
             (self.slot(EqSlot::Primary), self.slot(EqSlot::Overlay))
             && primary == overlay
@@ -333,6 +338,41 @@ impl EqConfig {
             });
         }
     }
+}
+
+/// The filters of `preset` that `phase = "linear"` realises with a caveat
+/// ([`EqFilter::linear_warning`]), keyed like the corner-clamp warnings: a parametric preset by
+/// filter, a graphical one by its `graphical` key (its sections are the layout's bands, not file
+/// filters). A filter that fails validation is skipped: validation reports it.
+fn linear_issues(name: &str, preset: &EqPreset) -> Vec<FieldIssue> {
+    let parametric = preset.graphical.is_none();
+    preset
+        .to_filters()
+        .iter()
+        .enumerate()
+        .filter(|(_, filter)| filter.validate().is_ok())
+        .filter_map(|(index, filter)| {
+            let message = match filter.linear_warning()? {
+                LinearWarning::NarrowBand {
+                    bandwidth_hz,
+                    max_error_db,
+                } => format!(
+                    "bandwidth {bandwidth_hz:.1} Hz (freq_hz / q) is below {EQ_LINEAR_MIN_BANDWIDTH_HZ} Hz: with phase = \"linear\" its magnitude is realised with an error of up to {max_error_db} dB"
+                ),
+                LinearWarning::AllPass => {
+                    "an all-pass has no effect with phase = \"linear\"".to_string()
+                }
+            };
+            Some(FieldIssue {
+                path: if parametric {
+                    format!("eq.presets.{name}.filters[{index}]")
+                } else {
+                    format!("eq.presets.{name}.graphical")
+                },
+                message,
+            })
+        })
+        .collect()
 }
 
 /// The filter key a [`FilterProblem`] is about.
@@ -452,9 +492,12 @@ pub struct EqExplain {
     pub peak_gain_db: f64,
     /// [`CompiledEq::preamp_db`]: the auto-preamp ([`PreampMode::Auto`]) on every config path.
     pub preamp_db: f64,
-    /// One warning per realised filter whose `freq_hz` is clamped to
-    /// [`EQ_FC_CLAMP_FRACTION`] × the running rate, keyed by the filter's `freq_hz` path.
-    pub clamped: Vec<FieldIssue>,
+    /// The phase the chain is realised in.
+    pub phase: FilterPhase,
+    /// Under `minimum`: one warning per realised filter whose `freq_hz` is clamped to
+    /// [`EQ_FC_CLAMP_FRACTION`] × the running rate, keyed by the filter's `freq_hz` path. Under
+    /// `linear` (no clamp): one per realised filter with a [`LinearWarning`], keyed by the filter.
+    pub warnings: Vec<FieldIssue>,
 }
 
 impl Settings {
@@ -593,21 +636,27 @@ impl Settings {
     }
 
     /// Describes `chain`, compiled from this configuration by [`Self::compile_eq`] (for any channel
-    /// positions and preamp mode): the presets it runs, its peak and preamp, and the filters
-    /// clamped at its rate.
+    /// positions and preamp mode): the presets it runs, its phase, its peak and preamp, and the
+    /// warnings about its filters: clamped at its rate under `minimum`, caveats of the linear
+    /// realisation under `linear`.
     pub fn describe_eq(&self, chain: &CompiledEq) -> EqExplain {
         let running_rate = chain.rate();
         let eq = self.eq_config();
         let primary = eq.slot(EqSlot::Primary);
         let overlay = eq.slot(EqSlot::Overlay).filter(|_| chain.overlay_active());
-        let mut clamped = Vec::new();
+        let phase = chain.phase();
+        let mut warnings = Vec::new();
         for name in primary.into_iter().chain(overlay) {
             let preset = &eq.presets[name];
+            if phase == FilterPhase::Linear {
+                warnings.extend(linear_issues(name, preset));
+                continue;
+            }
             for (index, filter) in preset.to_filters().iter().enumerate() {
                 if filter.is_flat() || !filter.is_clamped_at(running_rate) {
                     continue;
                 }
-                clamped.push(FieldIssue {
+                warnings.push(FieldIssue {
                     // A graphical preset's sections are the layout's bands, not its file filters.
                     path: match preset.graphical {
                         Some(_) => format!("eq.presets.{name}.graphical"),
@@ -630,7 +679,8 @@ impl Settings {
             overlay_graphical: overlay.and_then(|name| eq.presets[name].graphical),
             peak_gain_db: chain.peak_gain_db(),
             preamp_db: chain.preamp_db(),
-            clamped,
+            phase,
+            warnings,
         }
     }
 }
@@ -901,10 +951,78 @@ channels = ["XX"]
         assert_eq!(at_44.overlay.as_deref(), Some("air"));
         assert!(at_44.peak_gain_db > 5.0, "{at_44:?}");
         assert_eq!(at_44.preamp_db, -at_44.peak_gain_db);
-        assert_eq!(at_44.clamped.len(), 1);
-        assert_eq!(at_44.clamped[0].path, "eq.presets.air.filters[0].freq_hz");
+        assert_eq!(at_44.warnings.len(), 1);
+        assert_eq!(at_44.warnings[0].path, "eq.presets.air.filters[0].freq_hz");
         let at_48 = s.explain_eq(PcmRateHz::PCM_48000).unwrap().unwrap();
-        assert!(at_48.clamped.is_empty());
+        assert!(at_48.warnings.is_empty());
+    }
+
+    const LINEAR_CAVEATS: &str = r#"
+[[eq.presets.hd650.filters]]
+type = "peaking"
+freq_hz = 100
+gain_db = 3
+q = 20
+
+[[eq.presets.hd650.filters]]
+type = "all-pass"
+freq_hz = 1000
+[[eq.presets.other.filters]]
+type = "peaking"
+freq_hz = 100
+gain_db = 3
+q = 10
+"#;
+
+    #[test]
+    fn linear_phase_warns_about_narrow_bands_and_all_pass_in_every_preset() {
+        let s = parse(&format!(
+            "[eq]\nphase = \"linear\"\nprimary = \"hd650\"\n{HD650}{LINEAR_CAVEATS}"
+        ))
+        .unwrap();
+        let w = s.warnings();
+        let paths: Vec<_> = w.iter().map(|i| i.path.as_str()).collect();
+        // `other` is not selected but is still reported.
+        assert_eq!(
+            paths,
+            [
+                "eq.presets.hd650.filters[2]",
+                "eq.presets.hd650.filters[3]",
+                "eq.presets.other.filters[0]"
+            ],
+            "{w:?}"
+        );
+        assert!(w[0].message.contains("5.0 Hz"), "{}", w[0].message);
+        assert!(w[1].message.contains("no effect"), "{}", w[1].message);
+        // Explain reports the selected preset only, with no corner-clamp warning.
+        let e = s.explain_eq(PcmRateHz::PCM_44100).unwrap().unwrap();
+        assert_eq!(e.phase, FilterPhase::Linear);
+        let paths: Vec<_> = e.warnings.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["eq.presets.hd650.filters[2]", "eq.presets.hd650.filters[3]"]
+        );
+        // Never an error, and silent under minimum phase.
+        let minimum = parse(&format!(
+            "[eq]\nprimary = \"hd650\"\n{HD650}{LINEAR_CAVEATS}"
+        ))
+        .unwrap();
+        assert!(minimum.warnings().is_empty());
+        let e = minimum.explain_eq(PcmRateHz::PCM_44100).unwrap().unwrap();
+        assert_eq!(e.phase, FilterPhase::Minimum);
+        assert!(e.warnings.is_empty());
+    }
+
+    #[test]
+    fn linear_phase_has_no_corner_clamp_warning() {
+        let hi =
+            "[[eq.presets.air.filters]]\ntype = \"high-shelf\"\nfreq_hz = 19900\ngain_db = 2\n";
+        let s = parse(&format!(
+            "[eq]\nphase = \"linear\"\nprimary = \"air\"\n{hi}"
+        ))
+        .unwrap();
+        let e = s.explain_eq(PcmRateHz::PCM_44100).unwrap().unwrap();
+        assert!(e.warnings.is_empty(), "{:?}", e.warnings);
     }
 
     #[test]

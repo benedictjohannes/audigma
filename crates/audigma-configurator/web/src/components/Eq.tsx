@@ -19,9 +19,9 @@ import { Alert, Tag } from "./ui";
 
 export type EqPageProps = Omit<FormProps, "controls" | "onReview" | "onSave" | "onEq">;
 
-const PATHS = ["eq.enabled", "eq.primary", "eq.overlay"];
+const PATHS = ["eq.enabled", "eq.phase", "eq.primary", "eq.overlay"];
 
-/** The equalizer page: the enable switch and the two preset slots, as in the form. */
+/** The equalizer page: the enable switch, the phase and the two preset slots, as in the form. */
 export function EqPage(fp: EqPageProps) {
   const { catalog } = fp;
   const resolved = useMemo(() => catalog.resolved(fp.set), [catalog, fp.set]);

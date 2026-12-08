@@ -7,8 +7,8 @@
 //! the curves and listed in `skipped`, so a draft with a half-typed filter still plots.
 
 use audigma_dsp::{
-    CompiledEq, EQ_MAX_FILTERS_PER_PRESET, EqFilter, EqFilterType, EqSlot, GraphicLayout,
-    PcmRateHz, PreampMode, prototype_magnitude,
+    CompiledEq, EQ_MAX_FILTERS_PER_PRESET, EqFilter, EqFilterType, EqSlot, FilterPhase,
+    GraphicLayout, PcmRateHz, PreampMode, prototype_magnitude,
 };
 use audigma_settings::{EqConfig, EqPreset};
 use schemars::JsonSchema;
@@ -24,9 +24,23 @@ pub const EQ_GRID_MIN_HZ: f64 = 10.0;
 pub const EQ_GRID_MAX_HZ: f64 = 20_000.0;
 /// Magnitudes are floored here, so a notch's null stays a finite JSON number.
 pub const EQ_PLOT_FLOOR_DB: f64 = -120.0;
-/// The running rate the shown auto-preamp is computed at: the highest one, so the value does not
-/// change with the source. The daemon's applied value can differ slightly at lower running rates.
+/// The running rate the shown minimum-phase auto-preamp is computed at: the highest one, so the
+/// value does not change with the source. The daemon's applied value can differ slightly at lower
+/// running rates.
 pub const EQ_PREAMP_RATE: PcmRateHz = PcmRateHz::PCM_384000;
+/// The rate the shown linear-phase auto-preamp is computed at: the base rate of
+/// [`EQ_PREAMP_RATE`]'s family. The linear FIR's resolution in Hz is the same at every rate of a
+/// family, so its realised peak (and the preamp) is essentially the one at [`EQ_PREAMP_RATE`],
+/// while a linear compile costs about 40 ms here instead of about 300 ms.
+pub const EQ_LINEAR_PREAMP_RATE: PcmRateHz = PcmRateHz::PCM_48000;
+
+/// The rate the preview preamp of `phase` is computed at.
+pub fn preamp_rate(phase: FilterPhase) -> PcmRateHz {
+    match phase {
+        FilterPhase::Minimum => EQ_PREAMP_RATE,
+        FilterPhase::Linear => EQ_LINEAR_PREAMP_RATE,
+    }
+}
 
 /// The response of one filter set on the grid.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -64,7 +78,7 @@ pub struct EqSlotPart {
 pub struct EqPresetResponse {
     /// The grid, shared by every curve.
     pub freqs_hz: Vec<f64>,
-    /// The running rate the preamp is computed at.
+    /// The running rate the preamp is computed at: [`preamp_rate`] of the configured phase.
     pub preamp_rate_hz: u32,
     /// The preset on its own: no slot or overlay context.
     pub response: EqResponse,
@@ -75,7 +89,7 @@ pub struct EqPresetResponse {
 pub struct EqCurrentResponse {
     /// The grid, shared by every curve.
     pub freqs_hz: Vec<f64>,
-    /// The running rate the preamps are computed at.
+    /// The running rate the preamps are computed at: [`preamp_rate`] of the configured phase.
     pub preamp_rate_hz: u32,
     /// `eq.enabled`: when false the daemon bypasses the EQ; the parts are still computed.
     pub enabled: bool,
@@ -171,6 +185,7 @@ pub fn response(
     primary: &[EqFilter],
     overlay: Option<&[EqFilter]>,
     skipped: Vec<String>,
+    phase: FilterPhase,
 ) -> EqResponse {
     let freqs = grid();
     let both = || primary.iter().chain(overlay.into_iter().flatten());
@@ -195,9 +210,9 @@ pub fn response(
         primary,
         overlay,
         positions,
-        EQ_PREAMP_RATE,
+        preamp_rate(phase),
         PreampMode::Auto,
-        audigma_dsp::FilterPhase::Minimum,
+        phase,
     ) {
         Ok(Some(c)) => c.preamp_db(),
         Ok(None) => 0.0,
@@ -224,8 +239,8 @@ pub fn preset_response(
     let (filters, skipped) = usable(name, preset, positions);
     Some(EqPresetResponse {
         freqs_hz: grid(),
-        preamp_rate_hz: EQ_PREAMP_RATE.get(),
-        response: response(positions, &filters, None, skipped),
+        preamp_rate_hz: preamp_rate(config.phase()).get(),
+        response: response(positions, &filters, None, skipped, config.phase()),
     })
 }
 
@@ -250,7 +265,7 @@ pub fn current_response(config: &EqConfig, positions: &[String]) -> EqCurrentRes
     let overlay = overlay.map(part);
     let slot_part = |p: &(String, Vec<EqFilter>, Vec<String>)| EqSlotPart {
         preset: p.0.clone(),
-        response: response(positions, &p.1, None, p.2.clone()),
+        response: response(positions, &p.1, None, p.2.clone(), config.phase()),
     };
     let primary_part = primary.as_ref().map(slot_part);
     let overlay_part = overlay.as_ref().map(slot_part);
@@ -261,7 +276,7 @@ pub fn current_response(config: &EqConfig, positions: &[String]) -> EqCurrentRes
             // Lists that differ only in skipped filters are equal once skipped: the compiler then
             // drops the overlay, so the curve must too.
             let overlay = (o.1 != p.1).then_some(o.1.as_slice());
-            Some(response(positions, &p.1, overlay, skipped))
+            Some(response(positions, &p.1, overlay, skipped, config.phase()))
         }
         _ => primary_part
             .as_ref()
@@ -270,7 +285,7 @@ pub fn current_response(config: &EqConfig, positions: &[String]) -> EqCurrentRes
     };
     EqCurrentResponse {
         freqs_hz: grid(),
-        preamp_rate_hz: EQ_PREAMP_RATE.get(),
+        preamp_rate_hz: preamp_rate(config.phase()).get(),
         enabled: config.enabled(),
         primary: primary_part,
         overlay: overlay_part,
@@ -572,6 +587,36 @@ mod tests {
         let combined = c.combined.unwrap();
         assert_eq!(curve(&combined, "FR"), curve(&overlay.response, "FR"));
         assert_eq!(combined.preamp_db, overlay.response.preamp_db);
+    }
+
+    #[test]
+    fn linear_phase_keeps_the_prototype_curve_and_takes_the_preamp_from_the_fir() {
+        let presets = [("a", preset(vec![peak(1000.0, 6.0)]))];
+        let minimum = config(&presets, Some("a"), None);
+        let mut linear = minimum.clone();
+        linear.phase = Some(audigma_dsp::FilterPhase::Linear);
+        let (m, l) = (
+            current_response(&minimum, &lr()),
+            current_response(&linear, &lr()),
+        );
+        let (m, l) = (m.combined.unwrap(), l.combined.unwrap());
+        // The plotted curve is the prototype in both modes.
+        assert_eq!(curve(&m, "FL"), curve(&l, "FL"));
+        let want = CompiledEq::compile(
+            &presets[0].1.to_filters(),
+            None,
+            &lr(),
+            EQ_LINEAR_PREAMP_RATE,
+            PreampMode::Auto,
+            audigma_dsp::FilterPhase::Linear,
+        )
+        .unwrap()
+        .unwrap()
+        .preamp_db();
+        assert_eq!(l.preamp_db, want);
+        assert_eq!(current_response(&linear, &lr()).preamp_rate_hz, 48_000);
+        assert_eq!(current_response(&minimum, &lr()).preamp_rate_hz, 384_000);
+        assert!((l.preamp_db + 6.0).abs() < 0.3, "{}", l.preamp_db);
     }
 
     #[test]

@@ -219,6 +219,7 @@ pub fn none_line() -> String {
 pub fn latency_json(latency: &PipelineLatency) -> Value {
     json!({
         "input_ms": latency.input.seconds * 1e3,
+        "eq_ms": latency.eq.seconds * 1e3,
         "convolution_ms": latency.convolution.seconds * 1e3,
         "cascade_ms": latency.cascade.seconds * 1e3,
         "total_ms": latency.total.seconds * 1e3,
@@ -229,9 +230,10 @@ pub fn latency_json(latency: &PipelineLatency) -> Value {
 /// The text line of the latency breakdown.
 pub fn latency_line(latency: &PipelineLatency) -> String {
     format!(
-        "Latency:       {:.2} ms (input {:.2}, convolution {:.2}, cascade {:.2})",
+        "Latency:       {:.2} ms (input {:.2}, eq {:.2}, convolution {:.2}, cascade {:.2})",
         latency.total.seconds * 1e3,
         latency.input.seconds * 1e3,
+        latency.eq.seconds * 1e3,
         latency.convolution.seconds * 1e3,
         latency.cascade.seconds * 1e3
     )

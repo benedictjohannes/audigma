@@ -1,7 +1,7 @@
 //! The EQ pieces shared by `config explain`, `convert` and `play`: the offline slot overrides
 //! (`--eq`, `--eq-overlay`) and the EQ report (text lines and the JSON `eq` object).
 
-use audigma_dsp::EqSlot;
+use audigma_dsp::{EqSlot, FilterPhase};
 use audigma_engine::OfflinePipeline;
 use audigma_settings::{EQ_SLOT_OFF, EqExplain, Settings};
 use clap::Args;
@@ -46,6 +46,14 @@ pub fn validate_offline(settings: &Settings) -> Result<(), CliError> {
     Ok(())
 }
 
+/// The config spelling of an EQ phase (`[eq] phase`).
+pub fn phase_name(phase: FilterPhase) -> &'static str {
+    match phase {
+        FilterPhase::Minimum => "minimum",
+        FilterPhase::Linear => "linear",
+    }
+}
+
 /// The `eq` object of the JSON reports (the caller writes `null` when there is no chain).
 pub fn eq_json(eq: &EqExplain) -> serde_json::Value {
     json!({
@@ -56,7 +64,8 @@ pub fn eq_json(eq: &EqExplain) -> serde_json::Value {
         "overlay_graphical": eq.overlay_graphical,
         "peak_gain_db": eq.peak_gain_db,
         "preamp_db": eq.preamp_db,
-        "warnings": eq.clamped.iter().map(|w| json!({
+        "phase": phase_name(eq.phase),
+        "warnings": eq.warnings.iter().map(|w| json!({
             "path": w.path,
             "message": w.message,
         })).collect::<Vec<_>>(),
@@ -92,7 +101,8 @@ pub fn eq_lines(eq: Option<&EqExplain>) -> Vec<String> {
             eq.peak_gain_db, eq.preamp_db
         ),
     ];
-    lines.extend(eq.clamped.iter().map(|w| format!("warning: {w}")));
+    lines.push(format!("EQ Phase:      {}", phase_name(eq.phase)));
+    lines.extend(eq.warnings.iter().map(|w| format!("warning: {w}")));
     lines
 }
 
@@ -115,7 +125,8 @@ mod tests {
             overlay_graphical,
             peak_gain_db: 3.0,
             preamp_db: -3.0,
-            clamped: Vec::new(),
+            phase: FilterPhase::Minimum,
+            warnings: Vec::new(),
         }
     }
 

@@ -31,6 +31,7 @@ use audigma_settings::{ApplyTier, Change, EqPreset, Settings, SettingsError};
 use serde::{Deserialize, Serialize};
 
 use crate::commands::convolution::config_dir;
+use crate::commands::eq::phase_name;
 use crate::error::CliError;
 use crate::ipc::{Instance, LoudnessReference};
 use crate::live_convolution::{self, Prepared, Wanted};
@@ -146,6 +147,46 @@ impl EqSource {
     }
 }
 
+/// The EQ chain a probe pipeline ([`LivePipeline::prepare`] on the settings being applied) already
+/// compiled, at the probe's running rate. The apply publishes it instead of compiling the same
+/// chain again: a linear-phase compile takes tens to hundreds of milliseconds, and an apply holds
+/// the apply lock while it runs.
+struct ProbedEq {
+    rate: PcmRateHz,
+    chain: Option<Arc<CompiledEq>>,
+}
+
+impl ProbedEq {
+    fn of(probe: &LivePipeline) -> Self {
+        Self {
+            rate: probe.intermediate_rate(),
+            chain: probe.eq_shared(),
+        }
+    }
+
+    /// The probe's chain (`Some(None)`: the probe had none) when it is the one
+    /// [`Settings::compile_eq`] of `settings` would give at the running `rate` for `channels`;
+    /// `None` when it is not (another rate, channel count or phase), and the caller compiles.
+    /// The probe is prepared from the same settings and positions, so a match on the three
+    /// makes the chains identical.
+    fn reusable(
+        &self,
+        settings: &Settings,
+        rate: PcmRateHz,
+        channels: usize,
+    ) -> Option<Option<Arc<CompiledEq>>> {
+        if self.rate != rate {
+            return None;
+        }
+        if let Some(chain) = &self.chain
+            && (chain.channel_count() != channels || chain.phase() != settings.eq_config().phase())
+        {
+            return None;
+        }
+        Some(self.chain.clone())
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -249,6 +290,15 @@ impl DaemonConfig {
     /// gain-only apply never fades. With no pipeline running nothing is published or recorded: the
     /// next pipeline is reconciled by [`Self::eq_pipeline_starting`].
     pub fn publish_live(&self, settings: &Settings) -> Result<(), String> {
+        self.publish_live_probed(settings, None)
+    }
+
+    /// [`Self::publish_live`] that reuses the EQ `probe` compiled, see [`ProbedEq`].
+    fn publish_live_probed(
+        &self,
+        settings: &Settings,
+        probe: Option<&ProbedEq>,
+    ) -> Result<(), String> {
         let rate = self.current_input_rate();
         let plan = settings
             .explain_for_input_rate(rate)
@@ -265,14 +315,14 @@ impl DaemonConfig {
             .map_err(|e| format!("crossfeed: {e}"))?;
         let level = settings.logging.as_ref().and_then(|l| l.level.as_deref());
         audigma_log::apply_settings_level(level).map_err(|e| e.to_string())?;
-        self.publish_eq(settings)
+        self.publish_eq(settings, probe)
     }
 
     /// Publishes the EQ of `settings` if it differs from what the running pipeline has. Holds the
     /// `eq_published` lock across the site check and the publish, so it serialises with
     /// [`Self::eq_pipeline_starting`]. With no running site nothing is recorded: the pipeline that
     /// starts next learns the effective settings from `eq_pipeline_starting`.
-    fn publish_eq(&self, settings: &Settings) -> Result<(), String> {
+    fn publish_eq(&self, settings: &Settings, probe: Option<&ProbedEq>) -> Result<(), String> {
         let mut published = lock(&self.eq_published);
         let Some((rate, channels)) = self.control.eq_running_site() else {
             return Ok(());
@@ -281,7 +331,7 @@ impl DaemonConfig {
         if *published == source {
             return Ok(());
         }
-        self.compile_and_publish(settings, &source, rate, channels)?;
+        self.compile_and_publish(settings, &source, rate, channels, probe)?;
         *published = source;
         Ok(())
     }
@@ -292,10 +342,15 @@ impl DaemonConfig {
         source: &EqSource,
         rate: PcmRateHz,
         channels: usize,
+        probe: Option<&ProbedEq>,
     ) -> Result<(), String> {
-        let chain = settings
-            .compile_eq(&source.channel_positions, rate, PreampMode::Auto)
-            .map_err(|e| e.to_string())?;
+        let chain = match probe.and_then(|p| p.reusable(settings, rate, channels)) {
+            Some(chain) => chain,
+            None => settings
+                .compile_eq(&source.channel_positions, rate, PreampMode::Auto)
+                .map_err(|e| e.to_string())?
+                .map(Arc::new),
+        };
         if let Some(chain) = &chain
             && chain.channel_count() != channels
         {
@@ -304,7 +359,6 @@ impl DaemonConfig {
                 chain.channel_count()
             ));
         }
-        let chain = chain.map(Arc::new);
         log_eq_apply(settings, chain.as_deref(), rate);
         self.control.publish_eq(chain);
         Ok(())
@@ -334,7 +388,7 @@ impl DaemonConfig {
         let source = EqSource::of(&effective);
         let prepared_source = EqSource::of(prepared_from);
         if source != prepared_source {
-            self.compile_and_publish(&effective, &source, rate, channels)?;
+            self.compile_and_publish(&effective, &source, rate, channels, None)?;
             *published = source;
         } else {
             if let Some(chain) = prepared {
@@ -585,6 +639,7 @@ impl DaemonConfig {
         };
         let probe = LivePipeline::prepare(new_effective.clone(), self.current_input_rate())
             .map_err(invalid)?;
+        let probed = ProbedEq::of(&probe);
         // A dry run holds no new bank to check against.
         if !dry_run {
             probe.with_convolution(new_bank).map_err(invalid)?;
@@ -666,7 +721,7 @@ impl DaemonConfig {
         let Some(tier) = report.applied else {
             return Ok(report);
         };
-        self.publish_live(&new_effective)
+        self.publish_live_probed(&new_effective, Some(&probed))
             .map_err(ConfigError::Failed)?;
         if report.deferred {
             return Ok(report);
@@ -874,6 +929,7 @@ fn log_eq_apply(settings: &Settings, chain: Option<&CompiledEq>, rate: PcmRateHz
         primary = eq.primary.as_deref().unwrap_or("off"),
         overlay = eq.overlay.as_deref().unwrap_or("off"),
         overlay_active = eq.overlay_active,
+        phase = phase_name(settings.eq_config().phase()),
         chain = chain.is_some(),
         preamp_db = chain.map_or(0.0, CompiledEq::preamp_db),
         peak_gain_db = chain.map_or(0.0, CompiledEq::peak_gain_db),
@@ -1092,6 +1148,35 @@ mod tests {
     }
 
     #[test]
+    fn the_probes_chain_is_reused_only_for_its_rate_channels_and_phase() {
+        let eq = "\n[eq]\nprimary = \"a\"\n\n[eq.presets.a]\nfilters = \
+                  [{ type = \"peaking\", freq_hz = 1000.0, gain_db = 3.0 }]\n";
+        let minimum = Settings::from_toml_str(&format!("{FILE}{eq}")).unwrap();
+        let linear = Settings::from_toml_str(&format!(
+            "{FILE}{}",
+            eq.replace("[eq]\n", "[eq]\nphase = \"linear\"\n")
+        ))
+        .unwrap();
+        let rate = PcmRateHz::PCM_44100;
+        let compiled = minimum
+            .compile_eq(&["FL", "FR"], rate, PreampMode::Auto)
+            .unwrap()
+            .map(Arc::new);
+        let id = compiled.as_ref().unwrap().id();
+        let probe = ProbedEq {
+            rate,
+            chain: compiled,
+        };
+        let reused = probe.reusable(&minimum, rate, 2).unwrap().unwrap();
+        assert_eq!(reused.id(), id, "the probe's chain, not a new compile");
+        assert!(probe.reusable(&minimum, PcmRateHz::PCM_48000, 2).is_none());
+        assert!(probe.reusable(&minimum, rate, 3).is_none());
+        assert!(probe.reusable(&linear, rate, 2).is_none());
+        let none = ProbedEq { rate, chain: None };
+        assert!(matches!(none.reusable(&minimum, rate, 2), Some(None)));
+    }
+
+    #[test]
     fn the_eq_is_published_only_when_what_the_chain_depends_on_changes() {
         use audigma_engine::DaemonOutputFormat;
         let dir = std::env::temp_dir().join(format!("audigma-eqpub-{}", std::process::id()));
@@ -1119,26 +1204,26 @@ mod tests {
         control.set_eq_running_site(Some((PcmRateHz::PCM_44100, 2)));
         let g0 = control.eq_generation();
 
-        config.publish_eq(&base).unwrap();
+        config.publish_eq(&base, None).unwrap();
         assert_eq!(control.eq_generation(), g0, "unchanged");
         config
-            .publish_eq(&parse(eq(true, "a", "x", 3.0, 9.0)))
+            .publish_eq(&parse(eq(true, "a", "x", 3.0, 9.0)), None)
             .unwrap();
         assert_eq!(control.eq_generation(), g0, "a preset no slot names");
         config
-            .publish_eq(&parse(eq(true, "a", "renamed", 3.0, 1.0)))
+            .publish_eq(&parse(eq(true, "a", "renamed", 3.0, 1.0)), None)
             .unwrap();
         assert_eq!(control.eq_generation(), g0, "the primary's description");
         config
-            .publish_eq(&parse(eq(true, "a", "x", 4.0, 1.0)))
+            .publish_eq(&parse(eq(true, "a", "x", 4.0, 1.0)), None)
             .unwrap();
         assert_eq!(control.eq_generation(), g0 + 1, "a filter of the primary");
         config
-            .publish_eq(&parse(eq(true, "b", "x", 4.0, 1.0)))
+            .publish_eq(&parse(eq(true, "b", "x", 4.0, 1.0)), None)
             .unwrap();
         assert_eq!(control.eq_generation(), g0 + 2, "the slot name");
         config
-            .publish_eq(&parse(eq(false, "b", "x", 4.0, 1.0)))
+            .publish_eq(&parse(eq(false, "b", "x", 4.0, 1.0)), None)
             .unwrap();
         assert_eq!(control.eq_generation(), g0 + 3, "enabled");
     }

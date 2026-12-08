@@ -150,6 +150,135 @@ gain_db = -2.0
     assert!(explain(base, "44100", false).contains("EQ:            none"));
 }
 
+/// A config whose `hd650` preset has a clamped-corner shelf, a 5 Hz-wide peak and an all-pass.
+const LINEAR_EQ_CONFIG: &str = r#"
+schema_version = 1
+
+[target]
+format = "pcm"
+pcm_rate_hz = 96000
+
+[eq]
+phase = "linear"
+primary = "hd650"
+
+[eq.presets.hd650]
+description = "HD 650"
+
+[[eq.presets.hd650.filters]]
+type = "low-shelf"
+freq_hz = 105
+gain_db = 4.0
+
+[[eq.presets.hd650.filters]]
+type = "high-shelf"
+freq_hz = 19900
+gain_db = -2.0
+
+[[eq.presets.hd650.filters]]
+type = "peaking"
+freq_hz = 100
+gain_db = 3.0
+q = 20
+
+[[eq.presets.hd650.filters]]
+type = "all-pass"
+freq_hz = 1000
+"#;
+
+fn run_config_cmd(sub: &str, cfg: &std::path::Path, extra: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_audigma"))
+        .args(["config", sub, "-c"])
+        .arg(cfg)
+        .args(extra)
+        .output()
+        .expect("failed to run audigma config")
+}
+
+/// With `phase = "linear"`, `config explain` reports the phase and a warning per narrow-band and
+/// all-pass filter, and none for the corner (no clamp in linear mode); `config check` warns too.
+/// DEPENDS ON THE ENGINE LINEAR EQ STAGE: `config explain` prepares a pipeline, which builds the
+/// linear stage.
+#[test]
+fn test_cli_config_explain_reports_linear_phase_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("linear.toml");
+    std::fs::write(&cfg, LINEAR_EQ_CONFIG).unwrap();
+
+    let out = run_config_cmd("explain", &cfg, &["--input-rate", "44100", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let eq = &v["eq"];
+    assert_eq!(eq["phase"], "linear", "{v}");
+    let paths: Vec<_> = eq["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        ["eq.presets.hd650.filters[2]", "eq.presets.hd650.filters[3]"],
+        "{eq}"
+    );
+    assert!(v["latency"]["eq_ms"].is_f64(), "{v}");
+
+    let out = run_config_cmd("explain", &cfg, &["--input-rate", "44100"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("EQ Phase:      linear"), "{text}");
+    assert!(
+        text.contains("warning: `eq.presets.hd650.filters[2]`"),
+        "{text}"
+    );
+    assert!(text.contains("no effect"), "{text}");
+    assert!(!text.contains("clamped"), "{text}");
+    assert!(text.contains("eq "), "{text}");
+
+    let out = run_config_cmd("check", &cfg, &[]);
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains("warning: `eq.presets.hd650.filters[2]`"),
+        "{err}"
+    );
+    assert!(
+        err.contains("warning: `eq.presets.hd650.filters[3]`"),
+        "{err}"
+    );
+
+    // Minimum phase: the same presets give the corner-clamp warning and no phase caveats.
+    std::fs::write(
+        &cfg,
+        LINEAR_EQ_CONFIG.replace("phase = \"linear\"", "phase = \"minimum\""),
+    )
+    .unwrap();
+    let out = run_config_cmd("explain", &cfg, &["--input-rate", "44100", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["eq"]["phase"], "minimum");
+    assert_eq!(v["eq"]["warnings"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["latency"]["eq_ms"], 0.0);
+}
+
+/// DEPENDS ON THE ENGINE LINEAR EQ STAGE: `config explain` under `phase = "linear"` reports a
+/// non-zero EQ latency that is part of the total.
+#[test]
+fn test_cli_config_explain_reports_the_linear_eq_latency() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("linear.toml");
+    std::fs::write(&cfg, LINEAR_EQ_CONFIG).unwrap();
+    let out = run_config_cmd("explain", &cfg, &["--input-rate", "44100", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let l = &v["latency"];
+    let eq_ms = l["eq_ms"].as_f64().unwrap();
+    assert!(eq_ms > 0.0, "{l}");
+    let sum = l["input_ms"].as_f64().unwrap()
+        + eq_ms
+        + l["convolution_ms"].as_f64().unwrap()
+        + l["cascade_ms"].as_f64().unwrap();
+    assert!((sum - l["total_ms"].as_f64().unwrap()).abs() < 1e-9, "{l}");
+}
+
 #[test]
 fn test_cli_config_check_prints_warnings() {
     let bin = env!("CARGO_BIN_EXE_audigma");
