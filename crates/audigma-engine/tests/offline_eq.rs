@@ -7,6 +7,7 @@ use std::io::Cursor;
 
 use audigma_dsp::loudness::sections;
 use audigma_dsp::{CompiledEq, EqFilter, EqFilterType, EqSlot, PcmRateHz, PreampMode};
+use audigma_engine::HookControls;
 use audigma_engine::TileProcessorExtras;
 use audigma_engine::traits::{MockAudioInput, SeekableSink};
 use audigma_engine::{
@@ -149,6 +150,8 @@ fn pass1_peak_and_gain_include_a_boosting_eq() {
         None,
         None,
         None,
+        HookControls::none(),
+        0.0,
         &plan.dsp_config,
     )
     .unwrap();
@@ -159,6 +162,8 @@ fn pass1_peak_and_gain_include_a_boosting_eq() {
         Some(&chain),
         None,
         None,
+        HookControls::none(),
+        0.0,
         &plan.dsp_config,
     )
     .unwrap();
@@ -324,6 +329,8 @@ fn pass1_peak_includes_the_loudness_stage() {
                 None,
                 loudness,
                 None,
+                HookControls::none(),
+                0.0,
                 &plan.dsp_config,
             )
             .unwrap()

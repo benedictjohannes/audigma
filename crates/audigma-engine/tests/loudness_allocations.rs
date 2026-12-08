@@ -103,6 +103,7 @@ fn moving_loudness_allocates_nothing_in_steady_state() {
                 eq: EqControls::none(),
                 loudness,
                 crossfeed: None,
+                hook: audigma_engine::HookControls::none(),
             },
         )
         .unwrap();

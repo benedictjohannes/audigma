@@ -4,6 +4,7 @@
 
 use crate::crossfeed_slew::CrossfeedControls;
 use crate::gain_slew::GainRamp;
+use crate::hooks::HookControls;
 use crate::lifecycle::FrameGain;
 use crate::loudness_slew::LoudnessControls;
 use crate::traits::{DsdDecodeConfig, EngineError};
@@ -52,6 +53,9 @@ pub struct InputTileControls<'a> {
     /// [`input_baseband_rate`](super::ChannelWorkerPool::input_baseband_rate)); `None` runs no stage,
     /// bit-identical to a pipeline without it. The workers never see it.
     pub crossfeed: Option<CrossfeedControls>,
+    /// Per-dispatch parameter snapshots for external DSP hooks (S1 on the calling thread, S2 on the
+    /// workers).
+    pub hook: HookControls<'a>,
 }
 
 /// The parametric EQ of one dispatch. The chain runs per channel at the cascade input rate, after the
@@ -336,16 +340,18 @@ impl InputProcessor {
 
     /// [`InputStageDelay`] of the input stage: `decimation` is the caller-side decimation's
     /// delay in baseband samples (`(pcm, dsd)`, see
-    /// [`ChannelInputDecimator::group_delay_baseband`]). The SRC's FIR centres its output `j` on
-    /// input `(j * in / out) - group_delay`, so its delay adds to the decimation's in baseband
-    /// samples (the SRC's input rate) and then scales by `out / in`.
-    pub(super) fn delay(&self, decimation: (f64, Option<f64>)) -> InputStageDelay {
+    /// [`ChannelInputDecimator::group_delay_baseband`]), and `s1_latency` is any S1 external hook's
+    /// delay at the same baseband rate. The SRC's FIR centres its output `j` on input
+    /// `(j * in / out) - group_delay`, so its delay adds to decimation + S1 in baseband samples
+    /// (the SRC's input rate) and then scales by `out / in`.
+    pub(super) fn delay(&self, decimation: (f64, Option<f64>), s1_latency: f64) -> InputStageDelay {
         // Built with no drift applied, so the ratio is the nominal one.
         let through_src = |baseband: f64| match &self.resampler {
             Some(src) => {
-                (baseband + src.group_delay_input_samples() as f64) / src.input_per_output_ratio()
+                (baseband + s1_latency + src.group_delay_input_samples() as f64)
+                    / src.input_per_output_ratio()
             }
-            None => baseband,
+            None => baseband + s1_latency,
         };
         InputStageDelay {
             pcm: through_src(decimation.0),

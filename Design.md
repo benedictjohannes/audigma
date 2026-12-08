@@ -132,11 +132,13 @@ Every active pipeline executes the following ordered stages:
 ```text
 decode / unpack / DSD decimation + PCM decimation above the target tier (on the calling thread: `audigma-loop` in the daemon, hand-off to the workers follows)
   → crossfeed (`[crossfeed]`, stereo only, at the decimated input rate, auto-preamp; optional; calling thread)
+  → external S1 frame hook (embedder-only, all channels at the decimated input rate; optional; calling thread)
   → channel validation & ordering (explicit channel_positions, order strictly preserved)
   → volume control (software PCM scale if active) + preamp_db + profile headroom gain (f64 PCM)
   → low-rate adaptive/rational polyphase SRC (R_asrc × R_rational)
   → parametric EQ (`[eq]`, per channel at the cascade input rate, auto-preamp; optional)
   → FIR convolution (`[convolution]`, per channel at the cascade input rate, auto-preamp, latency $B$ + lead; optional)
+  → external S2 channel hook (embedder-only, per channel at the cascade input rate; optional)
   → loudness compensation (`[loudness]`, same site and rate, dynamic preamp; optional)
   → DC blocker (first-order 1 Hz high-pass; DSD targets only)
   → staged 2× half-band FIR interpolation cascade (2^K)
@@ -176,8 +178,13 @@ decode / unpack / DSD decimation + PCM decimation above the target tier (on the 
     - While it runs, non-finite samples of both channels become 0 before the mix.
     - `[input] channels` other than 2 is a validation error while it is enabled.
     - With `enabled = false`, once the glide ends, the output is bit-identical to a pipeline without it.
+  - **External DSP hooks** (engine embedder API only; the daemon and CLI always run without hooks, so there is no configuration, IPC or UI surface):
+    - Two tap points on the input-processing paths (`process_input_*`, including `*_interpolated`; skipped by output-only paths): **S1** on the calling thread after crossfeed at the decimated input rate (all channels together, ahead of software gain and SRC; non-finite samples become 0 before S1 runs), and **S2** per channel on the worker between FIR convolution and loudness at the cascade input rate.
+    - Each hook declares its constant latency (folded into the input stage for S1, reported as `hooks` for S2), peak gain bound $B$ in dB (when $B > 0$, the engine trims the hook's output by $10^{-B/20}$ so headroom holds), and linearity (`Lti` or `NonLinear`).
+    - Two-pass offline peak analysis keeps a single pass for LTI-only pipelines; with any `NonLinear` hook it runs Pass 1 at unity gain followed by up to 3 gain-verified passes using the calibrated gain (skipping verification when unity already satisfies the ceiling at $0\text{ dB}$) until $P_\text{abs}(G) \le L - M + 0.01\text{ dB}$.
+    - S2 resets on both full reset and output-only reset; S1 resets only on full reset (preserved across idle resume). With no hooks attached, or a factory returning none, output is bit-identical.
 
-- **Latency.** A stage that delays the signal reports it. The DSP latency of a running pipeline is the input stage (decimation and the rational SRC) + the linear-phase EQ's delay + the FIR convolution ($B$ + lead) + the half-band cascade's group delay; the IIR stages (the minimum-phase EQ, loudness, crossfeed, DC blocker) count as zero. `status` reports the latency of the running pipeline and `config explain` that of a configuration at an input rate ([Telemetry.md](docs/Telemetry.md)). It is the DSP's own delay, not the graph, queue or device buffers.
+- **Latency.** A stage that delays the signal reports it. The DSP latency of a running pipeline is the input stage (decimation, any S1 external hook, and the rational SRC) + the linear-phase EQ's delay + the FIR convolution ($B$ + lead) + any S2 external hooks' delay + the half-band cascade's group delay; the IIR stages (the minimum-phase EQ, loudness, crossfeed, DC blocker) count as zero. `status` reports the latency of the running pipeline and `config explain` that of a configuration at an input rate ([Telemetry.md](docs/Telemetry.md)). It is the DSP's own delay, not the graph, queue or device buffers.
 
 - **Channels & `channel_positions`:**
   - Configured via `[input] channels = N` and `channel_positions = [ ... ]` (e.g. `[ "FL", "FR" ]`).

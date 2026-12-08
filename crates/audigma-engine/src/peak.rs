@@ -9,6 +9,7 @@
 //! `gain_db = min(configured_gain_db, L - M - P)` per Design.md §4.4.
 
 use crate::crossfeed_slew::CrossfeedControls;
+use crate::hooks::HookControls;
 use crate::loudness_slew::LoudnessControls;
 use crate::offline_feed::{InputFeeder, latency_output_samples};
 use crate::processor::TileProcessor;
@@ -31,13 +32,14 @@ pub struct Pass1PeakResult {
     pub total_input_frames: u64,
 }
 
-/// Measures the true inter-sample peak across the LTI interpolation cascade.
+/// Measures the true inter-sample peak across the interpolation cascade.
 ///
-/// Runs the processor's own input stage (decimation, then the static `crossfeed`, SRC) at unity gain,
-/// then `eq` and the static `loudness` stage (what pass 2 runs, so the measured peak includes them),
-/// and stops after the cascade, before any modulator. The
-/// processor must be configured with an input stage (`TileProcessor::new_with_input`); `raw_dsd`
-/// selects raw DSD reads when that stage decodes DSD. It is reset afterwards and `input` is rewound.
+/// Runs the processor's own input stage (decimation, then the static `crossfeed`, `gain_db`, SRC)
+/// together with `eq`, `loudness`, and any external `hook` (what pass 2 runs, so the measured peak
+/// includes them), and stops after the cascade, before any modulator. The processor must be
+/// configured with an input stage (`TileProcessor::new_with_input`); `raw_dsd` selects raw DSD
+/// reads when that stage decodes DSD. It is reset afterwards and `input` is rewound.
+#[allow(clippy::too_many_arguments)]
 pub fn measure_true_peak_pass1(
     input: &mut dyn AudioInput,
     processor: &mut TileProcessor,
@@ -45,6 +47,8 @@ pub fn measure_true_peak_pass1(
     eq: Option<&CompiledEq>,
     loudness: Option<LoudnessControls>,
     crossfeed: Option<CrossfeedControls>,
+    hook: HookControls<'_>,
+    gain_db: f64,
     dsp_config: &DspConfiguration,
 ) -> Result<Pass1PeakResult, EngineError> {
     if !input.can_rewind() {
@@ -52,7 +56,8 @@ pub fn measure_true_peak_pass1(
     }
 
     let mult = processor.rate_multiplier();
-    let mut feeder = InputFeeder::new(processor, raw_dsd, eq, loudness, crossfeed);
+    let linear_gain = DspConfiguration::compute_linear_gain(gain_db, false);
+    let mut feeder = InputFeeder::new(processor, raw_dsd, eq, loudness, crossfeed, hook);
     let mut max_peak = 0.0f64;
     let mut total_frames = 0u64;
 
@@ -66,18 +71,18 @@ pub fn measure_true_peak_pass1(
 
     while let Some(frames_read) = feeder.read(processor, input)? {
         total_frames += frames_read as u64;
-        if feeder.process(processor, 1.0, true)? > 0 {
+        if feeder.process(processor, linear_gain, true)? > 0 {
             scan(processor);
         }
     }
 
-    // Flush the whole latency (the input's own decoder, input stage, convolution, cascade) with digital
-    // silence, so the response to the last input samples is scanned too.
+    // Flush the whole latency (the input's own decoder, input stage, convolution, hooks, cascade)
+    // with digital silence, so the response to the last input samples is scanned too.
     let delay_frames = latency_output_samples(processor, input, raw_dsd)?.div_ceil(mult) + 48;
     let mut flushed = 0;
     while flushed < delay_frames {
         let chunk = (delay_frames - flushed).min(feeder.silence_capacity());
-        flushed += feeder.process_silence(processor, chunk, 1.0, true)?;
+        flushed += feeder.process_silence(processor, chunk, linear_gain, true)?;
         scan(processor);
     }
 
@@ -90,7 +95,7 @@ pub fn measure_true_peak_pass1(
     // Compute peak in dBFS
     let peak_linear = max_peak.max(1e-12);
     let peak_dbfs = 20.0 * peak_linear.log10();
-    let calibrated_gain_db = dsp_config.resolve_two_pass_gain_db(peak_dbfs);
+    let calibrated_gain_db = dsp_config.resolve_two_pass_gain_db(peak_dbfs - gain_db);
     let calibrated_gain_linear = 10.0f64.powf(calibrated_gain_db / 20.0);
 
     Ok(Pass1PeakResult {

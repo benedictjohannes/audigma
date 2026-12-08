@@ -46,8 +46,27 @@ impl GainRamp {
     }
 
     /// The gain of the first sample.
+    #[inline]
     pub fn first(&self) -> f64 {
-        self.start * self.fade_start
+        self.gain_at(0)
+    }
+
+    /// The linear gain at baseband frame `index` within this tile's ramp, matching [`Self::apply`].
+    #[inline]
+    pub fn gain_at(&self, index: usize) -> f64 {
+        if index == 0 || (self.ratio == 1.0 && self.fade_step == 0.0) {
+            return self.start * self.fade_start;
+        }
+        let raw = self.start * self.ratio.powf(index as f64);
+        let gain = if self.ratio > 1.0 {
+            raw.min(self.target)
+        } else if self.ratio < 1.0 {
+            raw.max(self.target)
+        } else {
+            self.start
+        };
+        let fade = (self.fade_start + self.fade_step * index as f64).clamp(0.0, 1.0);
+        gain * fade
     }
 
     /// Multiplies `samples` by the ramp.
@@ -232,5 +251,58 @@ mod tests {
                 .iter()
                 .all(|&g| (g - 1.0).abs() < 1e-12)
         );
+    }
+
+    #[test]
+    fn gain_at_matches_apply_across_clamped_ramps_and_fades() {
+        // Rising ramp hitting target partway through
+        let mut slew = GainSlew::new();
+        slew.next(-10.0, false, 1, RATE);
+        let ramp = slew.next(-9.5, false, 512, RATE);
+        let mut applied = vec![1.0; 512];
+        ramp.apply(&mut applied);
+        for (i, &expected) in applied.iter().enumerate() {
+            assert!(
+                (ramp.gain_at(i) - expected).abs() < 1e-12,
+                "rising mismatch at {i}: {} vs {expected}",
+                ramp.gain_at(i)
+            );
+        }
+
+        // Falling ramp hitting target partway through
+        let mut slew = GainSlew::new();
+        slew.next(0.0, false, 1, RATE);
+        let ramp = slew.next(-0.5, false, 512, RATE);
+        let mut applied = vec![1.0; 512];
+        ramp.apply(&mut applied);
+        for (i, &expected) in applied.iter().enumerate() {
+            assert!(
+                (ramp.gain_at(i) - expected).abs() < 1e-12,
+                "falling mismatch at {i}: {} vs {expected}",
+                ramp.gain_at(i)
+            );
+        }
+
+        // Mute fade clamping to 0.0 partway through
+        let mut slew = GainSlew::new();
+        slew.next(0.0, false, 1, RATE);
+        let ramp = slew.next(0.0, true, 512, RATE);
+        let mut applied = vec![1.0; 512];
+        ramp.apply(&mut applied);
+        for (i, &expected) in applied.iter().enumerate() {
+            assert!(
+                (ramp.gain_at(i) - expected).abs() < 1e-12,
+                "mute fade mismatch at {i}: {} vs {expected}",
+                ramp.gain_at(i)
+            );
+        }
+
+        // Constant ramps (including 0.0)
+        for g in [0.0, 0.5, 1.0] {
+            let ramp = GainRamp::constant(g);
+            assert_eq!(ramp.first(), g);
+            assert_eq!(ramp.gain_at(0), g);
+            assert_eq!(ramp.gain_at(250), g);
+        }
     }
 }

@@ -11,6 +11,7 @@
 
 use crate::convolution::ConvolutionBank;
 use crate::crossfeed_slew::{CrossfeedControls, CrossfeedSlew};
+use crate::hooks::{HookFactory, OfflineHookControls};
 use crate::loudness_slew::{LoudnessControls, LoudnessSettings, LoudnessSlew, LoudnessTarget};
 use crate::offline_feed::{InputFeeder, latency_output_samples};
 use crate::peak::measure_true_peak_pass1;
@@ -39,6 +40,7 @@ use audigma_settings::{
     EqExplain, OutputContainer, OutputTransport, PeakAnalysisMode, ResolvedPipelinePlan, Settings,
     TailPolicy,
 };
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Baseband frames per tile of the offline processor.
@@ -63,6 +65,17 @@ pub struct OfflineReport {
     pub total_bytes_written: u64,
     /// Measured true peak in dBFS during Pass 1 (if `two-pass` was active).
     pub measured_peak_dbfs: Option<f64>,
+    /// Verified true peak in dBFS on a nonlinear `two-pass` pipeline: equals the peak at
+    /// `applied_gain_db` when `peak_converged` is `true`, and otherwise holds the last verify
+    /// pass's measured peak (while `applied_gain_db` carries the next stepped-down gain); `None`
+    /// for `single-pass` and LTI-only `two-pass`.
+    pub verified_peak_dbfs: Option<f64>,
+    /// Number of peak measurement passes run (`0` for `single-pass`, `1` for LTI `two-pass`,
+    /// `1..=4` for nonlinear `two-pass`).
+    pub peak_passes: usize,
+    /// Whether two-pass peak analysis converged within tolerance (`true` for `single-pass` and
+    /// LTI `two-pass`).
+    pub peak_converged: bool,
     /// Final applied pre-modulator gain in dB.
     pub applied_gain_db: f64,
     /// Cumulative count of modulator overload events.
@@ -486,10 +499,17 @@ pub struct OfflinePipeline {
     loudness: Option<LoudnessSettings>,
     /// Crossfeed of the conversion (static; validated, at a rate the stage supports).
     crossfeed: Option<CrossfeedParams>,
-    /// The input stage the processor was built with, kept to rebuild it ([`Self::with_convolution`]).
+    /// The input stage the processor was built with, kept to rebuild it ([`Self::with_convolution`],
+    /// [`Self::with_hooks`]).
     input_config: InputDspConfig,
     /// The EQ phase the processor was built with, given again when it is re-targeted.
     eq_phase: FilterPhase,
+    /// Optional FIR convolution bank, preserved across `with_hooks`.
+    convolution: Option<ConvolutionBank>,
+    /// Optional external DSP hook factory, preserved across `with_convolution`.
+    hooks: Option<Arc<dyn HookFactory>>,
+    /// Owned hook controls lent to every dispatch.
+    hook_controls: OfflineHookControls,
 }
 
 impl OfflinePipeline {
@@ -580,6 +600,7 @@ impl OfflinePipeline {
             TileProcessorExtras {
                 convolution: None,
                 eq_phase,
+                hooks: None,
             },
         )?;
         let mult = processor.rate_multiplier();
@@ -597,6 +618,9 @@ impl OfflinePipeline {
             crossfeed: None,
             input_config,
             eq_phase,
+            convolution: None,
+            hooks: None,
+            hook_controls: OfflineHookControls::default(),
         })
     }
 
@@ -680,6 +704,28 @@ impl OfflinePipeline {
         Ok(self)
     }
 
+    fn reconfigure_processor(
+        &mut self,
+        convolution: Option<&ConvolutionBank>,
+        hooks: Option<&dyn HookFactory>,
+    ) -> Result<(), EngineError> {
+        let target_dsd = self.topology.target_dsd_config(&self.plan.dsp_config);
+        self.processor.reconfigure(
+            self.plan.dsp_config.phase,
+            self.plan.dsp_config.apodization,
+            self.topology,
+            OFFLINE_TILE_BASEBAND_FRAMES,
+            target_dsd,
+            false,
+            Some(self.input_config),
+            TileProcessorExtras {
+                convolution,
+                eq_phase: self.eq_phase,
+                hooks,
+            },
+        )
+    }
+
     /// Runs the per-channel FIR convolution of `bank` in the conversion (offline is stereo, so the
     /// bank's entry for this pipeline's [`PipelineTopology::intermediate_rate`] must have two
     /// channels). It sits after the EQ and before the loudness stage, as in the live loop, and the
@@ -692,20 +738,27 @@ impl OfflinePipeline {
     /// # Errors
     /// [`EngineError::ConvolutionRateMissing`] / [`EngineError::ConvolutionChannelMismatch`].
     pub fn with_convolution(mut self, bank: &ConvolutionBank) -> Result<Self, EngineError> {
-        let target_dsd = self.topology.target_dsd_config(&self.plan.dsp_config);
-        self.processor.reconfigure(
-            self.plan.dsp_config.phase,
-            self.plan.dsp_config.apodization,
-            self.topology,
-            OFFLINE_TILE_BASEBAND_FRAMES,
-            target_dsd,
-            false,
-            Some(self.input_config),
-            TileProcessorExtras {
-                convolution: Some(bank),
-                eq_phase: self.eq_phase,
-            },
-        )?;
+        let hooks = self.hooks.clone();
+        self.reconfigure_processor(Some(bank), hooks.as_deref())?;
+        self.convolution = Some(bank.clone());
+        Ok(self)
+    }
+
+    /// Attaches external DSP hooks (`S1` frame hook and/or `S2` per-channel hooks) to the offline
+    /// conversion, preserving any configured convolution. Rebuilds the processor's per-rate state on
+    /// the calling thread, keeping the worker threads.
+    ///
+    /// # Errors
+    /// [`EngineError::InvalidTopology`] if the factory fails or any hook violates its contract.
+    pub fn with_hooks(
+        mut self,
+        factory: Arc<dyn HookFactory>,
+        controls: OfflineHookControls,
+    ) -> Result<Self, EngineError> {
+        let convolution = self.convolution.clone();
+        self.reconfigure_processor(convolution.as_ref(), Some(factory.as_ref()))?;
+        self.hooks = Some(factory);
+        self.hook_controls = controls;
         Ok(self)
     }
 
@@ -748,8 +801,10 @@ impl OfflinePipeline {
         let _ftz = ScopedFtzDaz::new();
 
         let input_rate = input.info().sample_rate;
-        // Held outside `self` so the feeder can borrow it while `self` is borrowed mutably.
+        // Held outside `self` so the feeder can borrow them while `self` is borrowed mutably.
         let eq = self.eq.take();
+        let hook_controls_owned = std::mem::take(&mut self.hook_controls);
+        let hook_controls = hook_controls_owned.as_controls();
         let loudness = self.loudness_controls();
         let crossfeed = self.crossfeed_controls();
         let target_spec = self.plan.stream_spec.target;
@@ -763,21 +818,94 @@ impl OfflinePipeline {
             .unwrap_or(PeakAnalysisMode::SinglePass);
 
         // Step 1: Gain Staging (Single-Pass vs. Two-Pass)
-        let (applied_gain_db, measured_peak_dbfs) = match peak_mode {
-            PeakAnalysisMode::TwoPass => {
-                let peak_result = measure_true_peak_pass1(
-                    input,
-                    &mut self.processor,
-                    self.raw_dsd,
-                    eq.as_ref(),
-                    loudness,
-                    crossfeed,
-                    &self.plan.dsp_config,
-                )?;
-                (peak_result.calibrated_gain_db, Some(peak_result.peak_dbfs))
-            }
-            PeakAnalysisMode::SinglePass => (self.plan.dsp_config.total_configured_gain_db(), None),
-        };
+        let (applied_gain_db, measured_peak_dbfs, verified_peak_dbfs, peak_passes, peak_converged) =
+            match peak_mode {
+                PeakAnalysisMode::SinglePass => (
+                    self.plan.dsp_config.total_configured_gain_db(),
+                    None,
+                    None,
+                    0,
+                    true,
+                ),
+                PeakAnalysisMode::TwoPass if !self.processor.has_nonlinear_hook() => {
+                    let peak_result = measure_true_peak_pass1(
+                        input,
+                        &mut self.processor,
+                        self.raw_dsd,
+                        eq.as_ref(),
+                        loudness,
+                        crossfeed,
+                        hook_controls,
+                        0.0,
+                        &self.plan.dsp_config,
+                    )?;
+                    (
+                        peak_result.calibrated_gain_db,
+                        Some(peak_result.peak_dbfs),
+                        None,
+                        1,
+                        true,
+                    )
+                }
+                PeakAnalysisMode::TwoPass => {
+                    const MAX_VERIFY_PASSES: usize = 3;
+                    const TOL_DB: f64 = 0.01;
+                    let ceiling_db = self.plan.dsp_config.max_safe_gain_db(0.0);
+                    let g_cfg = self.plan.dsp_config.total_configured_gain_db();
+                    let p1 = measure_true_peak_pass1(
+                        input,
+                        &mut self.processor,
+                        self.raw_dsd,
+                        eq.as_ref(),
+                        loudness,
+                        crossfeed,
+                        hook_controls,
+                        0.0,
+                        &self.plan.dsp_config,
+                    )?;
+                    let mut g_curr = p1.calibrated_gain_db;
+                    if g_curr == 0.0 && p1.peak_dbfs <= ceiling_db + TOL_DB {
+                        (0.0, Some(p1.peak_dbfs), Some(p1.peak_dbfs), 1, true)
+                    } else {
+                        let mut passes = 1usize;
+                        let mut prev_g = 0.0;
+                        let mut prev_p = p1.peak_dbfs;
+                        let mut last_p = p1.peak_dbfs;
+                        let mut converged = false;
+                        for _ in 0..MAX_VERIFY_PASSES {
+                            let v = measure_true_peak_pass1(
+                                input,
+                                &mut self.processor,
+                                self.raw_dsd,
+                                eq.as_ref(),
+                                loudness,
+                                crossfeed,
+                                hook_controls,
+                                g_curr,
+                                &self.plan.dsp_config,
+                            )?;
+                            passes += 1;
+                            last_p = v.peak_dbfs;
+                            if v.peak_dbfs <= ceiling_db + TOL_DB {
+                                converged = true;
+                                break;
+                            }
+                            let dg = g_curr - prev_g;
+                            let slope = if dg.abs() > 1e-9 {
+                                ((v.peak_dbfs - prev_p) / dg).clamp(0.1, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let overshoot = (v.peak_dbfs - ceiling_db).max(0.0);
+                            let next_g = g_cfg.min(g_curr - overshoot / slope);
+                            prev_g = g_curr;
+                            prev_p = v.peak_dbfs;
+                            g_curr = next_g;
+                        }
+                        (g_curr, Some(p1.peak_dbfs), Some(last_p), passes, converged)
+                    }
+                }
+            };
 
         let linear_gain = DspConfiguration::compute_linear_gain(applied_gain_db, false);
 
@@ -828,6 +956,7 @@ impl OfflinePipeline {
             eq.as_ref(),
             loudness,
             crossfeed,
+            hook_controls,
         );
         let mut total_input_frames = 0u64;
 
@@ -892,6 +1021,9 @@ impl OfflinePipeline {
             total_output_frames,
             total_bytes_written,
             measured_peak_dbfs,
+            verified_peak_dbfs,
+            peak_passes,
+            peak_converged,
             applied_gain_db,
             overload_count,
             elapsed_ms,

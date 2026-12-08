@@ -23,9 +23,11 @@ pub use waiter::{WaitFn, Waiter, WakeFn};
 
 use crate::convolution::ConvolutionBank;
 use crate::cpu::ThreadPlacement;
-use crate::crossfeed_slew::CrossfeedControls;
 use crate::decimator::ChannelInputDecimator;
 use crate::gain_slew::GainRamp;
+use crate::hooks::{
+    ChannelHook, FrameHook, HookControls, HookCtx, HookFactory, Linearity, validate_hook_contract,
+};
 use crate::latency::{PipelineLatency, StageDelay};
 use crate::lifecycle::FrameGain;
 use crate::loudness_slew::LoudnessControls;
@@ -45,6 +47,7 @@ use audigma_dsp::rates::{DsdBitRateHz, PcmRateHz};
 use audigma_dsp::{CompiledEq, DcBlocker, EQ_MAX_SECTIONS_PER_CHANNEL, SvfState};
 use input::{InputBounds, InputProcessor};
 use loudness::LoudnessStage;
+use std::any::Any;
 use std::cell::UnsafeCell;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -348,6 +351,43 @@ impl EqStage {
     }
 }
 
+/// Per-channel external S2 hook at the cascade input rate, with its pre-touched subtile scratch
+/// and optional output trim for `B > 0` (`Design.md §3.4`).
+struct ChannelHookStage {
+    hook: Box<dyn ChannelHook>,
+    scratch: Vec<f64>,
+    trim: Option<f64>,
+}
+
+impl ChannelHookStage {
+    fn new(hook: Box<dyn ChannelHook>, subtile_frames: usize, trim: Option<f64>) -> Self {
+        let mut scratch = vec![0.0; subtile_frames];
+        pretouch(&mut scratch);
+        Self {
+            hook,
+            scratch,
+            trim,
+        }
+    }
+}
+
+/// Pool-wide S1 external frame hook at the input baseband rate, with optional output trim for
+/// `B > 0` (`Design.md §3.4`).
+struct FrameHookStage {
+    hook: Box<dyn FrameHook>,
+    trim: Option<f64>,
+}
+
+/// Per-dispatch S2 hook parameters forwarded to `PreCascade::process`.
+///
+/// Only `Some` on `CMD_INPUT_*` dispatches; output-only `CMD_PCM`/`CMD_DSD` pass `None` and skip S2.
+#[derive(Clone, Copy)]
+struct PreCascadeHook<'a> {
+    gain: GainRamp,
+    gain_frames: usize,
+    controls: Option<&'a (dyn Any + Sync)>,
+}
+
 /// The PCM site ahead of the interpolation cascade, present for every target.
 ///
 /// It runs per subtile, after the input stage and the slewed software gain, and hands the cascade
@@ -355,22 +395,25 @@ impl EqStage {
 /// 1. the parametric EQ, when the dispatch carries a chain or a fade ([`EqControls`]);
 /// 2. the FIR convolution, when the pool was built with one (`ConvolutionStage`): a fixed stage, not
 ///    a dispatch control, so a change rebuilds the pool state; it delays by `B + lead` samples;
-/// 3. the loudness stage, when the dispatch carries [`LoudnessControls`]: the volume-dependent bank
+/// 3. the optional S2 external channel hook (`ChannelHookStage`), on input dispatches;
+/// 4. the loudness stage, when the dispatch carries [`LoudnessControls`]: the volume-dependent bank
 ///    and its preamp, with its own states (no crossfade, not part of the EQ chain);
-/// 4. the DC blocker, only for DSD targets (`Design.md §4.1`). It comes after the EQ, the convolution
-///    and the loudness bank, so it also removes DC a low-shelf boost adds.
+/// 5. the DC blocker, only for DSD targets (`Design.md §4.1`). It comes after the EQ, the convolution,
+///    the S2 hook and the loudness bank, so it also removes DC a low-shelf boost or nonlinear stage adds.
 ///
-/// With no chain, no convolution, no loudness stage, a minimum-phase EQ and a PCM target the input
-/// passes through untouched, so a pipeline without them is bit-identical to one without the site. A
-/// linear-phase EQ always delays the signal by its stage delay, chain or not.
+/// With no chain, no convolution, no S2 hook, no loudness stage, a minimum-phase EQ and a PCM target
+/// the input passes through untouched, so a pipeline without them is bit-identical to one without the
+/// site. A linear-phase EQ always delays the signal by its stage delay, chain or not.
 ///
 /// Its stages are built for the cascade input rate (`PipelineTopology::intermediate_rate`), passed
 /// to [`PreCascade::new`]. For a DSD target that rate equals `bit_rate / 2^stages`, which
 /// `build_channel_states` verifies exactly before the blocker is built from it. The EQ chains' rate
 /// is checked against the same rate when the controls are published.
 struct PreCascade {
+    rate: PcmRateHz,
     eq: EqStage,
     conv: Option<ConvolutionStage>,
+    hook: Option<ChannelHookStage>,
     loudness: LoudnessStage,
     dc: Option<DcBlocker>,
     /// Subtile output of the DC blocker; allocated only for DSD targets.
@@ -407,6 +450,7 @@ impl PreCascade {
         dc_blocker: bool,
         subtile_frames: usize,
         convolution: Option<Arc<ConvolutionFilter>>,
+        hook: Option<ChannelHookStage>,
     ) -> Self {
         let dc = dc_blocker.then(|| DcBlocker::production(f64::from(rate.get())));
         let scratch = if dc.is_some() {
@@ -415,8 +459,10 @@ impl PreCascade {
             Vec::new()
         };
         Self {
+            rate,
             eq: EqStage::new(channel, rate, subtile_frames, eq_phase),
             conv: convolution.map(|filter| ConvolutionStage::new(filter, subtile_frames)),
+            hook,
             loudness: LoudnessStage::new(subtile_frames, rate),
             dc,
             scratch,
@@ -432,6 +478,7 @@ impl PreCascade {
         tile: &'a [f64],
         eq: EqControls<'_>,
         loudness: Option<&LoudnessControls>,
+        hook: Option<PreCascadeHook<'_>>,
         offset: usize,
         total: usize,
     ) -> &'a [f64] {
@@ -443,6 +490,28 @@ impl PreCascade {
                 &*out
             }
             None => input,
+        };
+        let input = match (&mut self.hook, hook) {
+            (Some(stage), Some(h)) => {
+                let buf = &mut stage.scratch[..input.len()];
+                buf.copy_from_slice(input);
+                let ctx = HookCtx {
+                    rate: self.rate,
+                    offset,
+                    total,
+                    gain: h.gain,
+                    gain_frames: h.gain_frames,
+                    controls: h.controls,
+                };
+                stage.hook.process(buf, &ctx);
+                if let Some(trim) = stage.trim {
+                    for s in buf.iter_mut() {
+                        *s *= trim;
+                    }
+                }
+                &*buf
+            }
+            _ => input,
         };
         let input = self.loudness.process(input, loudness, offset, total);
         match &mut self.dc {
@@ -460,6 +529,9 @@ impl PreCascade {
         if let Some(stage) = &mut self.conv {
             stage.convolver.reset();
         }
+        if let Some(stage) = &mut self.hook {
+            stage.hook.reset();
+        }
         self.loudness.reset();
         if let Some(blocker) = &mut self.dc {
             blocker.reset();
@@ -467,11 +539,13 @@ impl PreCascade {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_pcm_tile(
     cascade: &mut HalfBandCascade,
     pre: &mut PreCascade,
     eq: EqControls<'_>,
     loudness: Option<&LoudnessControls>,
+    hook: Option<PreCascadeHook<'_>>,
     input: &[f64],
     output: &mut [f64],
     subtile_frames: usize,
@@ -484,7 +558,7 @@ fn process_pcm_tile(
         .enumerate()
     {
         cascade.process_tile(
-            pre.process(tile, eq, loudness, index * subtile_frames, total),
+            pre.process(tile, eq, loudness, hook, index * subtile_frames, total),
             out,
         )?;
     }
@@ -498,6 +572,7 @@ fn process_dsd_tile(
     pre: &mut PreCascade,
     eq: EqControls<'_>,
     loudness: Option<&LoudnessControls>,
+    hook: Option<PreCascadeHook<'_>>,
     input: &[f64],
     pcm: &mut [f64],
     dsd: &mut [u8],
@@ -506,7 +581,7 @@ fn process_dsd_tile(
     // Preserve the original validation/error ordering: the FIR advances through
     // the entire tile even if the modulator rejects an unaligned input length.
     if !pcm.len().is_multiple_of(8) {
-        process_pcm_tile(cascade, pre, eq, loudness, input, pcm, subtile_frames)?;
+        process_pcm_tile(cascade, pre, eq, loudness, hook, input, pcm, subtile_frames)?;
         return Ok(modulator.process_tile_bytes(pcm, dsd)?);
     }
     if input.is_empty() {
@@ -523,7 +598,7 @@ fn process_dsd_tile(
         .enumerate()
     {
         cascade.process_tile(
-            pre.process(tile, eq, loudness, index * subtile_frames, total),
+            pre.process(tile, eq, loudness, hook, index * subtile_frames, total),
             out_pcm,
         )?;
         // On OverloadPolicy::Error, finish the FIR but stop advancing the
@@ -599,15 +674,18 @@ struct InputControlBuffer {
     /// [`InputTileControls::loudness`] of the dispatch in flight (plain data, overwritten by every
     /// [`publish`](Self::publish)).
     loudness: UnsafeCell<Option<LoudnessControls>>,
+    /// [`HookControls::s2`] of the dispatch in flight, as a pointer: same lifecycle and safety
+    /// argument as `eq_current` (`s1` never leaves the calling thread).
+    hook_s2: UnsafeCell<Option<NonNull<dyn Any + Sync>>>,
 }
 
 // SAFETY: The coordinator writes only while every worker is stopped at the
 // completion barrier. Workers read after acquiring their target generation and
 // release all references before publishing their completed generation.
 unsafe impl Sync for InputControlBuffer {}
-// SAFETY: Only `eq_current` and `eq_fade` keep the auto trait from applying. They point to `CompiledEq`s,
-// which is plain immutable data (`Send + Sync`), and is dereferenced only under the barrier
-// contract of `publish`, whichever thread holds the buffer.
+// SAFETY: Only `eq_current`, `eq_fade`, and `hook_s2` keep the auto trait from applying. They
+// point to `Sync` immutable data (`CompiledEq` / `'static dyn Any + Sync`), and are dereferenced
+// only under the barrier contract of `publish`, whichever thread holds the buffer.
 unsafe impl Send for InputControlBuffer {}
 
 impl InputControlBuffer {
@@ -620,23 +698,24 @@ impl InputControlBuffer {
             eq_current: UnsafeCell::new(None),
             eq_fade: UnsafeCell::new(None),
             loudness: UnsafeCell::new(None),
+            hook_s2: UnsafeCell::new(None),
         }
     }
 
     /// SAFETY: Every worker must have completed the preceding dispatch.
     ///
-    /// The EQ chains (current and incoming) are stored as pointers derived from the caller's `&CompiledEq`s. Reading it
-    /// back as a reference is sound because:
+    /// The EQ chains (current and incoming) and S2 hook controls are stored as pointers derived from
+    /// the caller's references. Reading them back as references is sound because:
     /// - the only publisher is `process_input_*`, which takes the controls by value for the
-    ///   whole call, so the caller's borrows of the chains outlive the call;
+    ///   whole call, so the caller's borrows outlive the call;
     /// - that call returns only after `dispatch_command` observed every worker's completed
-    ///   generation (or its thread ended), and workers derive the reference in
-    ///   [`controls`](Self::controls) inside one `ChannelState::run` and drop it before they
-    ///   publish completion, so no worker reads it after the call returns;
-    /// - the coordinator [`retire`](Self::retire)s the pointer right after the dispatch, so no
-    ///   later command can see it; every command that reads it publishes first;
-    /// - the chains are only read (`CompiledEq::process` takes `&self`), so concurrent workers
-    ///   sharing it do not race.
+    ///   generation (or its thread ended), and workers derive the references in
+    ///   [`controls`](Self::controls) inside one `ChannelState::run` and drop them before they
+    ///   publish completion, so no worker reads them after the call returns;
+    /// - the coordinator [`retire`](Self::retire)s the pointers right after the dispatch (or on
+    ///   drop if decimation/S1 aborts), so no later command can see them; every command that reads
+    ///   them publishes first;
+    /// - the targets are `Sync` and only shared-read across workers.
     unsafe fn publish(&self, controls: InputTileControls<'_>) {
         let gains = unsafe { &mut *self.frame_gains.get() };
         gains[..controls.frame_gains.len()].copy_from_slice(controls.frame_gains);
@@ -653,25 +732,29 @@ impl InputControlBuffer {
                 .map(|fade| (fade.incoming.map(NonNull::from), fade.start));
         };
         unsafe { *self.loudness.get() = controls.loudness };
+        unsafe { *self.hook_s2.get() = controls.hook.s2.map(NonNull::from) };
     }
 
-    /// Drops the EQ pointers of the finished dispatch.
+    /// Drops the borrowed pointers of the finished dispatch.
     ///
-    /// SAFETY: Every worker must have completed the dispatch that used it.
+    /// SAFETY: Every worker must have completed the dispatch that used them (or the dispatch
+    /// never started).
     unsafe fn retire(&self) {
         unsafe { *self.eq_current.get() = None };
         unsafe { *self.eq_fade.get() = None };
+        unsafe { *self.hook_s2.get() = None };
     }
 
     /// SAFETY: Called only by a worker between its acquire/release barriers.
     unsafe fn controls(&self) -> InputTileControls<'_> {
         let gains = unsafe { &*self.frame_gains.get() };
-        // SAFETY: see `publish`: the chains are alive for the whole dispatch.
+        // SAFETY: see `publish`: the chains and S2 hook controls are alive for the whole dispatch.
         let current = unsafe { (*self.eq_current.get()).map(|chain| chain.as_ref()) };
         let fade = unsafe { *self.eq_fade.get() }.map(|(incoming, start)| EqFade {
             incoming: incoming.map(|chain| unsafe { chain.as_ref() }),
             start,
         });
+        let s2 = unsafe { (*self.hook_s2.get()).map(|ptr| ptr.as_ref()) };
         InputTileControls {
             frame_gains: &gains[..self.frames.load(Ordering::Relaxed)],
             gain: unsafe { *self.gain.get() },
@@ -679,6 +762,7 @@ impl InputControlBuffer {
             eq: EqControls { current, fade },
             loudness: unsafe { *self.loudness.get() },
             crossfeed: None,
+            hook: HookControls { s1: None, s2 },
         }
     }
 }
@@ -742,6 +826,7 @@ impl ChannelState {
                         &mut self.pre,
                         EqControls::none(),
                         None,
+                        None,
                         in_slice,
                         pcm_out,
                         dsd_out,
@@ -756,6 +841,7 @@ impl ChannelState {
                         &mut self.cascade,
                         &mut self.pre,
                         EqControls::none(),
+                        None,
                         None,
                         in_slice,
                         pcm_out,
@@ -774,6 +860,11 @@ impl ChannelState {
                     let controls = unsafe { control_buffer.controls() };
                     let eq = controls.eq;
                     let loudness = controls.loudness.as_ref();
+                    let s2_hook = Some(PreCascadeHook {
+                        gain: controls.gain,
+                        gain_frames: controls.frame_gains.len(),
+                        controls: controls.hook.s2,
+                    });
                     // The caller decimated into `in_buf`; the gains and SRC run in place.
                     let in_buf = unsafe { &mut *self.buffers.in_buf.get() };
                     let prepared = processor.finish(&mut in_buf[..input_len], controls)?;
@@ -794,6 +885,7 @@ impl ChannelState {
                             &mut self.pre,
                             eq,
                             loudness,
+                            s2_hook,
                             prepared,
                             pcm_out,
                             &mut dsd_buf[..dsd_bytes],
@@ -809,6 +901,7 @@ impl ChannelState {
                             &mut self.pre,
                             eq,
                             loudness,
+                            s2_hook,
                             prepared,
                             pcm_out,
                             subtile_frames,
@@ -888,10 +981,15 @@ struct PoolShape {
     input_bounds: Option<InputBounds>,
     input_controls: Option<Arc<InputControlBuffer>>,
     input_decimators: Vec<ChannelInputDecimator>,
+    frame_hook: Option<FrameHookStage>,
     mult: usize,
     group_delay_output_samples: usize,
     /// `B + lead` of the convolution stage at the cascade input rate; 0 when there is none.
     convolution_latency_samples: usize,
+    /// S2 channel hooks' latency at the cascade input rate; 0.0 when there is none.
+    hook_latency_samples: f64,
+    /// Whether any S1 or S2 hook reported [`Linearity::NonLinear`].
+    has_nonlinear_hook: bool,
     input_stage_delay: InputStageDelay,
 }
 
@@ -904,6 +1002,8 @@ pub struct TileProcessorExtras<'a> {
     pub convolution: Option<&'a ConvolutionBank>,
     /// Phase of the EQ stage.
     pub eq_phase: FilterPhase,
+    /// External DSP hook factory (S1 frame hook and S2 per-channel hooks).
+    pub hooks: Option<&'a dyn HookFactory>,
 }
 
 impl Default for TileProcessorExtras<'_> {
@@ -911,6 +1011,7 @@ impl Default for TileProcessorExtras<'_> {
         Self {
             convolution: None,
             eq_phase: FilterPhase::Minimum,
+            hooks: None,
         }
     }
 }
@@ -989,9 +1090,81 @@ fn build_channel_states(
             })?;
     let dsd_tile_bytes = cascade_tile_len / 8;
 
+    let input_baseband_rate = match input_config.map(|c| c.resampling) {
+        Some(
+            InputResampling::Rational { input_rate, .. }
+            | InputResampling::Adaptive { input_rate, .. },
+        ) => input_rate,
+        _ => cascade_input_rate,
+    };
+
+    let mut s1_latency = 0.0;
+    let mut has_nonlinear_hook = false;
+    let frame_hook = match extras.hooks {
+        Some(factory) => match factory
+            .frame_hook(channels, input_baseband_rate, tile_baseband_frames)
+            .map_err(|message| EngineError::InvalidTopology { message })?
+        {
+            Some(hook) => {
+                let (latency, trim) = validate_hook_contract(
+                    "S1 frame hook",
+                    hook.latency_samples(),
+                    hook.peak_gain_bound_db(),
+                )?;
+                s1_latency = latency;
+                has_nonlinear_hook |= hook.linearity() == Linearity::NonLinear;
+                Some(FrameHookStage { hook, trim })
+            }
+            None => None,
+        },
+        None => None,
+    };
+
+    let mut hook_latency_samples = 0.0;
+    let mut channel_hooks: Vec<Option<ChannelHookStage>> = Vec::with_capacity(channels);
+    for ch in 0..channels {
+        let stage = match extras.hooks {
+            Some(factory) => match factory
+                .channel_hook(ch, cascade_input_rate, subtile_frames)
+                .map_err(|message| EngineError::InvalidTopology { message })?
+            {
+                Some(hook) => {
+                    let (latency, trim) = validate_hook_contract(
+                        "S2 channel hook",
+                        hook.latency_samples(),
+                        hook.peak_gain_bound_db(),
+                    )?;
+                    if ch == 0 {
+                        hook_latency_samples = latency;
+                    } else if latency != hook_latency_samples {
+                        return Err(EngineError::InvalidTopology {
+                            message: format!(
+                                "S2 channel {ch} hook latency ({latency}) differs from channel 0 ({hook_latency_samples})"
+                            ),
+                        });
+                    }
+                    has_nonlinear_hook |= hook.linearity() == Linearity::NonLinear;
+                    Some(ChannelHookStage::new(hook, subtile_frames, trim))
+                }
+                None => {
+                    if ch > 0 && hook_latency_samples != 0.0 {
+                        return Err(EngineError::InvalidTopology {
+                            message: format!(
+                                "S2 channel {ch} has no hook while channel 0 reported latency {hook_latency_samples}"
+                            ),
+                        });
+                    }
+                    None
+                }
+            },
+            None => None,
+        };
+        channel_hooks.push(stage);
+    }
+
     let mut states = Vec::with_capacity(channels);
     let mut input_decimators = Vec::new();
-    for ch in 0..channels {
+    for (ch, ch_hook) in channel_hooks.into_iter().enumerate() {
         // The input buffer holds the post-decimation baseband tile: the caller decimates into it.
         let mut in_buf = vec![0.0f64; tile_baseband_frames];
         let mut pcm_out_buf = vec![0.0f64; cascade_tile_len];
@@ -1039,6 +1212,7 @@ fn build_channel_states(
             target_dsd.is_some(),
             subtile_frames,
             convolution.map(|compiled| Arc::clone(&compiled.filters[ch])),
+            ch_hook,
         );
         states.push(ChannelState {
             cascade,
@@ -1054,7 +1228,9 @@ fn build_channel_states(
 
     // Every channel runs the same input filters; read the delay off the first.
     let input_stage_delay = match (&states[0].input_processor, input_decimators.first()) {
-        (Some(processor), Some(decimator)) => processor.delay(decimator.group_delay_baseband()),
+        (Some(processor), Some(decimator)) => {
+            processor.delay(decimator.group_delay_baseband(), s1_latency)
+        }
         _ => InputStageDelay::ZERO,
     };
     Ok((
@@ -1063,9 +1239,12 @@ fn build_channel_states(
             input_bounds,
             input_controls,
             input_decimators,
+            frame_hook,
             mult,
             group_delay_output_samples,
             convolution_latency_samples,
+            hook_latency_samples,
+            has_nonlinear_hook,
             input_stage_delay,
         },
     ))
@@ -1118,6 +1297,10 @@ pub struct ChannelWorkerPool {
     group_delay_output_samples: usize,
     /// `B + lead` of the convolution stage at the cascade input rate; 0 when there is none.
     convolution_latency_samples: usize,
+    /// S2 channel hooks' latency at the cascade input rate; 0.0 when there is none.
+    hook_latency_samples: f64,
+    /// Whether any S1 or S2 hook reported [`Linearity::NonLinear`].
+    has_nonlinear_hook: bool,
     /// Phase of the EQ stage this pool was configured with.
     eq_phase: FilterPhase,
     /// Rate of the site ahead of the cascade, where the EQ runs.
@@ -1134,6 +1317,8 @@ pub struct ChannelWorkerPool {
     /// Integrator states of the crossfeed stage, which runs on the caller's thread after decimation
     /// ([`InputTileControls::crossfeed`]); zero whenever the stage did not run.
     crossfeed_state: CrossfeedState,
+    /// Pool-wide S1 external frame hook, run on the caller's thread after crossfeed.
+    frame_hook: Option<FrameHookStage>,
     dsd_residue_bytes: usize,
     coordinator_spin: bool,
     timings: Arc<PoolTimings>,
@@ -1356,6 +1541,8 @@ impl ChannelWorkerPool {
             mult: shape.mult,
             group_delay_output_samples: shape.group_delay_output_samples,
             convolution_latency_samples: shape.convolution_latency_samples,
+            hook_latency_samples: shape.hook_latency_samples,
+            has_nonlinear_hook: shape.has_nonlinear_hook,
             eq_phase: extras.eq_phase,
             cascade_input_rate,
             input_stage_delay: shape.input_stage_delay,
@@ -1364,6 +1551,7 @@ impl ChannelWorkerPool {
             input_controls: shape.input_controls,
             input_decimators: shape.input_decimators,
             crossfeed_state: CrossfeedState::ZERO,
+            frame_hook: shape.frame_hook,
             pcm_residue_frames: 0,
             dsd_residue_bytes: 0,
             coordinator_spin,
@@ -1458,6 +1646,8 @@ impl ChannelWorkerPool {
         self.mult = shape.mult;
         self.group_delay_output_samples = shape.group_delay_output_samples;
         self.convolution_latency_samples = shape.convolution_latency_samples;
+        self.hook_latency_samples = shape.hook_latency_samples;
+        self.has_nonlinear_hook = shape.has_nonlinear_hook;
         self.eq_phase = extras.eq_phase;
         self.cascade_input_rate = cascade_input_rate;
         self.input_stage_delay = shape.input_stage_delay;
@@ -1466,6 +1656,7 @@ impl ChannelWorkerPool {
         self.input_controls = shape.input_controls;
         self.input_decimators = shape.input_decimators;
         self.crossfeed_state.reset();
+        self.frame_hook = shape.frame_hook;
         self.pcm_residue_frames = 0;
         self.dsd_residue_bytes = 0;
         self.last_frames = 0;
@@ -1563,6 +1754,18 @@ impl ChannelWorkerPool {
         self.convolution_latency_samples
     }
 
+    /// Delay of the S2 external channel hooks in cascade-input-rate samples (0.0 without one).
+    #[inline]
+    pub fn hook_latency_samples(&self) -> f64 {
+        self.hook_latency_samples
+    }
+
+    /// Whether any S1 or S2 external hook reported [`Linearity::NonLinear`].
+    #[inline]
+    pub fn has_nonlinear_hook(&self) -> bool {
+        self.has_nonlinear_hook
+    }
+
     /// Phase of the EQ stage, as given at construction or the last `reconfigure`.
     #[inline]
     pub fn eq_phase(&self) -> FilterPhase {
@@ -1606,7 +1809,12 @@ impl ChannelWorkerPool {
         let samples = (self.eq_stage_delay() + self.convolution_latency_samples) as u64;
         let rate = u64::from(self.input_baseband_rate().get());
         let cascade = u64::from(self.cascade_input_rate.get());
-        (samples * rate).div_ceil(cascade) as usize
+        if self.hook_latency_samples == 0.0 {
+            (samples * rate).div_ceil(cascade) as usize
+        } else {
+            ((samples as f64 + self.hook_latency_samples) * rate as f64 / cascade as f64).ceil()
+                as usize
+        }
     }
 
     /// Where the pool delays the signal, per stage group and in total (see [`PipelineLatency`]).
@@ -1614,9 +1822,10 @@ impl ChannelWorkerPool {
     /// With `E` the cascade input rate, `m` the cascade multiplier and `R = E * m` the output rate:
     /// input `d` EQ-site samples ([`InputStageDelay`], the PCM or the raw-DSD figure) are `d / E`
     /// seconds and `d * m` output samples; the convolution's `B + lead` samples are `(B + lead) / E`
-    /// and `(B + lead) * m`; the cascade's group delay `g` output samples is `g / R`. The DC blocker
-    /// and the loudness bank are IIR and count as zero, and so does a minimum-phase EQ; a linear-phase
-    /// one delays by `D` samples ([`Self::eq_stage_delay`]), `D / E` seconds and `D * m` output samples.
+    /// and `(B + lead) * m`; the S2 hooks' delay is `h / E` and `h * m`; the cascade's group delay
+    /// `g` output samples is `g / R`. The DC blocker and the loudness bank are IIR and count as
+    /// zero, and so does a minimum-phase EQ; a linear-phase one delays by `D` samples
+    /// ([`Self::eq_stage_delay`]), `D / E` seconds and `D * m` output samples.
     ///
     /// # Errors
     /// If `raw_dsd_input` is set and the pool does not decode raw DSD.
@@ -1639,21 +1848,28 @@ impl ChannelWorkerPool {
         let input = at_cascade_input(input_samples);
         let eq = at_cascade_input(self.eq_stage_delay() as f64);
         let convolution = at_cascade_input(self.convolution_latency_samples as f64);
+        let hooks = at_cascade_input(self.hook_latency_samples);
         let cascade = StageDelay {
             seconds: self.group_delay_output_samples as f64 / (rate * mult),
             output_samples: self.group_delay_output_samples as f64,
         };
         let total = StageDelay {
-            seconds: input.seconds + eq.seconds + convolution.seconds + cascade.seconds,
+            seconds: input.seconds
+                + eq.seconds
+                + convolution.seconds
+                + hooks.seconds
+                + cascade.seconds,
             output_samples: input.output_samples
                 + eq.output_samples
                 + convolution.output_samples
+                + hooks.output_samples
                 + cascade.output_samples,
         };
         Ok(PipelineLatency {
             input,
             eq,
             convolution,
+            hooks,
             cascade,
             total,
         })
@@ -2016,7 +2232,7 @@ impl ChannelWorkerPool {
         &mut self,
         inputs: &[&[T]],
         baseband_frames: usize,
-        crossfeed: Option<&CrossfeedControls>,
+        controls: &InputTileControls<'_>,
         decimate: impl Fn(&mut ChannelInputDecimator, &[T], &mut [f64]) -> Result<usize, EngineError>,
     ) -> Result<(), EngineError> {
         let _ftz = ScopedFtzDaz::new();
@@ -2035,16 +2251,62 @@ impl ChannelWorkerPool {
                 });
             }
         }
-        match crossfeed {
-            Some(controls) => {
+        match controls.crossfeed.as_ref() {
+            Some(crossfeed) => {
                 // SAFETY: as above; the two channels' buffers are distinct allocations, and the
                 // control check guarantees exactly two channels.
                 let left = unsafe { &mut *self.channel_buffers[0].in_buf.get() };
                 let right = unsafe { &mut *self.channel_buffers[1].in_buf.get() };
                 let (left, right) = (&mut left[..baseband_frames], &mut right[..baseband_frames]);
-                controls.process(&mut self.crossfeed_state, left, right);
+                crossfeed.process(&mut self.crossfeed_state, left, right);
             }
             None => self.crossfeed_state.reset(),
+        }
+        let rate = self.input_baseband_rate();
+        if baseband_frames > 0
+            && let Some(stage) = self.frame_hook.as_mut()
+        {
+            let channels = self.channel_buffers.len();
+            let ctx = HookCtx {
+                rate,
+                offset: 0,
+                total: baseband_frames,
+                gain: controls.gain,
+                gain_frames: baseband_frames,
+                controls: controls.hook.s1,
+            };
+            let mut run_hook = |slices: &mut [&mut [f64]]| {
+                for ch in slices.iter_mut() {
+                    for s in ch.iter_mut() {
+                        if !s.is_finite() {
+                            *s = 0.0;
+                        }
+                    }
+                }
+                stage.hook.process(slices, &ctx);
+                if let Some(trim) = stage.trim {
+                    for ch in slices.iter_mut() {
+                        for s in ch.iter_mut() {
+                            *s *= trim;
+                        }
+                    }
+                }
+            };
+            if channels <= 16 {
+                let mut stack: [&mut [f64]; 16] = Default::default();
+                for (slot, buffers) in stack[..channels].iter_mut().zip(&self.channel_buffers) {
+                    // SAFETY: workers are idle at the barrier; each channel buffer is distinct.
+                    *slot = &mut unsafe { &mut *buffers.in_buf.get() }[..baseband_frames];
+                }
+                run_hook(&mut stack[..channels]);
+            } else {
+                let mut vec_slices: Vec<&mut [f64]> = self
+                    .channel_buffers
+                    .iter()
+                    .map(|buffers| &mut unsafe { &mut *buffers.in_buf.get() }[..baseband_frames])
+                    .collect();
+                run_hook(&mut vec_slices);
+            }
         }
         Ok(())
     }
@@ -2057,17 +2319,36 @@ impl ChannelWorkerPool {
         cmd: u32,
         inputs: &[&[T]],
         baseband_frames: usize,
-        crossfeed: Option<&CrossfeedControls>,
+        controls: InputTileControls<'_>,
         decimate: impl Fn(&mut ChannelInputDecimator, &[T], &mut [f64]) -> Result<usize, EngineError>,
         advance: impl FnOnce(&mut Self),
     ) -> Result<usize, EngineError> {
-        let decimated = self.decimate_inputs(inputs, baseband_frames, crossfeed, decimate);
-        advance(self);
-        if let Err(err) = decimated {
-            // SAFETY: nothing was dispatched, so no worker holds the published controls.
-            unsafe { self.input_controls.as_ref().unwrap().retire() };
-            return Err(err);
+        struct RetireOnDrop {
+            controls: Arc<InputControlBuffer>,
+            armed: bool,
         }
+        impl Drop for RetireOnDrop {
+            fn drop(&mut self) {
+                if self.armed {
+                    // SAFETY: workers have not been dispatched yet.
+                    unsafe { self.controls.retire() };
+                }
+            }
+        }
+
+        let decimated = {
+            let mut guard = RetireOnDrop {
+                controls: Arc::clone(self.input_controls.as_ref().unwrap()),
+                armed: true,
+            };
+            let res = self.decimate_inputs(inputs, baseband_frames, &controls, decimate);
+            if res.is_ok() {
+                guard.armed = false;
+            }
+            res
+        };
+        advance(self);
+        decimated?;
         self.dispatch_input(cmd, baseband_frames)?;
         Ok(self.last_frames)
     }
@@ -2083,12 +2364,11 @@ impl ChannelWorkerPool {
         let baseband_frames = self.pcm_baseband_frames(frames)?;
         self.publish_input_controls(controls, baseband_frames)?;
         let divider = self.input_bounds.unwrap().pcm_divider;
-        let crossfeed = controls.crossfeed;
         self.decimate_and_dispatch(
             cmd,
             inputs,
             baseband_frames,
-            crossfeed.as_ref(),
+            controls,
             |decimator, input, out| decimator.process_pcm(input, out),
             |pool| pool.pcm_residue_frames = (pool.pcm_residue_frames + frames) % divider,
         )
@@ -2130,12 +2410,11 @@ impl ChannelWorkerPool {
         let baseband_frames = self.dsd_baseband_frames(bytes)?;
         self.publish_input_controls(controls, baseband_frames)?;
         let bounds = self.input_bounds.unwrap();
-        let crossfeed = controls.crossfeed;
         self.decimate_and_dispatch(
             cmd,
             inputs,
             baseband_frames,
-            crossfeed.as_ref(),
+            controls,
             |decimator, input, out| decimator.process_dsd(input, out),
             |pool| {
                 pool.pcm_residue_frames =
@@ -2173,6 +2452,9 @@ impl ChannelWorkerPool {
             decimator.reset();
         }
         self.crossfeed_state.reset();
+        if let Some(stage) = &mut self.frame_hook {
+            stage.hook.reset();
+        }
         self.pcm_residue_frames = 0;
         self.dsd_residue_bytes = 0;
         Ok(())
@@ -2261,8 +2543,10 @@ mod tests {
                                 false,
                                 subtile_frames,
                                 None,
+                                None,
                             ),
                             EqControls::none(),
+                            None,
                             None,
                             &input,
                             actual_pcm,
@@ -2317,8 +2601,10 @@ mod tests {
                             false,
                             subtile_frames,
                             None,
+                            None,
                         ),
                         EqControls::none(),
+                        None,
                         None,
                         &input,
                         &mut actual_pcm[..96 * mult],
@@ -2712,6 +2998,7 @@ mod tests {
                     tile,
                     EqControls::current(chain),
                     None,
+                    None,
                     index * SUBTILE,
                     input.len(),
                 ));
@@ -2720,7 +3007,15 @@ mod tests {
         };
 
         for channel in [0, 1] {
-            let mut pre = PreCascade::new(channel, rate, FilterPhase::Minimum, true, SUBTILE, None);
+            let mut pre = PreCascade::new(
+                channel,
+                rate,
+                FilterPhase::Minimum,
+                true,
+                SUBTILE,
+                None,
+                None,
+            );
             let mut dc = DcBlocker::production(f64::from(rate.get()));
             let mut states = vec![SvfState::ZERO; EQ_MAX_SECTIONS_PER_CHANNEL];
             // Sequential reference: the chain over the whole block, then the DC blocker.
@@ -2770,11 +3065,53 @@ mod tests {
             false,
             16,
             None,
+            None,
         );
         let tile = [0.25, -0.5, 1.0];
         assert!(std::ptr::eq(
-            pre.process(&tile, EqControls::none(), None, 0, tile.len()),
+            pre.process(&tile, EqControls::none(), None, None, 0, tile.len()),
             &tile[..]
         ));
+    }
+
+    #[test]
+    fn test_input_control_buffer_strong_count_does_not_leak_across_dispatches() {
+        let mut pool = ChannelWorkerPool::new_with_input(
+            2,
+            FilterPhase::Minimum,
+            AppliedApodization::Off,
+            0,
+            PcmRateHz::PCM_44100,
+            16,
+            None,
+            Some(InputDspConfig {
+                pcm_decimation_stages: 0,
+                dsd: None,
+                resampling: InputResampling::None,
+            }),
+            Some(WorkerSetup {
+                workers: Some(0),
+                ..WorkerSetup::default()
+            }),
+            TileProcessorExtras::default(),
+        )
+        .unwrap();
+        let controls_buf = Arc::clone(pool.input_controls.as_ref().unwrap());
+        let initial_count = Arc::strong_count(&controls_buf);
+        let input = [0.25; 16];
+        let gains = [FrameGain::Preserve; 16];
+        let controls = InputTileControls {
+            frame_gains: &gains,
+            gain: GainRamp::constant(1.0),
+            drift_ppm: 0.0,
+            eq: EqControls::none(),
+            loudness: None,
+            crossfeed: None,
+            hook: HookControls::none(),
+        };
+        for _ in 0..8 {
+            pool.process_input_pcm(&[&input, &input], controls).unwrap();
+        }
+        assert_eq!(Arc::strong_count(&controls_buf), initial_count);
     }
 }

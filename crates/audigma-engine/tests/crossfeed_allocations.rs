@@ -87,6 +87,7 @@ fn crossfeed_allocates_nothing_in_steady_state() {
                 eq: EqControls::none(),
                 loudness: None,
                 crossfeed,
+                hook: audigma_engine::HookControls::none(),
             },
         )
         .unwrap();

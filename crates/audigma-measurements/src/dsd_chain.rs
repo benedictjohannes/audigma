@@ -547,6 +547,7 @@ fn run(a: &Args) {
                         eq: EqControls::current(eq.as_ref()),
                         loudness: None,
                         crossfeed: None,
+                        hook: audigma_engine::HookControls::none(),
                     },
                 )
                 .unwrap();
@@ -566,6 +567,7 @@ fn run(a: &Args) {
                         eq: EqControls::current(eq.as_ref()),
                         loudness: None,
                         crossfeed: None,
+                        hook: audigma_engine::HookControls::none(),
                     },
                 )
                 .unwrap();

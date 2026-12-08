@@ -463,6 +463,7 @@ fn run(a: &Args) {
         TileProcessorExtras {
             convolution: bank.as_ref(),
             eq_phase: a.eq_phase,
+            hooks: None,
         },
     )
     .unwrap_or_else(|e| panic!("Failed to build the processor: {e}"));
@@ -575,6 +576,7 @@ fn run(a: &Args) {
                     eq,
                     loudness,
                     crossfeed: None,
+                    hook: audigma_engine::HookControls::none(),
                 };
                 processor
                     .process_input_pcm(&[black_box(block)], controls)
@@ -590,6 +592,7 @@ fn run(a: &Args) {
                     eq,
                     loudness,
                     crossfeed: None,
+                    hook: audigma_engine::HookControls::none(),
                 };
                 processor
                     .process_input_dsd(&[black_box(block)], controls)

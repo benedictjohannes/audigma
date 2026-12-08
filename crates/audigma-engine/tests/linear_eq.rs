@@ -49,6 +49,7 @@ fn input_pool(phase: FilterPhase) -> ChannelWorkerPool {
         TileProcessorExtras {
             convolution: None,
             eq_phase: phase,
+            hooks: None,
         },
     )
     .unwrap()
@@ -66,6 +67,7 @@ fn dispatch(pool: &mut ChannelWorkerPool, eq: EqControls<'_>) -> Result<usize, E
             eq,
             loudness: None,
             crossfeed: None,
+            hook: audigma_engine::HookControls::none(),
         },
     )
 }
@@ -141,6 +143,7 @@ fn dsd_free_processor(
         TileProcessorExtras {
             convolution,
             eq_phase: phase,
+            hooks: None,
         },
     )
     .unwrap()
@@ -203,6 +206,7 @@ fn without_a_chain_the_pool_delays_by_exactly_d() {
             TileProcessorExtras {
                 convolution: None,
                 eq_phase: phase,
+                hooks: None,
             },
         )
         .unwrap()

@@ -160,6 +160,7 @@ fn check_input_dsp_allocations() {
                     eq: eq(0),
                     loudness: None,
                     crossfeed: None,
+                    hook: audigma_engine::HookControls::none(),
                 },
             )
             .unwrap();
@@ -177,6 +178,7 @@ fn check_input_dsp_allocations() {
                     eq: eq(n),
                     loudness: None,
                     crossfeed: None,
+                    hook: audigma_engine::HookControls::none(),
                 },
             )
             .unwrap();
@@ -192,6 +194,7 @@ fn check_input_dsp_allocations() {
                     eq: eq(n),
                     loudness: None,
                     crossfeed: None,
+                    hook: audigma_engine::HookControls::none(),
                 },
             )
             .unwrap();
@@ -222,6 +225,7 @@ fn check_input_dsp_allocations() {
                     eq,
                     loudness: None,
                     crossfeed: None,
+                    hook: audigma_engine::HookControls::none(),
                 },
             )
             .unwrap();
@@ -236,6 +240,7 @@ fn check_input_dsp_allocations() {
                 eq: eq(2),
                 loudness: None,
                 crossfeed: None,
+                hook: audigma_engine::HookControls::none(),
             },
         )
         .unwrap();
@@ -269,6 +274,7 @@ fn check_linear_eq_allocations() {
         TileProcessorExtras {
             convolution: None,
             eq_phase: FilterPhase::Linear,
+            hooks: None,
         },
     )
     .unwrap();
@@ -299,6 +305,7 @@ fn check_linear_eq_allocations() {
                 eq,
                 loudness: None,
                 crossfeed: None,
+                hook: audigma_engine::HookControls::none(),
             },
         )
         .unwrap();

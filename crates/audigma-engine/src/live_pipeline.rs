@@ -19,6 +19,7 @@ use crate::convolution::ConvolutionBank;
 use crate::crossfeed_slew::CrossfeedSlew;
 use crate::eq_resolver::{EqResolver, EqSlot};
 use crate::gain_slew::GainSlew;
+use crate::hooks::HookControls;
 use crate::late::{HeadroomSource, LateCounterSource, LateCounters, LateTileMonitor};
 use crate::latency::PipelineLatency;
 use crate::lifecycle::{
@@ -1974,6 +1975,7 @@ impl LivePipeline {
             TileProcessorExtras {
                 convolution: self.convolution.as_deref(),
                 eq_phase: self.settings.eq_config().phase(),
+                hooks: None,
             },
         )?;
         pool.latency(raw_dsd)
@@ -2075,6 +2077,7 @@ impl LivePipeline {
             TileProcessorExtras {
                 convolution: self.convolution.as_deref(),
                 eq_phase: self.settings.eq_config().phase(),
+                hooks: None,
             },
             self.worker_setup.clone(),
         )?;
@@ -2608,6 +2611,7 @@ impl LivePipeline {
                 eq: eq_resolver.begin(&control.eq.slot, &control.eq.generation, eq_returns),
                 loudness,
                 crossfeed,
+                hook: HookControls::none(),
             };
             let t_dsp0 = Instant::now();
             let proc_len = if read_raw_dsd {

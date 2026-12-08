@@ -16,6 +16,7 @@ pub mod crossfeed_slew;
 pub mod decimator;
 pub mod eq_resolver;
 pub mod gain_slew;
+pub mod hooks;
 pub mod late;
 pub mod latency;
 pub mod lifecycle;
@@ -43,6 +44,9 @@ pub use cpu::{
 pub use crossfeed_slew::{CROSSFEED_GLIDE_SECS, CrossfeedControls, CrossfeedSlew};
 pub use decimator::{ChannelDecimatorPool, ChannelInputDecimator};
 pub use gain_slew::{GAIN_SLEW_DB_PER_SEC, GainRamp, GainSlew, MUTE_FADE_SECS};
+pub use hooks::{
+    ChannelHook, FrameHook, HookControls, HookCtx, HookFactory, Linearity, OfflineHookControls,
+};
 pub use late::{
     HeadroomSource, HeadroomWindow, LateCounterSource, LateCounters, LateEpisodeAggregator,
     LateRecord, LateTileMonitor, LateTileTelemetry,

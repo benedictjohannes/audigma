@@ -10,6 +10,7 @@
 
 use crate::crossfeed_slew::CrossfeedControls;
 use crate::gain_slew::GainRamp;
+use crate::hooks::HookControls;
 use crate::lifecycle::FrameGain;
 use crate::loudness_slew::LoudnessControls;
 use crate::processor::TileProcessor;
@@ -56,19 +57,21 @@ pub(crate) struct InputFeeder<'e> {
     eq: Option<&'e CompiledEq>,
     loudness: Option<LoudnessControls>,
     crossfeed: Option<CrossfeedControls>,
+    hook: HookControls<'e>,
 }
 
 impl<'e> InputFeeder<'e> {
     /// `raw_dsd`: read raw DSD bytes (`read_dsd_bytes`) instead of decoded PCM. The
     /// processor must have been built with a matching `InputDspConfig::dsd`. `eq` runs in
-    /// every block, including the silence flush, and so does the static `loudness` and `crossfeed`
-    /// stage.
+    /// every block, including the silence flush, and so does the static `loudness`, `crossfeed`,
+    /// and external hook stage.
     pub(crate) fn new(
         processor: &TileProcessor,
         raw_dsd: bool,
         eq: Option<&'e CompiledEq>,
         loudness: Option<LoudnessControls>,
         crossfeed: Option<CrossfeedControls>,
+        hook: HookControls<'e>,
     ) -> Self {
         let capacity = processor.input_frame_capacity();
         let dsd_capacity = if raw_dsd {
@@ -89,6 +92,7 @@ impl<'e> InputFeeder<'e> {
             eq,
             loudness,
             crossfeed,
+            hook,
         }
     }
 
@@ -186,6 +190,7 @@ impl<'e> InputFeeder<'e> {
             eq: EqControls::current(self.eq),
             loudness: self.loudness,
             crossfeed: self.crossfeed,
+            hook: self.hook,
         }
     }
 }

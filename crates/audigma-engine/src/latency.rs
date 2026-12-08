@@ -15,14 +15,16 @@ pub struct StageDelay {
 /// The groups are in series, so `total` is their sum.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PipelineLatency {
-    /// Input decimation (DSD and PCM) and rational SRC, from [`crate::InputStageDelay`].
+    /// Input decimation (DSD and PCM), S1 external hook, and rational SRC, from [`crate::InputStageDelay`].
     pub input: StageDelay,
     /// The EQ stage's own delay (zero until the EQ has a linear-phase mode).
     pub eq: StageDelay,
     /// The FIR convolution stage: `B + lead` samples at the cascade input rate; zero when off.
     pub convolution: StageDelay,
+    /// S2 external channel hooks' delay at the cascade input rate; zero when none.
+    pub hooks: StageDelay,
     /// The half-band interpolation cascade ([`crate::ChannelWorkerPool::total_group_delay_output_samples`]).
     pub cascade: StageDelay,
-    /// `input + eq + convolution + cascade`.
+    /// `input + eq + convolution + hooks + cascade`.
     pub total: StageDelay,
 }
