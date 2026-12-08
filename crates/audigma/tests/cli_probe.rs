@@ -20,6 +20,7 @@ fn test_cli_probe_alsa_text() {
 }
 
 #[test]
+#[ignore = "needs an ALSA sound card; run with `cargo test -- --ignored` on a host with one"]
 fn test_cli_probe_alsa_json() {
     let bin = env!("CARGO_BIN_EXE_audigma");
 

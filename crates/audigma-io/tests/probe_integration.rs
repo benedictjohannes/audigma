@@ -1,6 +1,7 @@
 use audigma_io::alsa::probe_alsa_devices;
 
 #[test]
+#[ignore = "needs an ALSA sound card; run with `cargo test -- --ignored` on a host with one"]
 fn test_probe_alsa_devices_returns_report() {
     let report = probe_alsa_devices().expect("probe_alsa_devices should not fail");
     assert!(
