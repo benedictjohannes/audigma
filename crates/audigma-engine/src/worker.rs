@@ -385,7 +385,7 @@ struct FrameHookStage {
 struct PreCascadeHook<'a> {
     gain: GainRamp,
     gain_frames: usize,
-    controls: Option<&'a (dyn Any + Sync)>,
+    controls: Option<&'a (dyn Any + Send + Sync)>,
 }
 
 /// The PCM site ahead of the interpolation cascade, present for every target.
@@ -676,7 +676,7 @@ struct InputControlBuffer {
     loudness: UnsafeCell<Option<LoudnessControls>>,
     /// [`HookControls::s2`] of the dispatch in flight, as a pointer: same lifecycle and safety
     /// argument as `eq_current` (`s1` never leaves the calling thread).
-    hook_s2: UnsafeCell<Option<NonNull<dyn Any + Sync>>>,
+    hook_s2: UnsafeCell<Option<NonNull<dyn Any + Send + Sync>>>,
 }
 
 // SAFETY: The coordinator writes only while every worker is stopped at the
@@ -684,8 +684,8 @@ struct InputControlBuffer {
 // release all references before publishing their completed generation.
 unsafe impl Sync for InputControlBuffer {}
 // SAFETY: Only `eq_current`, `eq_fade`, and `hook_s2` keep the auto trait from applying. They
-// point to `Sync` immutable data (`CompiledEq` / `'static dyn Any + Sync`), and are dereferenced
-// only under the barrier contract of `publish`, whichever thread holds the buffer.
+// point to `Sync` immutable data (`CompiledEq` / `'static dyn Any + Send + Sync`), and are
+// dereferenced only under the barrier contract of `publish`, whichever thread holds the buffer.
 unsafe impl Send for InputControlBuffer {}
 
 impl InputControlBuffer {
@@ -1890,7 +1890,8 @@ impl ChannelWorkerPool {
     }
 
     /// Rate of the decimated input, ahead of the SRC: the rate the crossfeed stage runs at and the
-    /// [`CrossfeedControls`] must be designed for ([`crate::PipelineTopology::baseband_rate`]).
+    /// [`CrossfeedControls`](crate::crossfeed_slew::CrossfeedControls) must be designed for
+    /// ([`crate::PipelineTopology::baseband_rate`]).
     /// The SRC's input rate with an SRC, else [`cascade_input_rate`](Self::cascade_input_rate).
     #[inline]
     pub fn input_baseband_rate(&self) -> PcmRateHz {

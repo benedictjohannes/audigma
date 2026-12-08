@@ -43,16 +43,17 @@ pub enum Linearity {
 
 /// Borrowed per-dispatch parameter snapshots passed through [`crate::InputTileControls::hook`].
 ///
-/// Both fields require `'static` (via `dyn Any + Sync`) so no borrowed references can escape the
-/// dispatch. Smooth parameter changes should be represented as per-dispatch ramp endpoints in the
-/// embedder's own `'static` parameter struct, updated in place between tiles and borrowed here;
-/// hooks interpolate across the dispatch using [`HookCtx::offset`] and [`HookCtx::total`].
+/// Both fields require `'static` (via `dyn Any + Send + Sync`) so no borrowed references can escape
+/// the dispatch, and hooks read them back with `ctx.controls?.downcast_ref::<MyParams>()`. Smooth
+/// parameter changes should be represented as per-dispatch ramp endpoints in the embedder's own
+/// `'static` parameter struct, updated in place between tiles and borrowed here; hooks interpolate
+/// across the dispatch using [`HookCtx::offset`] and [`HookCtx::total`].
 #[derive(Clone, Copy, Default)]
 pub struct HookControls<'a> {
     /// Controls forwarded to the S1 [`FrameHook`] on the calling thread.
-    pub s1: Option<&'a (dyn Any + Sync)>,
+    pub s1: Option<&'a (dyn Any + Send + Sync)>,
     /// Controls published to every S2 [`ChannelHook`] on the workers.
-    pub s2: Option<&'a (dyn Any + Sync)>,
+    pub s2: Option<&'a (dyn Any + Send + Sync)>,
 }
 
 impl fmt::Debug for HookControls<'_> {
@@ -87,8 +88,8 @@ impl OfflineHookControls {
     /// Borrows the owned controls for a single dispatch.
     pub fn as_controls(&self) -> HookControls<'_> {
         HookControls {
-            s1: self.s1.as_deref().map(|c| c as &(dyn Any + Sync)),
-            s2: self.s2.as_deref().map(|c| c as &(dyn Any + Sync)),
+            s1: self.s1.as_deref(),
+            s2: self.s2.as_deref(),
         }
     }
 }
@@ -111,7 +112,7 @@ pub struct HookCtx<'a> {
     /// Length of [`Self::gain`] in its own baseband frame domain.
     pub gain_frames: usize,
     /// Per-dispatch controls for this site from [`HookControls`].
-    pub controls: Option<&'a (dyn Any + Sync)>,
+    pub controls: Option<&'a (dyn Any + Send + Sync)>,
 }
 
 impl fmt::Debug for HookCtx<'_> {

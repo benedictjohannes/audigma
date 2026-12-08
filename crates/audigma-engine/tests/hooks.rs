@@ -599,7 +599,7 @@ impl FrameHook for LoggingS1 {
     fn process(&mut self, channels: &mut [&mut [f64]], ctx: &HookCtx<'_>) {
         let tag = ctx
             .controls
-            .and_then(|c| (c as &dyn std::any::Any).downcast_ref::<TestCtrl>())
+            .and_then(|c| c.downcast_ref::<TestCtrl>())
             .map_or(0, |c| c.tag);
         let len = channels[0].len();
         self.0.s1.lock().unwrap().push(CtxEntry {
@@ -629,7 +629,7 @@ impl ChannelHook for LoggingS2 {
     fn process(&mut self, io: &mut [f64], ctx: &HookCtx<'_>) {
         let tag = ctx
             .controls
-            .and_then(|c| (c as &dyn std::any::Any).downcast_ref::<TestCtrl>())
+            .and_then(|c| c.downcast_ref::<TestCtrl>())
             .map_or(0, |c| c.tag);
         self.1.s2.lock().unwrap().push(CtxEntry {
             channel: self.0,
