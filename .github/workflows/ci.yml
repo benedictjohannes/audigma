@@ -27,7 +27,7 @@ jobs:
     name: fmt, clippy, test (stable)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install system packages
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES
       - uses: dtolnay/rust-toolchain@stable
@@ -52,7 +52,7 @@ jobs:
     name: build (MSRV 1.95)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install system packages
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES
       - uses: dtolnay/rust-toolchain@master
@@ -68,7 +68,7 @@ jobs:
       run:
         working-directory: crates/audigma-configurator/web
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: crates/audigma-configurator/web/package.json
@@ -81,8 +81,10 @@ jobs:
     name: tools (ruff)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false # tools/ has no lockfile to key a cache on
       - run: uvx ruff@0.17.4 check tools
       - run: uvx ruff@0.17.4 format --check tools
 
@@ -93,7 +95,7 @@ jobs:
       # Highest glibc symbol version the binary may need: Ubuntu 24.04 ships 2.39.
       MAX_GLIBC: "2.39"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install system packages
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES
       - uses: dtolnay/rust-toolchain@stable
@@ -110,7 +112,7 @@ jobs:
     name: package every crate
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install system packages
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES
       - uses: dtolnay/rust-toolchain@stable
