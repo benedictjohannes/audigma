@@ -150,9 +150,10 @@ decode / unpack / DSD decimation + PCM decimation above the target tier (on the 
   - **Parametric EQ** (`[eq]`, [ParametricEq.md](docs/processing/ParametricEq.md)), per channel on the channel's worker:
     - It never adds gain at any frequency (automatic preamp), so it needs no term in the headroom inequality (§4.4).
     - It is LTI, so two-pass analysis stays valid; pass 1 runs it.
-    - Every live change crossfades (20 ms).
-    - With no preset selected or `enabled = false`, the output is bit-identical to a pipeline without it.
-    - It has no latency.
+    - Every live change of the presets or slots crossfades (20 ms).
+    - Its phase is `[eq] phase`: `minimum` (default; IIR sections, no latency) or `linear` (a symmetric FIR of the same magnitude, no phase shift). The magnitude target is the same in both; only the timing differs. A change of `phase` rebuilds the pipeline.
+    - With no preset selected or `enabled = false`, the output is bit-identical to a pipeline without it in minimum phase. In linear phase it is the same signal delayed by the stage's latency.
+    - Minimum phase has no latency. Linear phase delays by about 0.2 s (197 ms in the 44.1 kHz family, 181 ms in the 48 kHz family), with or without a preset selected, so selecting or changing a preset never changes the latency. It is still LTI and still never adds gain. Accuracy bounds, live-change timing and cost: [ParametricEq.md](docs/processing/ParametricEq.md) §11.
     - Presets are selected through the slots `eq.primary` and `eq.overlay`, also live through `audigma set eq` and the tray (§7).
     - A graphical EQ is a preset whose filter types, frequencies and $Q$s are fixed by a named band layout (`graphical`, [ParametricEq.md](docs/processing/ParametricEq.md) §10). Its gains are sliders (±12 dB): the sections that run are fitted from all sliders together, so the response follows the slider curve.
   - **FIR convolution** (`[convolution]`, [Convolution.md](docs/processing/Convolution.md)), per channel on the channel's worker, after the EQ chain and before the loudness compensation, at the same rate:
@@ -176,7 +177,7 @@ decode / unpack / DSD decimation + PCM decimation above the target tier (on the 
     - `[input] channels` other than 2 is a validation error while it is enabled.
     - With `enabled = false`, once the glide ends, the output is bit-identical to a pipeline without it.
 
-- **Latency.** A stage that delays the signal reports it. The DSP latency of a running pipeline is the input stage (decimation and the rational SRC) + the FIR convolution ($B$ + lead) + the half-band cascade's group delay; the IIR stages (EQ, loudness, crossfeed, DC blocker) count as zero. `status` reports the latency of the running pipeline and `config explain` that of a configuration at an input rate ([Telemetry.md](docs/Telemetry.md)). It is the DSP's own delay, not the graph, queue or device buffers.
+- **Latency.** A stage that delays the signal reports it. The DSP latency of a running pipeline is the input stage (decimation and the rational SRC) + the linear-phase EQ's delay + the FIR convolution ($B$ + lead) + the half-band cascade's group delay; the IIR stages (the minimum-phase EQ, loudness, crossfeed, DC blocker) count as zero. `status` reports the latency of the running pipeline and `config explain` that of a configuration at an input rate ([Telemetry.md](docs/Telemetry.md)). It is the DSP's own delay, not the graph, queue or device buffers.
 
 - **Channels & `channel_positions`:**
   - Configured via `[input] channels = N` and `channel_positions = [ ... ]` (e.g. `[ "FL", "FR" ]`).
@@ -364,6 +365,15 @@ The level offset is $\ell = V - V_\text{ref}$ in dB, with $V$ the user volume in
 | `feed_db` | variant default: `4.5` (Bauer), `10` (Meier) | Direct-to-cross level ratio at low frequencies, $1$ to $15$ dB; larger is weaker. |
 
 An absent `cutoff_hz` or `feed_db` follows the variant. `audigma config explain` reports the resolved values and the realised preamp at the running rate; offline, `convert` and `play` apply the stage statically (`--crossfeed`, §7).
+
+**Parametric EQ (`[eq]`).** With no slot set, `enabled = false` or no section, nothing is equalized: in minimum phase there is no stage and the output is bit-identical to a configuration without the section; in linear phase the stage still delays the signal by its latency. Every key applies live (a crossfade), except `phase`, which rebuilds the pipeline at the current input rate (a short gap). Details: [ParametricEq.md](docs/processing/ParametricEq.md) §2 and §11.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Run the selected presets; `false` bypasses the EQ and keeps the slots. |
+| `phase` | `"minimum"` | Phase of every EQ chain: `"minimum"` (no added delay) or `"linear"` (no phase shift, about 0.2 s of delay, also with no preset selected). The magnitude response is the same. |
+| `primary`, `overlay` | `"off"` | The preset of each slot, or `"off"`. |
+| `presets.<name>` | none | One preset: optional `description`, and `filters` (up to 32; `type`, `freq_hz`, `q`, `gain_db`, `channels`); `graphical` fixes the types, frequencies and $Q$s to a band layout. |
 
 **FIR convolution (`[convolution]`).** Off by default (no preset is selected); with `preset` missing or `"off"`, `enabled = false` or no section there is no convolution stage and the output is bit-identical to a configuration without it. Every key is applied by rebuilding the pipeline at the current input rate (a short gap); editing a preset that is not the running one changes nothing that runs. Details: [Convolution.md](docs/processing/Convolution.md) §2.
 

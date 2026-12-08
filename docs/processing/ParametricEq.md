@@ -2,7 +2,9 @@
 
 A per-channel parametric EQ ahead of the interpolation cascade, for headphone or speaker correction and tone adjustments. It works on every source, DSD included, and it never reduces the modulator's headroom: an automatic preamp keeps the chain from adding gain at any frequency. Presets are defined in the config and selected through two slots, live from the CLI or the tray, and offline in `convert` and `play`.
 
-This document holds the EQ's transfer functions, configuration semantics and edge behavior. Its position in the pipeline is listed in `Design.md §3.4`, and its place in the headroom budget in `Design.md §4.4`. The measured fidelity is in [measurements/equalizer.md](../measurements/equalizer.md).
+The EQ runs in one of two phases, set by `[eq] phase`. **Minimum phase** (the default) realises each filter as an IIR section: no added delay, and the phase shifts around each filter as in an analog equalizer (§3 to §8). **Linear phase** realises the same magnitude as a symmetric FIR: no phase shift and no group-delay distortion, at the price of about 0.2 s of delay and pre-ringing before transients (§11). The two differ in phase only; a preset sounds the same in level.
+
+This document holds the EQ's transfer functions, configuration semantics and edge behavior. Its position in the pipeline is listed in `Design.md §3.4`, and its place in the headroom budget in `Design.md §4.4`. The measured fidelity is in [measurements/equalizer.md](../measurements/equalizer.md) (minimum phase) and [measurements/equalizer_linear.md](../measurements/equalizer_linear.md) (linear phase).
 
 ---
 
@@ -15,13 +17,14 @@ This document holds the EQ's transfer functions, configuration semantics and edg
 
   `audigma config explain --input-rate HZ` prints the running rate for a given input rate.
 - Every chain is compiled for its running rate. A rate switch recompiles it.
-- With no slot set, with `enabled = false`, or with only flat filters, there is no EQ stage at all. The output is then bit-identical to a configuration without `[eq]`.
+- With no slot set, with `enabled = false`, or with only flat filters, there is no EQ chain. In minimum phase there is then no EQ stage at all, and the output is bit-identical to a configuration without `[eq]`. In linear phase the stage remains as a pure delay (§11.4).
 
 ## 2. Configuration (`[eq]`)
 
 ```toml
 [eq]
 enabled = true          # default true; false bypasses the EQ and keeps the slots
+phase = "minimum"       # "minimum" (default) or "linear" (§11); applies to every preset
 primary = "hd650"       # a preset name or "off"; a missing key is off
 overlay = "warm"        # a preset name or "off"; a missing key is off
 
@@ -60,7 +63,7 @@ channels = ["FL"]       # optional, default every channel
 - **Channels follow the label, not the slot.** `channels = ["FL"]` applies to the channel whose position is `FL`, wherever it sits in `input.channel_positions`. A remapped `["FR", "FL"]` therefore keeps a left-ear correction on the left ear.
   - Every token of every preset, selected or not, must be one of `input.channel_positions`. A preset can be selected at runtime, so a bad token fails `config check`, not a later selection.
   - Offline is stereo `FL`/`FR` (`Design.md §3.4`).
-- **Tier.** Every key is `live`: edits, slot changes and `enabled` apply while playing, through the crossfade (§6).
+- **Tier.** Every key is `live` except `phase`: edits, slot changes and `enabled` apply while playing, through the crossfade (§6). `phase` rebuilds the pipeline at the current input rate (a short gap).
 - **Selection surfaces:**
   - `audigma set eq PRESET|off` and `audigma set eq-overlay PRESET|off` change the running configuration (`Design.md §7`). The change is applied like `config apply`, leaves the state `unsaved`, and does not write the file.
   - The tray's *EQ* and *EQ overlay* submenus do the same.
@@ -75,7 +78,7 @@ channels = ["FL"]       # optional, default every channel
   - *Import…* creates a preset from an Equalizer APO / AutoEQ file, uploaded, dropped or pasted (§9). The dialog lists the lines it cannot import, or shows the filter count, the dropped preamp and the notes, with an editable name and description. A name that exists is offered as a replace: the preset takes the new filters and description and stays in its slots.
   - Numbers step with buttons, the arrow keys or the mouse wheel: frequency and $Q$ in fractions of an octave, gain in 0.1 dB; Alt makes the step finer, Shift coarser.
   - A filter's channel buttons show where it applies: `All`, or the lit positions. From `All`, a position makes the filter apply to it alone; another position adds it, and clicking a lit one removes it. A filter that covers every position, or none any more, applies to all channels again. Plots and buttons name channels by their `input.channel_positions` tokens (`FL`, `FR`).
-  - Two plots show the analog prototype magnitude (§3) without the preamp: the selected preset on its own, and the slots as selected now (primary dashed, overlay dotted, the combined chain solid), per channel or for all. Each shows its auto-preamp (§5), computed at 384 kHz, so it does not change with the source; the daemon's value can differ slightly at lower running rates. A filter the configuration would refuse is left out of the curves and marked.
+  - Two plots show the analog prototype magnitude (§3) without the preamp: the selected preset on its own, and the slots as selected now (primary dashed, overlay dotted, the combined chain solid), per channel or for all. Each shows its auto-preamp (§5), computed at 384 kHz (at 48 kHz with `phase = "linear"`, §11.3), so it does not change with the source; the daemon's value can differ slightly at lower running rates. A filter the configuration would refuse is left out of the curves and marked.
   - On the preset's plot, each filter has a numbered handle at its frequency and gain (at 0 dB for types without gain), colored by its channel when it applies to one channel; a filter left out of the curve has a hollow handle. Selecting a handle selects its row in the table, and the other way round.
   - Dragging a handle changes frequency and gain, the mouse wheel over it changes $Q$, the arrow keys move the selected filter (Alt finer, Shift coarser, as above) and Delete removes it. A click on a handle opens a panel with every field of the filter. A double-click on the empty plot adds a `peaking` filter there with $Q = 1/\sqrt{2}$, for the channel shown or for all channels.
   - With `--live`, edits are applied like the other keys, about 200 ms after a change; while edits keep coming (quick steps, a drag), about every 200 ms.
@@ -87,7 +90,7 @@ channels = ["FL"]       # optional, default every channel
   - *Convert to parametric*, after a confirmation, replaces the sliders by the sections that run: the compensated gains rounded to 0.01 dB (§10.2), each with its band's exact $Q$, sections at 0 dB left out, and removes `graphical`. The server computes them, so the sound does not change. The preset then shows the parametric editor.
   - A preset whose filters do not match its layout, or with a slider beyond ±12 dB, shows no sliders: it lists the errors and offers *Convert to parametric*, which keeps its filters as written (each gaining its band's $Q$ where omitted). (The page cannot load a configuration with such a preset; it can only arise in an edited draft.)
 - **Reporting:**
-  - `config explain` prints the running rate, the presets that run, each with its layout when it is graphical (`primary tone (graphical 10)`, §10), the peak gain, the auto-preamp, and a warning per clamped filter (§4) naming its key. JSON output has an `eq` object, `null` when there is no chain; its `primary_graphical` and `overlay_graphical` hold the layout as written in the config, or `null`.
+  - `config explain` prints the running rate, the presets that run, each with its layout when it is graphical (`primary tone (graphical 10)`, §10), the peak gain, the auto-preamp, the phase (`EQ Phase:`; `phase` in JSON), and a warning per clamped filter (§4) or, in linear phase, per filter with a caveat (§11.2), naming its key. JSON output has an `eq` object, `null` when there is no chain; its `primary_graphical` and `overlay_graphical` hold the layout as written in the config, or `null`.
   - `status` and the `eq_apply` event are in [Telemetry.md](../Telemetry.md).
 
 ## 3. Filter types and the Q convention
@@ -108,9 +111,9 @@ A `peaking` or shelf filter at 0 dB has no effect and is dropped when the chain 
 
 ## 4. Fidelity: the analog magnitude at every running rate
 
-- **Target.** Each realised section reproduces the **magnitude of its analog prototype** at the running rate, up to the tolerances below. It does not use the bilinear transform: the EQ often runs at the source rate, and with the bilinear transform the same preset would sound different above about 10 kHz on a 44.1 kHz FLAC than on a DSD64 file (whose EQ runs at 176.4 kHz). The phase is not specified, except that `all-pass` has a magnitude of exactly 1 and `notch` has zeros exactly at $f_c$ (an infinitely deep null).
+- **Target.** (Minimum phase; the linear-phase accuracy is in §11.2.) Each realised section reproduces the **magnitude of its analog prototype** at the running rate, up to the tolerances below. It does not use the bilinear transform: the EQ often runs at the source rate, and with the bilinear transform the same preset would sound different above about 10 kHz on a 44.1 kHz FLAC than on a DSD64 file (whose EQ runs at 176.4 kHz). The phase is not specified, except that `all-pass` has a magnitude of exactly 1 and `notch` has zeros exactly at $f_c$ (an infinitely deep null).
 - **Difference from APO.** Equalizer APO and most PC EQs use the bilinear transform at the source rate. Near the source Nyquist, audigma therefore deliberately differs from them: a 44.1 kHz high shelf follows the analog curve here, while APO's is compressed towards 22.05 kHz.
-- **Corner clamp.** At the running rate $f_s$, a corner above $0.45\,f_s$ is designed at $0.45\,f_s$, for example above 19 845 Hz at 44.1 kHz. `config explain` warns for each filter this affects, by key path. At 48 kHz and above, the 20 kHz maximum is below the clamp.
+- **Corner clamp** (minimum phase; linear phase has none, §11.1). At the running rate $f_s$, a corner above $0.45\,f_s$ is designed at $0.45\,f_s$, for example above 19 845 Hz at 44.1 kHz. `config explain` warns for each filter this affects, by key path. At 48 kHz and above, the 20 kHz maximum is below the clamp.
 - **Measured tolerance.** The worst error against the prototype over a matrix of every type, $f_c$ from 25 Hz to 20 kHz, $Q$ from 0.1 to 20 and gains of −12, +6 and +12 dB, with points where the prototype is below −60 dB excluded:
 
   | Running rate | 20 Hz–10 kHz | 20 Hz–20 kHz | 20 kHz–Nyquist |
@@ -128,7 +131,7 @@ A `peaking` or shelf filter at 0 dB has no effect and is dropped when the chain 
 - **One chain per channel.** The primary's and the overlay's filters that apply to a channel run as one chain. LTI sections commute, so the order is irrelevant; "primary" and "overlay" are labels.
 - **Auto-preamp.** Each compiled chain carries one gain, applied inside the stage:
   $$\text{preamp\_db} = \min\Big(0,\; -\max_{c,\,f}\, 20\log_{10}\lvert H_c(f)\rvert\Big)$$
-  The maximum is taken over every channel $c$ and over $f$ from DC to the running Nyquist, on the realised digital chain.
+  The maximum is taken over every channel $c$ and over $f$ from DC to the running Nyquist, on the realised digital chain (in linear phase, on the realised FIR, §11.3).
   - The search starts at DC because a low shelf boosted near 10 Hz keeps rising below it.
   - It runs up to Nyquist because a high shelf's ultrasonic plateau counts too: the modulator sees it.
   - A cut-only chain gets 0 dB. A chain that boosts somewhere plays quieter overall by its peak boost, which is expected and makes for an honest A/B.
@@ -140,7 +143,7 @@ A `peaking` or shelf filter at 0 dB has no effect and is dropped when the chain 
 
 - **Crossfade.** Every change of the running chain (a preset edit, a slot change, `enabled`) crossfades over **20 ms** from the old compensated chain to the new one. The two run in parallel and are mixed linearly in amplitude: $y = (1-w)\,y_\text{old} + w\,y_\text{new}$, with $w$ rising from 0 to 1.
   - A mix of two compensated chains never exceeds the louder of them, so a live boost cannot overload the modulator during the fade.
-  - The new chain starts from zero state, so its transient settles under the fade-in while the old chain carries the signal. A 40 Hz, $Q$ 10, +10 dB switch has no audible thump.
+  - In minimum phase the new chain starts from zero state, so its transient settles under the fade-in while the old chain carries the signal. A 40 Hz, $Q$ 10, +10 dB switch has no audible thump. Linear phase differs (§11.5).
 - **Bypass.** `enabled = false`, and a change to or from no chain, fade between the chain and the unprocessed signal the same way.
 - **Daemon policy.**
   - A change starts its fade at the next block.
@@ -151,11 +154,13 @@ A `peaking` or shelf filter at 0 dB has no effect and is dropped when the chain 
 
 ## 7. Offline
 
-- `convert` and `play` compile the chain once, for offline stereo `FL`/`FR` at the running rate, with the automatic preamp, and print it in their report.
+- `convert` and `play` compile the chain once, for offline stereo `FL`/`FR` at the running rate, with the automatic preamp, and print it in their report. With `phase = "linear"` the output keeps its length and alignment: the stage's delay is discarded at the start and flushed at the end.
 - Two-pass peak analysis (`Design.md §4.4`) runs the EQ in pass 1, so the measured peak includes it.
 - The DSD quality anchors (`Design.md §8` item 6) hold with a boosting preset at its auto-preamp at DSD64/128/256, both families and both modulator orders, with no overload. A 0 dBFS tone at the EQ's peak frequency is included.
 
 ## 8. Cost
+
+This is the minimum-phase cost; linear phase is in §11.6.
 
 A section costs about **5.0 ns per sample** on the reference machine (x86-64, `docs/benchmarks`), the same whether it runs alone or as half of a crossfade.
 - A full chain of 64 sections therefore costs about 0.32 µs per sample at the running rate, and twice that during a fade.
@@ -281,3 +286,79 @@ The fit is the same definition in `tools/design/design_graphic.py` and in `audig
   | alternating ±12 | 4.2 / 1.2 | 3.6 / 1.0 | 4.1 / 1.3 | 7.8 / 2.1 | 6.4 / 2.0 | 8.2 / 2.9 | 8.8 / 2.8 | 12.5 / 3.4 | 13.9 / 4.3 | 13.0 / 5.1 |
 
   A single slider stays about 2 dB off at best: its target is a triangle over log-frequency, which no sum of bells follows. `6_spotify`'s figures are against a target that has little meaning across its 2.4–15 kHz gap. The largest section gain of a test setting is 14.7–20 dB.
+
+## 11. Linear phase (`[eq] phase = "linear"`)
+
+The same presets, slots and chains as in minimum phase, realised as one symmetric FIR per channel instead of IIR sections. Level responses match to the accuracy in §11.2; the phase is linear, so every frequency is delayed by the same time.
+
+### 11.1 Design
+
+- **Target.** The product of the filters' analog prototype magnitudes (§3), the same target the IIR is measured against (§4). For a graphical preset (§10) the sections used are its compensated ones (§10.2), so the two modes differ only in phase.
+- **FIR.** A Type I (odd length, symmetric) FIR of $N = 16384\,k - 1$ taps, with $k = 1, 2, 4, 8$ by rate tier (44.1/48, 88.2/96, 176.4/192 and 352.8/384 kHz running rates). The resolution in Hz and the delay in seconds are the same at every rate of a clock family.
+- **Rendering.** Frequency sampling of the target on a grid of $\text{next\_pow2}(8N)$ points from DC to Nyquist, a zero-phase inverse FFT, and a Kaiser window with $\beta = 3$.
+- **No corner clamp.** The prototype is sampled exactly up to Nyquist, so a corner above $0.45\,f_s$ is not moved (§4).
+
+### 11.2 Accuracy and warnings
+
+The contract is the worst $\lvert$error$\rvert$ against the analog prototype over 20 Hz to 20 kHz, with target levels below −60 dB excluded. It depends on the filter's bandwidth $f_c/Q$, which a band narrower than the window's main lobe cannot resolve:
+
+| Filter | Bound, 44.1 kHz family | Bound, 48 kHz family |
+|---|---:|---:|
+| $f_c/Q \ge 40$ Hz | 0.1 dB | 0.1 dB |
+| $20 \le f_c/Q < 40$ Hz | 0.3 dB | 0.35 dB |
+| `high-pass` / `low-pass` with $f_c/Q \ge 20$ Hz | 0.3 dB | 0.35 dB |
+
+The 48 kHz family resolves about 9 % coarser. For a high-pass or low-pass the residual error sits at the window's ripple floor in a deep stopband, for example a 20 Hz low-pass at $Q$ 0.1. Measured worst cases over the full matrix (every type, $f_c$, $Q$ and gain of §4):
+
+| Class | 44.1 kHz family | 48 kHz family |
+|---|---:|---:|
+| $f_c/Q \ge 40$ Hz | 0.080 dB | 0.095 dB |
+| $f_c/Q$ 20 to 40 Hz | 0.276 dB | 0.324 dB |
+| high-pass / low-pass | 0.254 dB | 0.299 dB |
+
+[measurements/equalizer_linear.md](../measurements/equalizer_linear.md) reruns the check on a smaller matrix, adds the filters without a bound, and verifies the symmetry and the preamp.
+
+Filters outside the contract get a warning by key path (`eq.presets.NAME.filters[i]`; for a graphical preset `eq.presets.NAME.graphical`):
+
+- **`fc/Q < 20 Hz`:** realised with an error that grows as the band narrows: up to about 1.0 dB for 10 to 20 Hz, and up to 2.7 dB below 10 Hz (a lower bound there, as the filter is essentially unresolved).
+- **`all-pass`:** has no effect, because its magnitude is exactly 1.
+- **Notch depth is limited:** the null is realised only as deep as the window allows, for example −53 dB at $Q$ 1 and −41 dB at $Q$ 4 (1 kHz, 44.1 kHz).
+
+Validation (`config check`) warns for every preset in the file, selected or not, because any can be selected live. `config explain` warns only for the presets that run.
+
+### 11.3 Preamp
+
+The auto-preamp (§5) is taken from the **guarded realised-FIR peak**, the largest magnitude of the rendered FIR over every channel (max over channels), with a guard so the realised peak does not exceed 0 dB. A chain that boosts still plays quieter by its peak; a cut-only chain gets close to 0 dB.
+
+The web configurator previews a linear-phase preamp at 48 kHz, the base rate of the highest rate's family, instead of 384 kHz: the FIR resolves the same bandwidth in Hz across a family, so the value is essentially the same, at a fraction of the compile time.
+
+### 11.4 Latency
+
+The stage delays by $D = (N-1)/2 + B$ EQ-site samples, with $B$ the convolution block size at the running rate (512 to 4096 samples). That is about **197 ms** in the 44.1 kHz family and about **181 ms** in the 48 kHz family, at every rate of the family.
+
+- The delay is present whether or not a preset is selected, so selecting, changing or removing a preset never changes the latency. With no chain ("No EQ") the stage is a pure delay of $D$ samples.
+- Changing `phase` rebuilds the pipeline.
+- `status` and `config explain` report it as `eq_ms` ([Telemetry.md](../Telemetry.md)).
+
+### 11.5 Live changes
+
+- **Crossfade.** 20 ms, mixed linearly in amplitude as in §6, between the old and the new filter (or the delay).
+- **Exact from the first sample.** The incoming filter has the full input history, so its output is exact from its first sample, unlike the IIR's zero-state ring-up (§6).
+- **Placement by output sample index.** The fade weight is applied by the index of the stage's *output* sample, and output sample $p$ carries the input of EQ-site sample $p - D$. An embedder that wants a switch on a content boundary at EQ-site sample $n$ therefore sets the fade start to $n + D$; `ChannelWorkerPool::eq_stage_delay()` returns $D$ (0 in minimum phase).
+- **Daemon policy.** The queueing rules of §6 apply. The daemon starts a linear fade $2B$ samples (about 23 ms at every tier) after the next tile, so that the incoming filter is prepared without a burst. A change thus reaches the ear about $D + 2B$ after it is applied.
+- **Cost of a short lead.** An embedder that schedules a fade start less than one block ahead pays a one-time extra cost in that call.
+
+### 11.6 Cost
+
+On the reference machine (`docs/benchmarks`), one channel on one pinned core, the p99.9 tile time of the whole pipeline (input stage, EQ, cascade and, for DSD, the modulator) as a share of the tile deadline. The pipelines are PCM 96 and 192 kHz to PCM 384 kHz, DSD128 to DSD256 (EQ at 352.8 kHz) and PCM 384 to PCM 384 kHz, so rows differ in more than the EQ. The minimum-phase load is a 32-section chain.
+
+| EQ rate | Static, minimum → linear | Steady fade, minimum → linear | Preset change, linear |
+|---|---|---|---|
+| 96 kHz | 4.5 % → 1.1 % | 9.0 % → 1.9 % | 1.9 % |
+| 192 kHz | 9.4 % → 2.5 % | 17.7 % → 4.9 % | 3.9 % |
+| 352.8 kHz | 30.9 % → 24.7 % | 45.3 % → 33.6 % | 33.2 % |
+| 384 kHz | 18 % → 9 % | 33.8 % → 12.3 % | 12.3 % |
+
+In linear mode, "no preset" costs up to about 3 % at 384 kHz: the delay and the input transforms always run.
+
+Compiling is off the real-time path. In a release build, a chain of 10 filters on two distinct channels takes 38 ms (44.1 kHz), 70 ms (88.2 kHz), 140 ms (176.4 kHz), 324 ms (352.8 kHz) and 288 ms (384 kHz). An apply compiles once.
