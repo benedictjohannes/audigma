@@ -1,0 +1,122 @@
+name: CI
+
+# `workflow_call` lets `release.yml` run this same workflow as a gate before publishing.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Build dependencies of the ALSA and PipeWire backends (bindgen needs libclang). The runner has
+  # no sound card, PipeWire daemon or session bus; the tests are written for that (Releasing notes).
+  APT_PACKAGES: >-
+    build-essential pkg-config clang libclang-dev libpipewire-0.3-dev libasound2-dev ffmpeg
+
+jobs:
+  rust:
+    name: fmt, clippy, test (stable)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # Bun lets `tests/schema_drift.rs` run its TypeScript half instead of skipping it.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: crates/audigma-configurator/web/package.json
+      - name: Install web dependencies
+        run: bun install --frozen-lockfile
+        working-directory: crates/audigma-configurator/web
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace --no-fail-fast
+        env:
+          AUDIGMA_REQUIRE_BUN: "1"
+
+  msrv:
+    name: build (MSRV 1.95)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets --locked
+
+  web:
+    name: web (typecheck, lint, test)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: crates/audigma-configurator/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: crates/audigma-configurator/web/package.json
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run lint
+      - run: bun test
+
+  python:
+    name: tools (ruff)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uvx ruff@0.17.4 check tools
+      - run: uvx ruff@0.17.4 format --check tools
+
+  release-binary:
+    name: release binary (glibc baseline)
+    runs-on: ubuntu-24.04
+    env:
+      # Highest glibc symbol version the binary may need: Ubuntu 24.04 ships 2.39.
+      MAX_GLIBC: "2.39"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p audigma
+      - name: Check dynamic libraries and glibc symbol versions
+        run: |
+          ldd target/release/audigma
+          newest="$(objdump -T target/release/audigma | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n1)"
+          echo "newest glibc symbol: $newest (limit $MAX_GLIBC)"
+          [ "$(printf '%s\n%s\n' "$newest" "$MAX_GLIBC" | sort -V | tail -n1)" = "$MAX_GLIBC" ]
+
+  package:
+    name: package every crate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: crates/audigma-configurator/web/package.json
+      # Builds the web UI, generates the README, then `cargo package` verifies each tarball.
+      - run: scripts/prepare-publish.sh package
