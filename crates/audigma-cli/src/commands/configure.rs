@@ -49,8 +49,9 @@ pub struct WebArgs {
     #[arg(long)]
     pub no_open: bool,
 
-    /// Print one JSON object `{url, addr, pid, instance}` on stdout and nothing else (for a
-    /// program that opens the page itself; implies --no-open, text goes to stderr)
+    /// Machine mode, for a program that opens the page itself (implies --no-open): print no
+    /// text, and write JSON lines on stdout: `{"event":"ready","url","addr","pid","instance"}`
+    /// once the page is served, then `{"event":"ended","reason","path"}` when it ends
     #[arg(long)]
     pub json: bool,
 
@@ -210,16 +211,19 @@ fn run_web(path: PathBuf, args: &WebArgs) -> Result<(), CliError> {
         );
     }
     let url = server.url();
-    // With --json stdout carries only the JSON line; the human text goes to stderr.
+    // With --json stdout is a stream of JSON lines for the program that spawned this process
+    // (`ready`, then `ended`) and no human text is printed: the access token in the URL must
+    // never reach a log.
     macro_rules! say {
         ($($arg:tt)*) => {
-            if args.json { eprintln!($($arg)*) } else { println!($($arg)*) }
+            if !args.json { println!($($arg)*) }
         };
     }
     if args.json {
         println!(
             "{}",
             serde_json::json!({
+                "event": "ready",
                 "url": url,
                 "addr": server.addr.to_string(),
                 "pid": std::process::id(),
@@ -239,7 +243,7 @@ fn run_web(path: PathBuf, args: &WebArgs) -> Result<(), CliError> {
     } else {
         ""
     };
-    match server.wait() {
+    let (reason, saved_path) = match server.wait() {
         EndReason::Saved(done) => {
             if done.unchanged {
                 say!("{} is already up to date.", done.path);
@@ -250,19 +254,39 @@ fn run_web(path: PathBuf, args: &WebArgs) -> Result<(), CliError> {
                 say!("Backup: {b}");
             }
             say!("Next:\n  {}\n  {}", done.next[0], done.next[1]);
+            ("saved", Some(done.path.to_string()))
         }
         EndReason::AppliedAndSaved(done) => {
             say!("Applied, and saved to {}.", done.path.display());
             if let Some(b) = &done.backup {
                 say!("Backup: {}", b.display());
             }
+            ("applied_and_saved", Some(done.path.display().to_string()))
         }
-        EndReason::Quit if live => say!("Quit.{kept}"),
-        EndReason::Quit => say!("Quit without saving."),
-        EndReason::Idle => say!(
-            "Stopped after {idle_minutes} minutes without activity. Nothing was written.{kept}"
-        ),
-        EndReason::DaemonGone => say!("The daemon stopped answering, so the configurator closed."),
+        EndReason::Quit if live => {
+            say!("Quit.{kept}");
+            ("quit", None)
+        }
+        EndReason::Quit => {
+            say!("Quit without saving.");
+            ("quit", None)
+        }
+        EndReason::Idle => {
+            say!(
+                "Stopped after {idle_minutes} minutes without activity. Nothing was written.{kept}"
+            );
+            ("idle", None)
+        }
+        EndReason::DaemonGone => {
+            say!("The daemon stopped answering, so the configurator closed.");
+            ("daemon_gone", None)
+        }
+    };
+    if args.json {
+        println!(
+            "{}",
+            serde_json::json!({ "event": "ended", "reason": reason, "path": saved_path })
+        );
     }
     Ok(())
 }

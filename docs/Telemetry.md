@@ -45,5 +45,7 @@ The feed loop and DSP workers are timed continuously. *Worker execution* is the 
 - **`session_restart`** and **`pipeline_rebuilt`:** an applied change restarted the pipeline session (output released and reacquired) or rebuilt the pipeline in place at the current rate (output reopened only if its format changed).
 - **`input_sink_kept`:** a session restart kept the registered PipeWire input sink ([PipeWire.md](backends/PipeWire.md) §1).
 - **`tray_action_failed`:** a tray menu action failed, with `action` (`Pause`, `Resume`, `Configure`, `SaveConfig`, `OverwriteConfig`, `ReloadConfig`, ...) and `error`; for example a save refused because the config file changed on disk, or the web editor failing to start.
+- **`configurator_started` / `configurator_ended`:** the tray's web editor (Design.md §7) started or ended. `started` carries `instance`, `addr` and `pid`; `ended` carries `instance`, `reason` (`saved`, `applied_and_saved`, `quit`, `idle`, `daemon_gone`, or `unknown` when the editor died without reporting), `path` (the file written, empty otherwise) and the exit `status`. The editor's access token and URL are never logged.
+- **`configurator_stderr`:** a WARN with one `line` the editor wrote to its stderr (a startup failure or a panic), re-emitted in the daemon's log format.
 
 This is not yet a complete catalog: other events exist in the code (daemon lifecycle, device, volume, rate switch, tray) without documented fields.

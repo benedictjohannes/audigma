@@ -65,36 +65,88 @@ impl Configurator {
     }
 
     /// Runs one editor from spawn to exit.
+    ///
+    /// The child's stdout is a stream of JSON lines (`ready`, then `ended`) and its stderr
+    /// carries only failures (a startup error, a panic). Both are read here and re-emitted as
+    /// events in the daemon's own log format; nothing is passed through, so the access token in
+    /// the `ready` line never reaches the log.
     fn run(&self) -> Result<(), String> {
         let mut child = Command::new("/proc/self/exe")
             .args(["configure", "web", "--live", "--json", "-i", &self.instance])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            // The editor's own messages (why it could not start, why it ended) go to the
-            // daemon's stderr.
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("cannot start the configurator: {e}"))?;
         let stdout = child.stdout.take().ok_or("no configurator output")?;
-        let mut line = String::new();
-        let read = BufReader::new(stdout).read_line(&mut line);
-        let url = read
-            .ok()
-            .and_then(|_| serde_json::from_str::<serde_json::Value>(&line).ok())
-            .and_then(|v| v.get("url")?.as_str().map(str::to_string));
-        let Some(url) = url else {
-            let status = child.wait().map_err(|e| e.to_string())?;
+        let stderr = child.stderr.take().ok_or("no configurator output")?;
+        // Drained on its own thread: a full pipe would block the editor.
+        let stderr_thread = std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                tracing::warn!(
+                    target: "audigma::daemon",
+                    event = "configurator_stderr",
+                    line = %line,
+                    "the web configurator reported a problem"
+                );
+            }
+        });
+
+        let mut ended: Option<serde_json::Value> = None;
+        let mut ready = false;
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            match msg.get("event").and_then(|e| e.as_str()) {
+                Some("ready") if !ready => {
+                    let Some(url) = msg.get("url").and_then(|u| u.as_str()) else {
+                        continue;
+                    };
+                    ready = true;
+                    *self.slot() = Slot::Running {
+                        pid: child.id(),
+                        url: url.to_string(),
+                    };
+                    // The URL carries the access token: it is not logged.
+                    tracing::info!(
+                        target: "audigma::daemon",
+                        event = "configurator_started",
+                        instance = %self.instance,
+                        addr = msg.get("addr").and_then(|a| a.as_str()).unwrap_or(""),
+                        pid = child.id(),
+                        "web configurator started"
+                    );
+                    open_browser(url);
+                }
+                Some("ended") => ended = Some(msg),
+                _ => {}
+            }
+        }
+        // Reaps the child; it ends on quit, on save, or when the daemon stops answering.
+        let status = child.wait().map_err(|e| e.to_string());
+        let _ = stderr_thread.join();
+        let status = status?;
+        if !ready {
             return Err(format!(
                 "the configurator exited before it was ready ({status})"
             ));
+        }
+        let field = |name: &str| {
+            ended
+                .as_ref()
+                .and_then(|m| m.get(name)?.as_str().map(str::to_string))
         };
-        *self.slot() = Slot::Running {
-            pid: child.id(),
-            url: url.clone(),
-        };
-        open_browser(&url);
-        // Reaps the child; it ends on quit, on save, or when the daemon stops answering.
-        child.wait().map(|_| ()).map_err(|e| e.to_string())
+        tracing::info!(
+            target: "audigma::daemon",
+            event = "configurator_ended",
+            instance = %self.instance,
+            reason = field("reason").as_deref().unwrap_or("unknown"),
+            path = field("path").as_deref().unwrap_or(""),
+            status = %status,
+            "web configurator ended"
+        );
+        Ok(())
     }
 
     /// Ends the editor with the tray (the daemon is exiting; what was applied is not lost, the
