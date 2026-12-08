@@ -21,7 +21,7 @@ use crate::eq_resolver::{EqResolver, EqSlot};
 use crate::gain_slew::GainSlew;
 use crate::hooks::HookControls;
 use crate::late::{HeadroomSource, LateCounterSource, LateCounters, LateTileMonitor};
-use crate::latency::PipelineLatency;
+use crate::latency::{LatencyReport, PipelineLatency};
 use crate::lifecycle::{
     BlockAction, FrameGain, IdleCarrierFormat, LifecycleController, LifecycleState,
 };
@@ -417,6 +417,10 @@ pub struct DaemonTelemetry {
     /// Where the running pipeline delays the signal; `None` while no stream runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency: Option<LatencyTelemetry>,
+    /// The end-to-end delay the input publishes to its sources (the PipeWire sink's playback
+    /// latency); `None` while no stream runs or the input publishes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_latency: Option<ReportedLatencyTelemetry>,
     /// Revision of the desired settings; bumped by every change, whatever its source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
@@ -858,6 +862,33 @@ impl LatencyTelemetry {
     }
 }
 
+/// `status` view of the [`LatencyReport`] the input publishes to its sources
+/// ([`DaemonTelemetry::reported_latency`]), in milliseconds. Each part is the midpoint of its
+/// range, the value a PipeWire client adds.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReportedLatencyTelemetry {
+    pub input_buffer_ms: f64,
+    pub dsp_ms: f64,
+    pub output_buffer_ms: f64,
+    pub device_ms: f64,
+    /// The playback latency the sources see: the sum of the parts.
+    pub total_ms: f64,
+}
+
+impl ReportedLatencyTelemetry {
+    /// The milliseconds of `report`.
+    pub fn of(report: &LatencyReport) -> Self {
+        let ms = |ns: u64| ns as f64 / 1e6;
+        Self {
+            input_buffer_ms: ms(report.input.buffer.mid()),
+            dsp_ms: ms(report.dsp_ns),
+            output_buffer_ms: ms(report.output.buffer.mid()),
+            device_ms: ms(report.output.device.mid()),
+            total_ms: ms(report.playback().mid()),
+        }
+    }
+}
+
 /// The filter a streaming run uses (from its `CompiledConvolution`).
 #[derive(Debug, Clone, Copy)]
 struct StreamConvolution {
@@ -867,15 +898,18 @@ struct StreamConvolution {
     peak_gain_db: f64,
 }
 
-/// What a streaming run publishes once at its start for `status`.
+/// What a streaming run publishes for `status`: at its start, and the latency report whenever it
+/// changes.
 #[derive(Debug, Clone)]
 struct StreamInfo {
     convolution: Option<StreamConvolution>,
     latency: PipelineLatency,
+    /// The end-to-end delay published to the input's sources; `None` while the input reports none.
+    reported: Option<LatencyReport>,
 }
 
-/// The run's [`StreamInfo`]. Written by the streaming loop at run start and end only, never per
-/// tile; read by `get_telemetry`.
+/// The run's [`StreamInfo`]. Written by the streaming loop at run start, when the latency report
+/// changes and at run end, never per tile; read by `get_telemetry`.
 #[derive(Default)]
 struct StreamChannel {
     info: Mutex<Option<StreamInfo>>,
@@ -888,6 +922,12 @@ impl<'a> StreamRun<'a> {
     fn start(channel: &'a StreamChannel, info: StreamInfo) -> Self {
         *lock_unpoisoned(&channel.info) = Some(info);
         Self(channel)
+    }
+
+    fn set_reported(&self, report: LatencyReport) {
+        if let Some(info) = lock_unpoisoned(&self.0.info).as_mut() {
+            info.reported = Some(report);
+        }
     }
 }
 
@@ -1517,6 +1557,10 @@ impl DaemonControlHandle {
                 stream.as_ref().and_then(|s| s.convolution),
             ),
             latency: stream.as_ref().map(|s| LatencyTelemetry::of(&s.latency)),
+            reported_latency: stream
+                .as_ref()
+                .and_then(|s| s.reported.as_ref())
+                .map(ReportedLatencyTelemetry::of),
             revision: config_status.as_ref().map(|s| s.revision),
             config_state: config_status.as_ref().map(|s| s.state),
             pending_restart: config_status.map(|s| s.pending_restart).unwrap_or_default(),
@@ -2087,8 +2131,9 @@ impl LivePipeline {
         let _loudness_run = LoudnessRun(&control.loudness);
         // The crossfeed status describes this run only: `_crossfeed_run` clears it on every exit.
         let _crossfeed_run = CrossfeedRun(&control.crossfeed);
-        // The convolution and latency status describe this run only: `_stream_run` clears them.
-        let _stream_run = StreamRun::start(
+        let pipeline_latency = processor.latency(raw_dsd_input.is_some())?;
+        // The convolution and latency status describe this run only: `stream_run` clears them.
+        let stream_run = StreamRun::start(
             &control.stream,
             StreamInfo {
                 convolution: self
@@ -2104,9 +2149,33 @@ impl LivePipeline {
                         preamp_db: c.preamp_db,
                         peak_gain_db: c.peak_gain_db,
                     }),
-                latency: processor.latency(raw_dsd_input.is_some())?,
+                latency: pipeline_latency,
+                reported: None,
             },
         );
+        let dsp_latency_ns = (pipeline_latency.total.seconds * 1e9).round() as u64;
+        let mut reported_latency: Option<LatencyReport> = None;
+        // Publishes the end-to-end delay to the input's sources and the output's graph
+        // (`docs/backends/PipeWire.md §5`) when it differs from what this run last published.
+        // Its parts are nominal sizes, so it changes only when a device's own latency does.
+        macro_rules! publish_latency {
+            () => {
+                if let Some(input_latency) = input.latency() {
+                    let report = LatencyReport {
+                        input: input_latency,
+                        dsp_ns: dsp_latency_ns,
+                        output: output.latency().unwrap_or_default(),
+                    };
+                    if reported_latency != Some(report) {
+                        input.publish_latency(&report);
+                        output.publish_latency(&report);
+                        stream_run.set_reported(report);
+                        reported_latency = Some(report);
+                    }
+                }
+            };
+        }
+        publish_latency!();
 
         // The EQ site is live from here to every exit of this run; `eq_run` hands the return queue's
         // producer back and clears the site on drop.
@@ -2295,6 +2364,7 @@ impl LivePipeline {
                         start_time.elapsed().as_secs(),
                     );
                     control.set_output_graph_rate(output.graph_rate_hz());
+                    publish_latency!();
                 }
             };
         }
@@ -2686,7 +2756,7 @@ impl LivePipeline {
 
         // Clean planned stop
         sync_telemetry!(true);
-        let _ = (reported_state, last_telemetry_time);
+        let _ = (reported_state, last_telemetry_time, reported_latency);
         lifecycle.request_stop();
         control.set_state(DaemonState::DrainingMuting);
 

@@ -51,7 +51,9 @@ pub use late::{
     HeadroomSource, HeadroomWindow, LateCounterSource, LateCounters, LateEpisodeAggregator,
     LateRecord, LateTileMonitor, LateTileTelemetry,
 };
-pub use latency::{PipelineLatency, StageDelay};
+pub use latency::{
+    InputLatency, LatencyReport, NsRange, OutputLatency, PipelineLatency, StageDelay,
+};
 pub use lifecycle::{
     BlockAction, FrameGain, IdleCarrierFormat, LifecycleController, LifecycleState,
 };
@@ -59,7 +61,7 @@ pub use live_pipeline::{
     ConfigState, ConfigStatus, ConvolutionSelection, ConvolutionTelemetry, CrossfeedStatus,
     CrossfeedTelemetry, DaemonControlHandle, DaemonOutputFormat, DaemonState, DaemonTelemetry,
     DaemonVolumeMode, DspSession, EqSelection, EqStatus, LatencyTelemetry, LivePipeline,
-    LoudnessStatus, PauseReason, StreamExitReason,
+    LoudnessStatus, PauseReason, ReportedLatencyTelemetry, StreamExitReason,
 };
 pub use loudness_slew::{
     LoudnessBank, LoudnessControls, LoudnessSettings, LoudnessSlew, LoudnessTarget,

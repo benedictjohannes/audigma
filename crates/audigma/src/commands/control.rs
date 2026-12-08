@@ -210,6 +210,9 @@ fn print_telemetry(telem: &audigma_engine::DaemonTelemetry) {
     if let Some(latency) = &telem.latency {
         println!("  Latency:             {}", latency_line(latency));
     }
+    if let Some(reported) = &telem.reported_latency {
+        println!("  Reported Latency:    {}", reported_latency_line(reported));
+    }
     println!(
         "  Frames In / Out:     {} / {}",
         telem.total_input_frames, telem.total_output_frames
@@ -324,6 +327,14 @@ fn latency_line(l: &audigma_engine::LatencyTelemetry) -> String {
     format!(
         "{:.1} ms (input {:.1}, eq {:.1}, convolution {:.1}, cascade {:.1})",
         l.total_ms, l.input_ms, l.eq_ms, l.convolution_ms, l.cascade_ms
+    )
+}
+
+/// The `status` line of the latency the input reports to its sources: the total and its parts.
+fn reported_latency_line(l: &audigma_engine::ReportedLatencyTelemetry) -> String {
+    format!(
+        "{:.1} ms (input buffer {:.1}, dsp {:.1}, output buffer {:.1}, device {:.1})",
+        l.total_ms, l.input_buffer_ms, l.dsp_ms, l.output_buffer_ms, l.device_ms
     )
 }
 

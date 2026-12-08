@@ -31,6 +31,9 @@ use thiserror::Error;
 mod capture_pull;
 use capture_pull::{PullClock, PullDemand, TriggerDone, advance_driver_clock};
 
+mod latency;
+use latency::{LatencySlot, Publication};
+
 /// Node property that marks audigma's own virtual sinks, so probes can skip them.
 pub(crate) const AUDIGMA_NODE_PROP: &str = "audigma.sink";
 
@@ -666,6 +669,16 @@ pub struct PipeWireVirtualSink {
     rt_consumer: Option<audigma_log::RtLogConsumer>,
     dropped_rt_events: Arc<AtomicU64>,
     decimation_recorder: Arc<audigma_log::DecimationErrorRecorder>,
+    /// The cushion the PipeWire thread keeps queued, in nanoseconds.
+    cushion_ns: u64,
+    /// Negotiated capture rate in units per second (PCM frames or DSD bytes per channel); zero
+    /// until a format is negotiated.
+    capture_rate: Arc<AtomicU32>,
+    /// Units one capture cycle pulls (the requested quantum at the negotiated rate).
+    capture_units: Arc<AtomicU64>,
+    /// Latency published to the sink's sources and received from them
+    /// (`docs/backends/PipeWire.md §5`).
+    latency: Arc<LatencySlot>,
 }
 
 /// Applies the thread's placement (housekeeping affinity + RT). Never fatal: a failure
@@ -841,6 +854,14 @@ impl PipeWireVirtualSink {
 
         let channel_positions_clone = channel_positions.clone();
         let allowed_rates_clone = allowed_rates.clone();
+        // Capture graph rate (units per second) and cycle size (units), shared with `latency()`.
+        let capture_rate = Arc::new(AtomicU32::new(0));
+        let capture_units = Arc::new(AtomicU64::new(0));
+        let capture_rate_worker = capture_rate.clone();
+        let capture_units_worker = capture_units.clone();
+        let latency = Arc::new(LatencySlot::default());
+        let latency_cb = latency.clone();
+        let latency_worker = latency.clone();
 
         let worker = std::thread::Builder::new()
             .name("audigma-pw-in".to_string())
@@ -899,11 +920,11 @@ impl PipeWireVirtualSink {
                 let _trigger_done = TriggerDone::new(&stream, pull_pending.clone());
                 // Negotiated capture rate in units per second (PCM frames or
                 // DSD bytes per channel); zero until a format is negotiated.
-                let capture_rate = Arc::new(AtomicU32::new(0));
-                let capture_rate_format = capture_rate.clone();
-                let capture_units = Arc::new(AtomicU64::new(0));
-                let capture_units_cb = capture_units.clone();
-                let capture_units_format = capture_units.clone();
+                let capture_rate_format = capture_rate_worker.clone();
+                let capture_units_cb = capture_units_worker.clone();
+                let capture_units_format = capture_units_worker.clone();
+                let capture_rate = capture_rate_worker;
+                let capture_units = capture_units_worker;
                 let position = Arc::new(AtomicPtr::<libspa::sys::spa_io_position>::new(
                     std::ptr::null_mut(),
                 ));
@@ -931,6 +952,8 @@ impl PipeWireVirtualSink {
                         let Some(param) = param else {
                             if id == libspa::param::ParamType::Format.as_raw() {
                                 capture_rate_format.store(0, Ordering::Release);
+                            } else if id == libspa::param::ParamType::Latency.as_raw() {
+                                latency_cb.receive(None, Direction::Output);
                             }
                             return;
                         };
@@ -1062,6 +1085,8 @@ impl PipeWireVirtualSink {
                                     );
                                 }
                             }
+                        } else if id == libspa::param::ParamType::Latency.as_raw() {
+                            latency_cb.receive(Some(param), Direction::Output);
                         } else if id == libspa::param::ParamType::Props.as_raw() {
                             let bytes = param.as_bytes();
                             if let Some(vol_update) = parse_props_pod(bytes) {
@@ -1405,6 +1430,7 @@ impl PipeWireVirtualSink {
                         std::time::Duration::from_millis(1),
                     ));
                     apply_outgoing_volume(&stream, channels as usize, &outgoing_vol_worker);
+                    latency_worker.apply(&stream, Direction::Input);
                     let now = std::time::Instant::now();
                     if pull_pending.load(Ordering::Acquire) {
                         if pull_started.is_some_and(|t| now.duration_since(t) >= PULL_TIMEOUT) {
@@ -1495,6 +1521,10 @@ impl PipeWireVirtualSink {
             dsd_residue: Vec::new(),
             prerolled: false,
             preroll_secs: cushion_secs,
+            cushion_ns,
+            capture_rate,
+            capture_units,
+            latency,
             rt_consumer: Some(rt_consumer),
             dropped_rt_events,
             decimation_recorder,
@@ -2011,6 +2041,37 @@ impl AudioInput for PipeWireVirtualSink {
     fn decimation_recorder(&self) -> Option<Arc<audigma_log::DecimationErrorRecorder>> {
         Some(Arc::clone(&self.decimation_recorder))
     }
+
+    /// The cushion swings between its target and one more capture cycle (the pull that refills
+    /// it lands a whole cycle at once); the sources' capture latency is in the sink's own graph.
+    fn latency(&self) -> Option<audigma_engine::InputLatency> {
+        let rate = self.capture_rate.load(Ordering::Acquire);
+        let units = u32::try_from(self.capture_units.load(Ordering::Acquire)).unwrap_or(u32::MAX);
+        let cycle_ns = if rate == 0 {
+            0
+        } else {
+            u64::from(units) * 1_000_000_000 / u64::from(rate)
+        };
+        Some(audigma_engine::InputLatency {
+            buffer: audigma_engine::NsRange {
+                min: self.cushion_ns,
+                max: self.cushion_ns + cycle_ns,
+            },
+            upstream: self
+                .latency
+                .received()
+                .map(|l| l.to_ns(units, rate))
+                .unwrap_or_default(),
+        })
+    }
+
+    /// The playback latency as the sink port's `Latency`, the DSP part as `ProcessLatency`.
+    fn publish_latency(&mut self, report: &audigma_engine::LatencyReport) {
+        self.latency.publish(Publication {
+            latency: report.playback(),
+            process_ns: Some(report.dsp_ns),
+        });
+    }
 }
 
 /// PipeWire high-rate PCM output node (`docs/backends/PipeWire.md §3`, `Design.md §3.3`).
@@ -2046,6 +2107,9 @@ pub struct PipeWirePcmOutput {
     channels: u32,
     /// The last graph rate reported by `write`, so a change is logged once.
     reported_graph_rate: u32,
+    /// Latency published to the device's graph and received from it
+    /// (`docs/backends/PipeWire.md §5`).
+    latency: Arc<LatencySlot>,
 }
 
 /// The graph clock rate in Hz from a `pw_time.rate` fraction (`num/denom`, usually `1/rate`);
@@ -2135,6 +2199,9 @@ impl PipeWirePcmOutput {
         let writer_thread_cb = writer_thread.clone();
         let graph_rate = Arc::new(AtomicU32::new(0));
         let graph_rate_cb = graph_rate.clone();
+        let latency = Arc::new(LatencySlot::default());
+        let latency_cb = latency.clone();
+        let latency_worker = latency.clone();
 
         let stream_name_owned = stream_name.to_string();
         let target_node_owned = target_node.map(|s| s.to_string());
@@ -2200,6 +2267,11 @@ impl PipeWirePcmOutput {
                 let mut pending_offset: usize = 0;
                 let _listener = match stream
                     .add_local_listener_with_user_data(())
+                    .param_changed(move |_, _, id, param| {
+                        if id == libspa::param::ParamType::Latency.as_raw() {
+                            latency_cb.receive(param, Direction::Input);
+                        }
+                    })
                     .process(move |stream, _| {
                         if !run_cb.load(Ordering::Relaxed) {
                             return;
@@ -2323,6 +2395,7 @@ impl PipeWirePcmOutput {
                     mainloop.loop_().iterate(pipewire::loop_::Timeout::Finite(
                         std::time::Duration::from_millis(1),
                     ));
+                    latency_worker.apply(&stream, Direction::Output);
                 }
             })
             .map_err(|_e| PipeWireError::Native(pipewire::Error::NoMemory))?;
@@ -2343,6 +2416,7 @@ impl PipeWirePcmOutput {
             rate_hz,
             base_quantum_frames: quantum_frames,
             reported_graph_rate: 0,
+            latency,
         })
     }
 }
@@ -2530,6 +2604,38 @@ impl AudioOutput for PipeWirePcmOutput {
             self.base_quantum_frames,
         )
     }
+
+    /// The queue is nominally full (`write` blocks at its limit); the device's latency is what the
+    /// output stream's peer reports, in the device graph's cycles and samples.
+    fn latency(&self) -> Option<audigma_engine::OutputLatency> {
+        let stride = self.channels as usize * std::mem::size_of::<f32>();
+        let queue_us = queued_us(self.max_queued_bytes, stride, self.rate_hz)?;
+        let device = self.latency.received().map_or_else(Default::default, |l| {
+            let graph_rate = self.graph_rate_hz().unwrap_or(self.rate_hz);
+            // One cycle is the frames a pull takes (the requested quantum until a cycle has run),
+            // in the stream's rate; the graph may run at another (its adapter resamples), so the
+            // cycle is rescaled to the graph's frames.
+            let pull_frames = match self.max_pull_frames.load(Ordering::Relaxed) {
+                0 => quantum_frames_for_rate(self.rate_hz, self.base_quantum_frames),
+                observed => observed,
+            };
+            let pull_frames = u64::from(pull_frames);
+            let cycle_frames = pull_frames * u64::from(graph_rate) / u64::from(self.rate_hz.max(1));
+            l.to_ns(u32::try_from(cycle_frames).unwrap_or(u32::MAX), graph_rate)
+        });
+        Some(audigma_engine::OutputLatency {
+            buffer: audigma_engine::NsRange::fixed(queue_us * 1_000),
+            device,
+        })
+    }
+
+    /// The capture latency as the output port's `Latency`.
+    fn publish_latency(&mut self, report: &audigma_engine::LatencyReport) {
+        self.latency.publish(Publication {
+            latency: report.capture(),
+            process_ns: None,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -2646,6 +2752,10 @@ mod input_clock_tests {
                 rt_consumer: None,
                 dropped_rt_events: Arc::new(AtomicU64::new(0)),
                 decimation_recorder: Arc::new(audigma_log::DecimationErrorRecorder::new()),
+                cushion_ns: 90_000_000,
+                capture_rate: Arc::new(AtomicU32::new(0)),
+                capture_units: Arc::new(AtomicU64::new(0)),
+                latency: Arc::new(LatencySlot::default()),
             },
             producer,
         )

@@ -259,6 +259,18 @@ pub trait AudioInput: Send {
     fn decimation_recorder(&self) -> Option<std::sync::Arc<audigma_log::DecimationErrorRecorder>> {
         None
     }
+
+    /// The delays this input adds and knows of, when it reports latency to its sources (the
+    /// PipeWire sink, `docs/backends/PipeWire.md §5`). `None` for inputs without such sources; the
+    /// pipeline then publishes nothing.
+    fn latency(&self) -> Option<crate::InputLatency> {
+        None
+    }
+
+    /// Publishes the running stream's end-to-end delay to the input's sources (its
+    /// [`LatencyReport::playback`](crate::LatencyReport::playback)). Called at run start and when
+    /// the report changes; never per tile.
+    fn publish_latency(&mut self, _report: &crate::LatencyReport) {}
 }
 
 /// Clock domain of an input's producer (`Design.md §1.5`).
@@ -329,6 +341,17 @@ pub trait AudioOutput: Write + Send {
         None
     }
 
+    /// The delays this output adds past the pipeline, from nominal (configured or negotiated)
+    /// sizes. `None` when the backend cannot tell.
+    fn latency(&self) -> Option<crate::OutputLatency> {
+        None
+    }
+
+    /// Publishes the running stream's capture latency
+    /// ([`LatencyReport::capture`](crate::LatencyReport::capture)) to the output's graph, when it
+    /// runs in one. Called with [`AudioInput::publish_latency`].
+    fn publish_latency(&mut self, _report: &crate::LatencyReport) {}
+
     /// Seeks to an offset in this sink. Fails with `ErrorKind::Unsupported` if not seekable.
     fn seek_sink(&mut self, _pos: SeekFrom) -> std::io::Result<u64> {
         Err(std::io::Error::new(
@@ -363,6 +386,14 @@ impl<T: AudioOutput + ?Sized> AudioOutput for &mut T {
 
     fn dop_format(&self) -> Option<DopContainerFormat> {
         (**self).dop_format()
+    }
+
+    fn latency(&self) -> Option<crate::OutputLatency> {
+        (**self).latency()
+    }
+
+    fn publish_latency(&mut self, report: &crate::LatencyReport) {
+        (**self).publish_latency(report)
     }
 
     fn seek_sink(&mut self, pos: SeekFrom) -> std::io::Result<u64> {

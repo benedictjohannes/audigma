@@ -33,3 +33,16 @@ audigma owns the user volume (Design.md §1.8); the desktop slider and mute of t
 ## 4. Device Wait for a PipeWire Output
 
 With `output.target_node` set, that sink is the output device for `device_wait_ms`, `device_wait_expiry` and `keep_audio_sink_ms` (Design.md §1.7, §4.5). Its arrival and removal are tracked in the PipeWire registry by `node.name`: removal fails a blocked output write at once and the daemon enters `WaitingForDevice`; the sink's reappearance ends the wait. A PipeWire output without `target_node` plays into the default sink and has nothing to wait for. Device reservation does not apply to PipeWire outputs.
+
+## 5. Latency Reporting
+
+The virtual sink tells its sources how long audio takes from the moment they hand it over until it leaves the output, so players can delay the picture to match (A/V sync). Every part is a nominal value: a configured or negotiated size, not the momentary fill of a queue.
+
+- **Sink playback latency:** the sink's input port carries a `Latency` param (direction Input, in nanoseconds). Linked players add it to their stream delay (`pw_time.delay`). The latency is a min..max range, and clients use its midpoint. It is the sum of:
+  - **Input buffer:** the cushion (`[input] buffer_ms`), up to one capture cycle more (`[input] quantum_frames` at the negotiated rate), because the queue swings between the two.
+  - **DSP:** the running pipeline's latency (Design.md §3.4, *Latency*).
+  - **Output buffer:** for ALSA, the negotiated ring buffer, from one period less up to the full buffer. For a PipeWire output, the output queue (`[output] buffer_ms`, at least one quantum plus one tile).
+  - **Device:** for a PipeWire output, the playback latency the target sink reports to the output stream. That value is given in the device graph's quanta and samples, and is converted to time with that graph's quantum and rate. For ALSA it is 0, because ALSA does not report the device's own delay.
+- **Sink `ProcessLatency`:** the DSP part on its own (`ns`), so that `pw-cli enum-params <sink> ProcessLatency` shows it. A value written to it from outside is ignored.
+- **Output stream capture latency:** the output stream's port carries a `Latency` param (direction Output). It is the capture latency the sink's sources report, plus the input buffer, the DSP and the output buffer.
+- **When it is published:** at the start of every streaming run, so it is republished after a rate or format switch, a pipeline rebuild, a convolution preset change and an EQ `phase` change. While a stream runs, it is also republished when a part changes, for example when the target sink reports a new latency. Between runs the last values stay on the nodes. `status` shows what is published as `Reported Latency` ([Telemetry.md](../Telemetry.md)).

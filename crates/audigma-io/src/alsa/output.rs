@@ -665,6 +665,23 @@ impl AudioOutput for AlsaAudioOutput {
             None
         }
     }
+
+    /// The ring buffer as negotiated: a blocking write keeps it full to within a period. ALSA does
+    /// not report the device's own delay past the buffer, so it counts as zero.
+    fn latency(&self) -> Option<audigma_engine::OutputLatency> {
+        let rate = u64::from(self.config.frame_rate_hz);
+        if rate == 0 {
+            return None;
+        }
+        let ns = |frames: u64| frames.saturating_mul(1_000_000_000) / rate;
+        Some(audigma_engine::OutputLatency {
+            buffer: audigma_engine::NsRange {
+                min: ns(self.buffer_frames.saturating_sub(self.period_frames)),
+                max: ns(self.buffer_frames),
+            },
+            device: audigma_engine::NsRange::default(),
+        })
+    }
 }
 
 #[cfg(test)]
