@@ -235,7 +235,8 @@ fn run_web(path: PathBuf, args: &WebArgs) -> Result<(), CliError> {
     say!("Open {url}");
     say!("The page signs you in with the token in that URL. Stop with Ctrl-C.");
     if !args.no_open && !args.json {
-        open_browser(&url);
+        // The URL is printed above; a failed open needs no report here.
+        let _ = open_browser(&url);
     }
     // What was applied to a daemon keeps running when the configurator ends.
     let kept = if live {
@@ -291,21 +292,22 @@ fn run_web(path: PathBuf, args: &WebArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Opens `url` in the default browser when there is a graphical session; failures are ignored
-/// (the URL is printed anyway).
+/// Opens `url` in the default browser. Fails when there is no graphical session or `xdg-open`
+/// cannot start; the child is returned so a caller that cares can see how it exits.
 #[cfg(feature = "web")]
-pub(crate) fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) -> Result<std::process::Child, String> {
     let graphical =
         std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
     if !graphical {
-        return;
+        return Err("no graphical session (DISPLAY and WAYLAND_DISPLAY are unset)".into());
     }
-    let _ = std::process::Command::new("xdg-open")
+    std::process::Command::new("xdg-open")
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
+        .spawn()
+        .map_err(|e| format!("cannot start xdg-open: {e}"))
 }
 
 #[cfg(not(feature = "web"))]

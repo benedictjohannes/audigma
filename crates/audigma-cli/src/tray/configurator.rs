@@ -10,6 +10,32 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::commands::configure::open_browser;
 
+/// Opens `url` in the browser and reports a failure as an event; the URL is already in the
+/// `configurator_started` event.
+fn open_page(url: &str) {
+    let failed = |reason: &str| {
+        tracing::warn!(
+            target: "audigma::daemon",
+            event = "configurator_open_failed",
+            reason = %reason,
+            "the browser could not be opened; use the url of the configurator_started event"
+        );
+    };
+    match open_browser(url) {
+        Err(reason) => failed(&reason),
+        // xdg-open exits when it has handed the page over; a non-zero status is its failure.
+        Ok(mut child) => {
+            std::thread::spawn(move || match child.wait() {
+                Ok(status) if !status.success() => {
+                    failed(&format!("xdg-open exited with {status}"))
+                }
+                Ok(_) => {}
+                Err(e) => failed(&format!("xdg-open: {e}")),
+            });
+        }
+    }
+}
+
 enum Slot {
     Idle,
     /// Spawned; the child has not printed its URL yet.
@@ -44,7 +70,7 @@ impl Configurator {
             let mut slot = self.slot();
             match &*slot {
                 Slot::Running { url, .. } => {
-                    open_browser(url);
+                    open_page(url);
                     return;
                 }
                 Slot::Starting => return,
@@ -68,8 +94,8 @@ impl Configurator {
     ///
     /// The child's stdout is a stream of JSON lines (`ready`, then `ended`) and its stderr
     /// carries only failures (a startup error, a panic). Both are read here and re-emitted as
-    /// events in the daemon's own log format; nothing is passed through, so the access token in
-    /// the `ready` line never reaches the log.
+    /// events in the daemon's own log format; nothing is passed through as raw text, so the
+    /// log stays one JSON object per line.
     fn run(&self) -> Result<(), String> {
         let mut child = Command::new("/proc/self/exe")
             .args(["configure", "web", "--live", "--json", "-i", &self.instance])
@@ -108,16 +134,18 @@ impl Configurator {
                         pid: child.id(),
                         url: url.to_string(),
                     };
-                    // The URL carries the access token: it is not logged.
+                    // The URL carries the access token and is logged on purpose: it is the
+                    // fallback when the browser could not be opened.
                     tracing::info!(
                         target: "audigma::daemon",
                         event = "configurator_started",
                         instance = %self.instance,
+                        url = %url,
                         addr = msg.get("addr").and_then(|a| a.as_str()).unwrap_or(""),
                         pid = child.id(),
                         "web configurator started"
                     );
-                    open_browser(url);
+                    open_page(url);
                 }
                 Some("ended") => ended = Some(msg),
                 _ => {}
