@@ -1,4 +1,4 @@
-//! Integration tests for audigma-cli commands (`Design.md §5.3`, `§7`).
+//! Integration tests for the `audigma` commands (`Design.md §5.3`, `§7`).
 
 use std::fs::File;
 use std::io::Write;

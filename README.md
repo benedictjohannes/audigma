@@ -8,7 +8,7 @@
 Inspired by foobar2000's `foo_dsd_processor`, audigma integrates with PipeWire and ALSA so Linux desktop applications (browsers, music players, streaming apps) and dedicated music players (such as MPD) can output high-rate PCM or 1-bit DSD (Native or DoP) directly to external DACs without manual device switching, rate lockouts, or audio pops.
 
 > [!WARNING]
-> **Active Development Status:** Audigma is in early active development and is not yet published on crates.io. Internal APIs, command-line arguments, and configuration schemas may evolve without backward compatibility guarantees.
+> **Active Development Status:** Audigma is in early active development (`0.0.x` releases on crates.io). Internal APIs, command-line arguments, and configuration schemas may evolve without backward compatibility guarantees.
 
 ---
 
@@ -52,7 +52,16 @@ sudo apt install build-essential pkg-config libclang-dev libasound2-dev libpipew
 
 Other distributions package the same pieces under their own names.
 
-### Compiling
+### Installing from crates.io
+With the prerequisites above in place:
+
+```bash
+cargo install audigma --locked
+```
+
+This installs the `audigma` binary into `~/.cargo/bin`. The published package already contains the built Web UI, so no Bun is needed. `--locked` builds against the dependency versions audigma was released with.
+
+### Compiling from source
 Audigma compiles with Cargo out of the box:
 
 ```bash

@@ -1,25 +1,38 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/audigma-dsp",
-    "crates/audigma-format",
-    "crates/audigma-settings",
+    "crates/audigma",
     "crates/audigma-configurator",
+    "crates/audigma-dsp",
     "crates/audigma-engine",
+    "crates/audigma-format",
     "crates/audigma-io",
-    "crates/audigma-cli",
     "crates/audigma-log",
     "crates/audigma-measurements",
+    "crates/audigma-settings",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/benedictjohannes/audigma"
 rust-version = "1.95"
+keywords = ["audio", "dsd", "dsp", "pipewire", "alsa"]
+categories = ["multimedia::audio"]
 
+# Internal crates. Every one carries `version` so `cargo publish` accepts it; the release bumps
+# `[workspace.package] version` and these entries together (see `AGENTS.md`).
 [workspace.dependencies]
+audigma-configurator = { path = "crates/audigma-configurator", version = "0.0.1" }
+audigma-dsp = { path = "crates/audigma-dsp", version = "0.0.1" }
+audigma-engine = { path = "crates/audigma-engine", version = "0.0.1" }
+audigma-format = { path = "crates/audigma-format", version = "0.0.1" }
+audigma-io = { path = "crates/audigma-io", version = "0.0.1" }
+audigma-log = { path = "crates/audigma-log", version = "0.0.1" }
+audigma-settings = { path = "crates/audigma-settings", version = "0.0.1" }
+
+# Third-party crates.
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 schemars = "1.1"
@@ -49,10 +62,4 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 id3 = "1.17"
 rustfft = "6.4"
 realfft = "3"
-
-
-
-
-
-
 

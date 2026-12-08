@@ -66,7 +66,7 @@ If you touch filter design, resampling math, CRFB modulators, dithering, or bit-
    cargo fmt
    ```
 
-### Track B: Runtime, IO, & Lifecycle (`audigma-engine`, `audigma-io`, `audigma-cli`)
+### Track B: Runtime, IO, & Lifecycle (`audigma-engine`, `audigma-io`, `audigma`)
 If you modify the feed loop, worker pool, device lifecycle, buffering, or rate switching:
 1. **Real Hardware Device Listening Tests Are Required:** Synthetic tests and unit mocks are necessary but not sufficient. Audio pipelines can pass unit tests while introducing audible pops, DAC relay thrashing, or stream relinking glitches on real hardware.
 2. **Local Playback Test Fixtures:** We strongly recommend setting up a personal, local (untracked) playback test folder containing reference tracks across format boundaries:
@@ -83,7 +83,7 @@ If you modify the feed loop, worker pool, device lifecycle, buffering, or rate s
 Audigma is designed around pure, portable core crates with platform-specific IO layers:
 - Portable crates: `audigma-dsp`, `audigma-format`, `audigma-settings`, `audigma-log`, `audigma-engine`, and `audigma-configurator` core.
 - OS-specific crate: `audigma-io` (ALSA, PipeWire, D-Bus device reservation, thread scheduling, the worker pool's futex wake-up).
-- Mostly portable: `audigma-cli` has a Linux-only system tray ([Design.md §2](Design.md)).
+- Mostly portable: `audigma` (the CLI) has a Linux-only system tray ([Design.md §2](Design.md)).
 
 Windows and macOS support are on the [roadmap](docs/Roadmap.md).
 

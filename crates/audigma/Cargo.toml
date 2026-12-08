@@ -1,11 +1,15 @@
 [package]
-name = "audigma-cli"
+name = "audigma"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Audigma command-line interface, foreground runner, and control client"
+keywords.workspace = true
+description = "Linux audio service and CLI: high-precision PCM resampling and real-time PCM-to-DSD conversion over PipeWire and ALSA"
+categories = ["multimedia::audio", "command-line-utilities"]
+# Generated from the repository `README.md` by `scripts/prepare-publish.sh` (git-ignored).
+readme = "README.md"
 
 [[bin]]
 name = "audigma"
@@ -20,13 +24,13 @@ dbus = ["audigma-io/dbus"]
 pipewire = ["audigma-io/pipewire"]
 
 [dependencies]
-audigma-configurator = { path = "../audigma-configurator" }
-audigma-dsp = { path = "../audigma-dsp" }
-audigma-format = { path = "../audigma-format" }
-audigma-settings = { path = "../audigma-settings", features = ["ir-files"] }
-audigma-engine = { path = "../audigma-engine" }
-audigma-io = { path = "../audigma-io" }
-audigma-log = { path = "../audigma-log" }
+audigma-configurator.workspace = true
+audigma-dsp.workspace = true
+audigma-format.workspace = true
+audigma-settings = { workspace = true, features = ["ir-files"] }
+audigma-engine.workspace = true
+audigma-io.workspace = true
+audigma-log.workspace = true
 tracing = { workspace = true }
 libc = { workspace = true }
 clap = { workspace = true }
@@ -43,4 +47,3 @@ ksni = { version = "0.3.7", default-features = false, features = ["async-io", "b
 [dev-dependencies]
 hound = { workspace = true }
 tempfile = { workspace = true }
-

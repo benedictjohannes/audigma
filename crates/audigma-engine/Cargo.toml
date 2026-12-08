@@ -5,13 +5,15 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Pure-Rust audio pipeline planner, offline converter, and abstract I/O traits for audigma"
 
 [dependencies]
-audigma-dsp = { path = "../audigma-dsp" }
-audigma-format = { path = "../audigma-format" }
-audigma-settings = { path = "../audigma-settings" }
-audigma-log = { path = "../audigma-log" }
+audigma-dsp.workspace = true
+audigma-format.workspace = true
+audigma-settings.workspace = true
+audigma-log.workspace = true
 tracing = { workspace = true }
 time = { workspace = true }
 serde = { workspace = true }
@@ -27,4 +29,3 @@ tracing-subscriber = { workspace = true }
 # `examples/worker_benchmark.rs` only: CPU pinning and the futex waiter.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = { workspace = true }
-

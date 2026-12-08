@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Concrete file, stdio, and platform audio I/O backends for audigma"
 
 [features]
@@ -16,11 +18,11 @@ pipewire = ["dep:pipewire", "dep:libspa"]
 schema = ["dep:schemars"]
 
 [dependencies]
-audigma-dsp = { path = "../audigma-dsp" }
-audigma-format = { path = "../audigma-format" }
-audigma-settings = { path = "../audigma-settings" }
-audigma-engine = { path = "../audigma-engine" }
-audigma-log = { path = "../audigma-log" }
+audigma-dsp.workspace = true
+audigma-format.workspace = true
+audigma-settings.workspace = true
+audigma-engine.workspace = true
+audigma-log.workspace = true
 tracing = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
@@ -29,13 +31,9 @@ rtrb = { workspace = true }
 alsa = { workspace = true, optional = true }
 libc = { workspace = true }
 schemars = { workspace = true, optional = true }
-
-
 zbus = { workspace = true, optional = true }
 pipewire = { workspace = true, optional = true, features = ["v0_3_50"] }
 libspa = { workspace = true, optional = true }
-
-
 
 [dev-dependencies]
 hound = { workspace = true }

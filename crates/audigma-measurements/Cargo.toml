@@ -13,9 +13,10 @@ name = "measure_harness"
 path = "src/main.rs"
 
 [dependencies]
-audigma-dsp = { path = "../audigma-dsp" }
-audigma-settings = { path = "../audigma-settings" }
-audigma-engine = { path = "../audigma-engine" }
+audigma-dsp.workspace = true
+audigma-settings.workspace = true
+audigma-engine.workspace = true
 rtrb = { workspace = true }
 # Only the CPU topology / affinity code is used (benchmark pinning), not the live backends.
+# Not `workspace = true`: a member cannot turn off a workspace dependency's default features.
 audigma-io = { path = "../audigma-io", default-features = false }

@@ -1,8 +1,8 @@
 //! Pause/resume handshake over the control socket, with a fake supervisor that mirrors the
 //! `run_run` loop (no devices involved).
 
-use audigma_cli::ipc::{ControlClient, ControlServer, Instance, IpcRequest, IpcResponse};
-use audigma_cli::live_config::DaemonConfig;
+use audigma::ipc::{ControlClient, ControlServer, Instance, IpcRequest, IpcResponse};
+use audigma::live_config::DaemonConfig;
 use audigma_engine::{DaemonControlHandle, DaemonOutputFormat, DaemonState, PauseReason};
 use audigma_settings::Settings;
 use std::path::PathBuf;

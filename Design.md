@@ -74,7 +74,7 @@ This file describes audio behavior, formulas and configuration. Backend-specific
   - `audigma-io` — *OS-specific*. Concrete backends (ALSA, PipeWire, D-Bus device reservation, file, stdio), device probing, CPU topology reading, thread scheduling, and the worker pool's blocking wake-up (Linux futex). On non-Linux platforms topology discovery reports nothing, threads stay unpinned at normal priority, and blocked workers poll instead of sleeping.
   - `audigma-configurator` — *portable core* (draft, guided setup, assists, config writer) with two frontends: a terminal UI and a one-shot localhost web UI.
     - `web/` — the web frontend (TypeScript); its schema types are generated from the Rust types.
-  - `audigma-cli` — the `audigma` binary: subcommands, control socket (platform code isolated in `ipc/platform.rs`), runtime placement wiring, *Linux-only* system tray.
+  - `audigma` — the CLI package and `audigma` binary: subcommands, control socket (platform code isolated in `ipc/platform.rs`), runtime placement wiring, *Linux-only* system tray.
   - `audigma-measurements` — *dev-only, not shipped*. Harness that drives the production DSP types for `tools/measure` and `tools/benchmark`.
 - `tools/`: Python tooling.
   - `design/` — offline filter and NTF coefficient synthesis, table export.

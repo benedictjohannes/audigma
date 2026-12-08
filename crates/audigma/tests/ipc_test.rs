@@ -1,7 +1,7 @@
-use audigma_cli::ipc::{
+use audigma::ipc::{
     ControlClient, ControlServer, Instance, IpcError, IpcRequest, IpcResponse, list_live_instances,
 };
-use audigma_cli::live_config::DaemonConfig;
+use audigma::live_config::DaemonConfig;
 use audigma_engine::{DaemonControlHandle, DaemonOutputFormat};
 use audigma_settings::Settings;
 use std::path::{Path, PathBuf};

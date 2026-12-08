@@ -262,8 +262,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
-name = "audigma-cli"
-version = "0.1.0"
+name = "audigma"
+version = "0.0.1"
 dependencies = [
  "audigma-configurator",
  "audigma-dsp",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-configurator"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "audigma-dsp",
  "audigma-engine",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-dsp"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "realfft",
  "rustfft",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-engine"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "audigma-dsp",
  "audigma-format",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-format"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "audigma-dsp",
  "hound",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-io"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "alsa",
  "audigma-dsp",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-log"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rtrb",
  "serde",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-measurements"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "audigma-dsp",
  "audigma-engine",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-settings"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "audigma-dsp",
  "audigma-format",
@@ -1501,9 +1501,9 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"

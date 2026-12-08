@@ -2,10 +2,10 @@
 //! that mirror `run_run` / `run_session` (no devices involved): sessions end on a session
 //! restart request, a rebuild request is answered like `prepare_current` does.
 
-use audigma_cli::ipc::{
+use audigma::ipc::{
     ControlClient, ControlServer, Instance, IpcRequest, IpcResponse, LoudnessReference,
 };
-use audigma_cli::live_config::{ApplySource, DaemonConfig, build_id};
+use audigma::live_config::{ApplySource, DaemonConfig, build_id};
 use audigma_configurator::live::{ApplyReport, ConfigDocument, ConfigError};
 use audigma_dsp::{EqSlot, VolumeLevel};
 use audigma_engine::{ConfigState, DaemonControlHandle, DaemonOutputFormat, DaemonState};

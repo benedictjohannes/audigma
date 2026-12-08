@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Configurator core for audigma: schema pipeline, assists, draft and config writer"
 
 [features]
@@ -13,11 +15,11 @@ tui = ["dep:ratatui"]
 
 [dependencies]
 ratatui = { workspace = true, optional = true }
-audigma-settings = { path = "../audigma-settings", features = ["meta", "schema", "ir-files"] }
-audigma-dsp = { path = "../audigma-dsp" }
-audigma-engine = { path = "../audigma-engine" }
-audigma-format = { path = "../audigma-format" }
-audigma-io = { path = "../audigma-io", features = ["schema"] }
+audigma-settings = { workspace = true, features = ["meta", "schema", "ir-files"] }
+audigma-dsp.workspace = true
+audigma-engine.workspace = true
+audigma-format.workspace = true
+audigma-io = { workspace = true, features = ["schema"] }
 schemars = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
@@ -34,4 +36,3 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 hound = { workspace = true }
-

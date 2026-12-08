@@ -5,11 +5,13 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Schema v1 TOML configuration parser and config validator for audigma"
 
 [dependencies]
-audigma-dsp = { path = "../audigma-dsp" }
-audigma-format = { path = "../audigma-format" }
+audigma-dsp.workspace = true
+audigma-format.workspace = true
 serde = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }

@@ -3,9 +3,9 @@
 //! changed, rate-set changes, `SetConvolution` and `config check`. A fake supervisor mirrors
 //! `run_run` (no devices); IR files are WAVs written with `hound`.
 
-use audigma_cli::CliError;
-use audigma_cli::ipc::{ControlClient, ControlServer, Instance, IpcRequest, IpcResponse};
-use audigma_cli::live_config::{ApplySource, DaemonConfig};
+use audigma::CliError;
+use audigma::ipc::{ControlClient, ControlServer, Instance, IpcRequest, IpcResponse};
+use audigma::live_config::{ApplySource, DaemonConfig};
 use audigma_configurator::live::{ApplyReport, ConfigError, RebuildReason};
 use audigma_engine::{ConvolutionBank, DaemonControlHandle, DaemonOutputFormat, DaemonState};
 use audigma_settings::{ApplyTier, Settings};
