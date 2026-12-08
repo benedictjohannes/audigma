@@ -33,13 +33,16 @@ pub struct AlsaHardwareMixer {
     #[cfg(feature = "alsa")]
     mixer: Mixer,
     element_name: String,
+    #[cfg(feature = "alsa")]
     element_index: u32,
     has_volume: bool,
     has_switch: bool,
     has_db: bool,
     min_mb: i64,
     max_mb: i64,
+    #[cfg(feature = "alsa")]
     min_vol: i64,
+    #[cfg(feature = "alsa")]
     max_vol: i64,
     #[cfg(feature = "alsa")]
     active_channel: SelemChannelId,
