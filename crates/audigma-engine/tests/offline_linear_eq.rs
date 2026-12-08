@@ -27,7 +27,7 @@ fn convert(
     let target = settings.target.as_mut().unwrap();
     target.pcm_rate_hz = Some(out_rate);
     // The default offline target is the 48 kHz family, which overrides `pcm_rate_hz`.
-    target.rate_family = if out_rate.get() % 441 == 0 {
+    target.rate_family = if out_rate.get().is_multiple_of(441) {
         TargetRateFamily::Hz44100
     } else {
         TargetRateFamily::Hz48000
