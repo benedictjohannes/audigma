@@ -19,8 +19,9 @@
 //! A [`FadePath`] is either a filter or the pure-delay path (a delay line, not an impulse convolution:
 //! cheaper, exact, and it never costs a partition MAC). The state keeps two *slots* of per-path partial
 //! results (tail accumulator and the output block being played), keyed by the path's identity token. A
-//! slot whose token the state does not recognise is built from the shared ring in one burst (see
-//! [`ConvolverState::process_fade`]); a call whose `current` carries the token of the previous call's
+//! slot whose token the state does not recognise is started from the shared ring: for free when its output
+//! is first needed two blocks ahead, spread over the block when one block ahead, in one burst otherwise
+//! (see [`ConvolverState::process_fade`]); a call whose `current` carries the token of the previous call's
 //! `incoming` promotes that slot without recomputing anything.
 //!
 //! The blend `out = (1 - w) * current + w * incoming`, `w = p / len`, is evaluated per *output* sample
@@ -114,6 +115,13 @@ pub struct ConvolverState {
     slots: [Slot; 2],
     delay: Vec<f64>,
     delay_pos: usize,
+    /// Partition MACs done so far, for the work-bound tests.
+    #[cfg(test)]
+    macs: u64,
+    /// Samples received since construction or the last reset. The caller's output indices are only
+    /// meaningful within one call (the engine restarts its numbering per dispatch), so validity of a
+    /// slot's output is tracked on this clock instead.
+    clock: u64,
 }
 
 /// Per-path partial results; see the module docs.
@@ -125,6 +133,17 @@ struct Slot {
     out: Vec<f64>,
     /// Tail partitions accumulated for the current block.
     tail_done: usize,
+    /// The slot was first seen too late to be deferred but early enough to skip the output block that is
+    /// playing: its tail for the block being filled must be complete at the coming boundary, so the
+    /// catch-up is spread over the rest of the block (see [`ConvolverState::process_fade`]).
+    catch_up: bool,
+    /// The slot was first seen early enough to need nothing now: it takes no part in the block being
+    /// filled and starts accumulating at the next block start.
+    pending: bool,
+    /// First [`ConvolverState`] clock value (sample count) whose output sample `out` holds exactly.
+    /// Reading the slot earlier is a bug: the blend reads `incoming` only from `start`, and `start` is
+    /// what chose the plan.
+    valid_from: i128,
 }
 
 /// Where a path's samples come from during one call.
@@ -132,6 +151,17 @@ struct Slot {
 enum Src {
     Slot(usize),
     Delay,
+}
+
+/// How a path first seen by [`ConvolverState::process_fade`] is started; see its `# Work`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstSeen {
+    /// Rebuild the output block now playing and the tail so far in one burst.
+    Full,
+    /// Skip the playing block; spread the tail of the block being filled so it is complete at the boundary.
+    Spread,
+    /// Compute nothing; start accumulating at the next block start.
+    Defer,
 }
 
 impl ConvolverState {
@@ -163,6 +193,9 @@ impl ConvolverState {
             acc: zeroed(ZERO, bins),
             out: zeroed(0.0, block),
             tail_done: 0,
+            catch_up: false,
+            pending: false,
+            valid_from: 0,
         };
         // Every buffer is written to here (see `zeroed`): `reset` never touches the ring, so this is the
         // only place its pages are first touched.
@@ -181,6 +214,9 @@ impl ConvolverState {
             slots: [slot(), slot()],
             delay: zeroed(0.0, delay_samples),
             delay_pos: 0,
+            #[cfg(test)]
+            macs: 0,
+            clock: 0,
         }
     }
 
@@ -206,12 +242,16 @@ impl ConvolverState {
             slot.acc.fill(ZERO);
             slot.out.fill(0.0);
             slot.tail_done = 0;
+            slot.catch_up = false;
+            slot.pending = false;
+            slot.valid_from = 0;
         }
         self.delay.fill(0.0);
         self.delay_pos = 0;
         self.ring_newest = 0;
         self.valid = 0;
         self.filled = 0;
+        self.clock = 0;
     }
 
     /// [`Convolver::process`](super::Convolver::process) with a borrowed `filter`: the input convolved with
@@ -262,10 +302,31 @@ impl ConvolverState {
     /// one copy per sample and is always maintained, so the delay path is exact from its first use.
     ///
     /// A filter path the state has no partial result for (a fade first seen, a replaced filter, the first
-    /// call after a reset) is built in one burst from the shared ring: the tail accumulated so far in the
-    /// block being filled (`<= P - 1` MACs) and the output block currently playing (`P` MACs and one
-    /// inverse FFT). The worst case is therefore `2 P - 1` MACs and one inverse FFT, once per new path. A
-    /// `current` whose `id` is the previous call's `incoming` is a promotion and costs nothing.
+    /// call after a reset) is started by the cheapest exact plan, chosen from where its output is first
+    /// needed. Let `q = first_index - filled` be the index at which the output block now playing starts;
+    /// the block produced at the coming boundary then covers `[q + B, q + 2B)`. The tail MACs read the
+    /// shared ring, which has the full history, so a slot that starts accumulating at a block start gives
+    /// an exact output block at that block's boundary and needs no catch-up.
+    ///
+    /// - `start >= q + 2B` (defer): nothing is computed now. The slot takes no part in the block being
+    ///   filled and starts the normal spread accumulation at the next block start. Cost: nothing extra.
+    /// - `q + B <= start < q + 2B` (spread): the output block now playing is not needed, so its `P` MACs and
+    ///   inverse FFT are skipped; only the tail of the block being filled must be complete at the coming
+    ///   boundary. The `P - 1` tail MACs are spread over the rest of the block: each call does the usual
+    ///   share and at least its `n / (B - filled)` share of what is missing. Cost: up to
+    ///   `ceil((P - 1) n / (B - filled))` MACs in a call of `n` samples, an inverse FFT and an `H_0` MAC at
+    ///   the boundary like any path; the whole catch-up is a single call's burst only for a call that ends
+    ///   the block.
+    /// - `start < q + B` (full build): the burst: the tail so far (`<= P - 1` MACs) plus the playing block
+    ///   (`P` MACs and one inverse FFT), `2 P - 1` MACs in all. Only a caller that schedules a fade
+    ///   inside the block being produced hits it; a replaced `current` filter, which is needed now, always
+    ///   does.
+    ///
+    /// None of this changes a result: the accumulation order is the same, so the output equals that of a
+    /// path that had been running all along. `incoming` is read only from `max(start, first index)`, which
+    /// is never before the slot's first exact output; the state asserts it in debug builds, so a caller
+    /// must not move `start` of a fade it has already shown earlier. A `current` whose `id` is the previous
+    /// call's `incoming` is a promotion and costs nothing.
     ///
     /// # Panics
     /// If lengths differ, a filter does not fit the state, a [`FadePath::Delay`] is used with no delay path,
@@ -297,6 +358,12 @@ impl ConvolverState {
         (self.filled, self.slots[0].tail_done)
     }
 
+    /// Partition MACs done so far.
+    #[cfg(test)]
+    pub(super) fn macs(&self) -> u64 {
+        self.macs
+    }
+
     fn run(
         &mut self,
         plan: &Crossfade<'_>,
@@ -310,7 +377,7 @@ impl ConvolverState {
         if dst.is_empty() {
             return;
         }
-        let (cur, inc, filters) = self.bind(plan);
+        let (cur, inc, filters) = self.bind(plan, first_index);
         let mut pos = 0;
         while pos < dst.len() {
             let n = (dst.len() - pos).min(self.block - self.filled);
@@ -330,6 +397,7 @@ impl ConvolverState {
     fn bind<'f>(
         &mut self,
         plan: &Crossfade<'f>,
+        first_index: u64,
     ) -> (
         Src,
         Option<(Src, u64, usize)>,
@@ -370,7 +438,12 @@ impl ConvolverState {
                         .min_by_key(|&s| self.slots[s].id.is_some())
                         .expect("two slots, at most one is taken");
                     self.slots[s].id = Some(id);
-                    self.build(s, filter);
+                    let first_seen = match &plan.incoming {
+                        Some(inc) if k == 1 => self.first_seen(inc.start, first_index),
+                        _ => FirstSeen::Full,
+                    };
+                    let q = self.clock as i128 - self.filled as i128;
+                    self.start_slot(s, filter, first_seen, q);
                     assigned[k] = Some(s);
                     s
                 }
@@ -400,6 +473,44 @@ impl ConvolverState {
         (cur, inc, filters)
     }
 
+    /// Picks the plan for an incoming filter first seen in a call starting at output index `first_index`
+    /// that must be exact from `start` on (see [`Self::process_fade`]'s `# Work`).
+    fn first_seen(&self, start: u64, first_index: u64) -> FirstSeen {
+        let b = self.block as i128;
+        let q = i128::from(first_index) - self.filled as i128;
+        let start = i128::from(start);
+        if start >= q + 2 * b {
+            FirstSeen::Defer
+        } else if start >= q + b {
+            FirstSeen::Spread
+        } else {
+            FirstSeen::Full
+        }
+    }
+
+    /// Starts slot `s` for `filter` according to `kind`; `q` is the clock value at which the block now
+    /// playing starts (see `valid_from`).
+    fn start_slot(&mut self, s: usize, filter: &ConvolutionFilter, kind: FirstSeen, q: i128) {
+        let b = self.block as i128;
+        match kind {
+            FirstSeen::Full => self.build(s, filter),
+            FirstSeen::Spread => {
+                let slot = &mut self.slots[s];
+                slot.acc.fill(ZERO);
+                slot.tail_done = 0;
+            }
+            FirstSeen::Defer => self.slots[s].tail_done = 0,
+        }
+        let slot = &mut self.slots[s];
+        slot.catch_up = kind == FirstSeen::Spread;
+        slot.pending = kind == FirstSeen::Defer;
+        slot.valid_from = match kind {
+            FirstSeen::Full => q,
+            FirstSeen::Spread => q + b,
+            FirstSeen::Defer => q + 2 * b,
+        };
+    }
+
     /// Builds slot `s`'s partial results for `filter` from the ring: the output block of the block that just
     /// completed, and the tail accumulated so far for the block being filled. Same accumulation order as
     /// the running path (tail partitions ascending, then partition 0).
@@ -421,8 +532,16 @@ impl ConvolverState {
             // Output block of the completed block `m`: `sum_k H_k X_{m-k}`, `X_{m-k}` at age `k + 1`.
             for k in 1..=tail.min(valid - 1) {
                 mac(&mut slot.acc, filter.partition(k), age(k + 1));
+                #[cfg(test)]
+                {
+                    self.macs += 1;
+                }
             }
             mac(&mut slot.acc, filter.partition(0), age(1));
+            #[cfg(test)]
+            {
+                self.macs += 1;
+            }
             let ok = filter.inverse.process_with_scratch(
                 &mut slot.acc,
                 &mut self.fft_buf,
@@ -435,6 +554,10 @@ impl ConvolverState {
         let target = tail * self.filled / b;
         for k in 1..=target.min(valid) {
             mac(&mut slot.acc, filter.partition(k), age(k));
+            #[cfg(test)]
+            {
+                self.macs += 1;
+            }
         }
         slot.tail_done = target;
     }
@@ -445,6 +568,24 @@ impl ConvolverState {
         let f = self.filled;
         let at = self.block + f;
         let d = self.delay.len();
+        // A slot's output block is exact only from `valid_from` (on the state's clock): the current path is
+        // read from the first sample, the incoming one from `start` (weight 0 before it, and `start` chose
+        // the plan).
+        let clock = self.clock as i128;
+        if let Src::Slot(s) = cur {
+            debug_assert!(
+                clock >= self.slots[s].valid_from,
+                "current path read before its output is valid"
+            );
+        }
+        if let Some((Src::Slot(s), start, _)) = inc {
+            let first_read = start.max(p0);
+            debug_assert!(
+                first_read >= p0 + n as u64
+                    || clock + i128::from(first_read - p0) >= self.slots[s].valid_from,
+                "incoming path read before its output is valid: its start moved earlier than first seen"
+            );
+        }
         if let (Src::Slot(s), None) = (cur, inc) {
             out.copy_from_slice(&self.slots[s].out[f..f + n]);
             if d > 0 {
@@ -495,12 +636,24 @@ impl ConvolverState {
 
     /// Accounts for `n` samples already copied into the window: spreads the tail work, runs the boundary.
     fn advance(&mut self, n: usize, filters: &[Option<&ConvolutionFilter>; 2]) {
+        let before = self.filled;
         self.filled += n;
+        self.clock += n as u64;
         let (cap, bins) = (self.partitions, self.block + 1);
         for (slot, filter) in self.slots.iter_mut().zip(filters) {
             let Some(filter) = filter else { continue };
+            if slot.pending {
+                continue;
+            }
             let tail = filter.partitions() - 1;
-            let target = tail * self.filled / self.block;
+            let mut target = tail * self.filled / self.block;
+            if slot.catch_up {
+                // Reach `tail` exactly at the boundary: this call's share of what is still missing is
+                // `n / (B - before)`, rounded up (`n = B - before` at the last call completes it).
+                let rest = self.block - before;
+                let share = ((tail - slot.tail_done) * n).div_ceil(rest);
+                target = target.max(slot.tail_done + share);
+            }
             debug_assert!(target <= tail && slot.tail_done <= target);
             // Partitions whose input spectrum predates the last reset (`k > valid`) see silence: skipped,
             // and counted as done below.
@@ -512,6 +665,10 @@ impl ConvolverState {
                     filter.partition(k),
                     &self.ring[ring_slot * bins..(ring_slot + 1) * bins],
                 );
+                #[cfg(test)]
+                {
+                    self.macs += 1;
+                }
             }
             slot.tail_done = target.max(slot.tail_done);
         }
@@ -521,6 +678,7 @@ impl ConvolverState {
     }
 
     /// Block complete: transform it once, then per active path add partition 0, invert, stage the output.
+    /// A pending slot only starts here: nothing of the block just completed is needed for it.
     fn boundary(&mut self, filters: &[Option<&ConvolutionFilter>; 2]) {
         let b = self.block;
         self.fft_buf.copy_from_slice(&self.window);
@@ -533,8 +691,19 @@ impl ConvolverState {
         debug_assert!(ok.is_ok());
         for (slot, filter) in self.slots.iter_mut().zip(filters) {
             let Some(filter) = filter else { continue };
+            slot.catch_up = false;
+            if slot.pending {
+                slot.pending = false;
+                slot.acc.fill(ZERO);
+                slot.tail_done = 0;
+                continue;
+            }
             debug_assert_eq!(slot.tail_done, filter.partitions() - 1);
             mac(&mut slot.acc, filter.partition(0), &self.current_spectrum);
+            #[cfg(test)]
+            {
+                self.macs += 1;
+            }
             let ok = filter.inverse.process_with_scratch(
                 &mut slot.acc,
                 &mut self.fft_buf,

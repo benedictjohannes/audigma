@@ -125,8 +125,12 @@ struct Fixture {
 }
 
 fn fixture(len: usize) -> Fixture {
+    fixture_taps(len, 3000, 2500)
+}
+
+fn fixture_taps(len: usize, taps_a: usize, taps_b: usize) -> Fixture {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    let (x, ha, hb) = (rng.vec(len), rng.vec(3000), rng.vec(2500));
+    let (x, ha, hb) = (rng.vec(len), rng.vec(taps_a), rng.vec(taps_b));
     let ya = direct_delayed(&x, &ha, B);
     let yb = direct_delayed(&x, &hb, B);
     Fixture {
@@ -418,6 +422,122 @@ fn blend_by_calls(
         pos += m;
     }
     want
+}
+
+/// An incoming filter first seen at filled `f` of the block being filled, with `start` in each of the
+/// three ranges (defer: two blocks or more ahead of the block now playing; spread: in the block the
+/// coming boundary produces; full build: earlier), must equal the blend of the two full-history outputs,
+/// and in the defer and spread cases no call may do more than the steady quota plus the catch-up quota.
+#[test]
+fn a_filter_first_seen_ahead_is_exact_and_never_bursts() {
+    let fx = fixture_taps(6000, 14_000, 13_000);
+    let p = fx.fa.partitions();
+    assert!(p >= 25, "the test needs long filters, got {p} partitions");
+    let tail = fx.fa.partitions().max(fx.fb.partitions()) - 1;
+    let len = 882;
+    let q = 4 * B;
+    for f in [0, 100, B / 2, B - 1] {
+        let known_at = q + f;
+        // (start, kind): 0 full build, 1 spread, 2 defer.
+        let starts = [
+            (q + 2 * B, 2),
+            (q + 2 * B + 77, 2),
+            (q + 3 * B + 5, 2),
+            (q + B, 1),
+            (q + B + 100, 1),
+            (q + 2 * B - 1, 1),
+            (q + B - 1, 0),
+            (known_at, 0),
+        ];
+        for (start, kind) in starts {
+            assert!(start >= known_at);
+            let mut state = ConvolverState::new(B, p, 0);
+            let mut y = vec![0.0; fx.x.len()];
+            let only_a = Crossfade {
+                current: path(&fx.fa, 1),
+                incoming: None,
+            };
+            state.process_fade(&only_a, 0, &fx.x[..known_at], &mut y[..known_at]);
+            let plan = Crossfade {
+                current: path(&fx.fa, 1),
+                incoming: Some(Incoming {
+                    path: path(&fx.fb, 2),
+                    start: start as u64,
+                    len,
+                }),
+            };
+            let (mut pos, mut i) = (known_at, 0);
+            while pos < fx.x.len() {
+                let n = [1, 3, 50, 200][i % 4].min(fx.x.len() - pos);
+                i += 1;
+                // Quota of this call, chunk by chunk (a call is split at block boundaries): per slot the
+                // steady share `ceil(tail c / B)` (+1 rounding) and the `H_0` MAC at a boundary; for a
+                // spread slot, until the first boundary, the catch-up share `ceil(tail c / (B - filled))`.
+                let mut bound = 0;
+                let (mut at, mut left) = (pos, n);
+                while left > 0 {
+                    let fill = at % B;
+                    let c = left.min(B - fill);
+                    bound += 2 * ((tail * c).div_ceil(B) + 2);
+                    if kind == 1 && at < q + B {
+                        bound += (tail * c).div_ceil(B - fill);
+                    }
+                    at += c;
+                    left -= c;
+                }
+                let before = state.macs();
+                state.process_fade(&plan, pos as u64, &fx.x[pos..pos + n], &mut y[pos..pos + n]);
+                let done = (state.macs() - before) as usize;
+                if kind != 0 {
+                    assert!(
+                        done <= bound,
+                        "f={f} start={start}: {done} MACs in a call of {n} at {pos} > {bound}"
+                    );
+                }
+                pos += n;
+            }
+            let want = blend(&fx.ya, &fx.yb, start, len);
+            assert_close(&y[known_at..], &want[known_at..], 1e-9);
+        }
+    }
+}
+
+/// A fade whose first sight is a plain call of one sample: the defer plan costs no tail MACs before the
+/// next block start, where the full build would have done `2 P - 1`.
+#[test]
+fn a_deferred_filter_does_no_work_until_the_next_block() {
+    let fx = fixture_taps(4000, 14_000, 13_000);
+    let p = fx.fa.partitions();
+    let mut state = ConvolverState::new(B, p, 0);
+    let only_a = Crossfade {
+        current: path(&fx.fa, 1),
+        incoming: None,
+    };
+    let known_at = 4 * B + 100;
+    state.process_fade(&only_a, 0, &fx.x[..known_at], &mut vec![0.0; known_at]);
+    let plan = Crossfade {
+        current: path(&fx.fa, 1),
+        incoming: Some(Incoming {
+            path: path(&fx.fb, 2),
+            start: (6 * B) as u64,
+            len: 100,
+        }),
+    };
+    // The rest of this block: the current path's own steady share only (one slot's worth).
+    let rest = B - 100;
+    let before = state.macs();
+    let mut out = vec![0.0; rest - 1];
+    state.process_fade(
+        &plan,
+        known_at as u64,
+        &fx.x[known_at..known_at + rest - 1],
+        &mut out,
+    );
+    let one_slot = p as u64 - 1;
+    assert!(
+        state.macs() - before <= one_slot,
+        "deferred slot did tail work in the block it was first seen in"
+    );
 }
 
 #[test]
