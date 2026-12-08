@@ -14,6 +14,17 @@
 //! `--convolution <seconds>` adds the per-channel FIR convolution stage (a pseudo-random decaying IR of
 //! that length at the cascade input rate, after the EQ) and reports its latency in samples.
 //!
+//! `--eq none|static|fade|fade-start` selects the EQ load and `--eq-phase minimum|linear` the phase of the
+//! chains and of the pool's EQ stage (default `minimum`). `fade` is the steady crossfade; `fade-start`
+//! drives the production `EqResolver`: a new chain (three cycled, each unseen by the stage) is published
+//! every `eq_fade_period_tiles` tiles, long enough for the fade to start (the resolver's lead
+//! `eq_fade_lead_samples`: 0 in minimum phase, `2B` in linear), complete and be promoted, and every tile
+//! is timed, so p99.9 and the maximum are the worst fade-related tiles. The JSON records `eq_phase` and
+//! `eq_stage_delay_samples`. The EQ runs at the cascade
+//! input rate (`eq_rate_hz`), which the input and output together fix: a same-family input at or below the
+//! output keeps its rate, a cross-family one is matched to the target family's tier, and DSD is decoded to
+//! its intermediate rate first.
+//!
 //! The topology, input stage and tile size are the ones `OfflinePipeline` / `LivePipeline` build;
 //! only the stimulus is synthetic (1 kHz-class tone at -6 dBFS, periodic over a short loop).
 
@@ -21,7 +32,8 @@ use std::f64::consts::TAU;
 use std::fs::File;
 use std::hint::black_box;
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use audigma_dsp::convolution::{CompiledConvolution, Convolver, MAX_IR_SECONDS};
@@ -34,11 +46,13 @@ use audigma_dsp::{
 use audigma_engine::ConvolutionBank;
 use audigma_engine::CrossfeedSlew;
 use audigma_engine::TileProcessorExtras;
+use audigma_engine::eq_resolver::{EqResolver, EqSlot};
 use audigma_engine::{
     ChannelInputDecimator, DsdDecodeConfig, EqControls, FrameGain, GainRamp, InputDspConfig,
     InputResampling, InputTileControls, LoudnessSlew, LoudnessTarget, PipelineTopology,
     TargetDsdConfig, TileProcessor, WorkerSetup,
 };
+use rtrb::RingBuffer;
 
 /// Modes handled by this module.
 pub const MODES: &[&str] = &[
@@ -52,6 +66,8 @@ pub const TILE_BASEBAND_FRAMES: usize = 256;
 /// Distinct input tiles in the stimulus loop; the tone is periodic over the whole loop.
 const LOOP_TILES: usize = 64;
 const WARMUP_TILES: usize = 200;
+/// Tiles added to a fade's lead plus length before the next `fade-start` publish.
+const FADE_PERIOD_MARGIN_TILES: u64 = 4;
 const TONE_AMPLITUDE: f64 = 0.5;
 const TONE_HZ: f64 = 1000.0;
 
@@ -97,6 +113,8 @@ struct Args {
     pin: bool,
     out_json: Option<String>,
     eq: EqLoad,
+    /// Phase of the EQ chains and of the pool's EQ stage (`--eq-phase`).
+    eq_phase: FilterPhase,
     loudness: LoudnessLoad,
     /// Convolution IR length in seconds (`--convolution`); 0 is off.
     convolution: f64,
@@ -150,9 +168,14 @@ enum EqLoad {
     None,
     /// One chain of [`EQ_MAX_SECTIONS_PER_CHANNEL`] sections (a full primary and overlay).
     Static,
-    /// Two such chains crossfading on every sample of every tile: the worst case, twice the
-    /// sections plus the mix.
+    /// Two such chains crossfading on every sample of every tile: the steady fade, twice the
+    /// sections plus the mix (linear phase: two MAC passes and two inverse FFTs per block).
     Fade,
+    /// A new chain, one the stage has not seen, is published every few tiles and faded in by the
+    /// production `EqResolver` (IIR: a zeroed bank, from the next tile; linear phase: the incoming
+    /// filter first seen `2B` samples ahead of its start, so it is deferred or spread, see
+    /// `ConvolverState::process_fade`).
+    FadeStart,
 }
 
 impl EqLoad {
@@ -161,13 +184,14 @@ impl EqLoad {
             Self::None => "none",
             Self::Static => "static",
             Self::Fade => "fade",
+            Self::FadeStart => "fade-start",
         }
     }
 }
 
 /// A full chain (32 primary + 32 overlay peaking sections, none flat) at `rate`. `shift` moves the
 /// gains so two chains differ.
-fn full_chain(rate: PcmRateHz, shift: f64) -> CompiledEq {
+fn full_chain(rate: PcmRateHz, shift: f64, phase: FilterPhase) -> CompiledEq {
     let filters = |gain: f64, offset: f64| -> Vec<EqFilter> {
         (0..EQ_MAX_FILTERS_PER_PRESET)
             .map(|k| {
@@ -185,14 +209,13 @@ fn full_chain(rate: PcmRateHz, shift: f64) -> CompiledEq {
         &["FL"],
         rate,
         PreampMode::Auto,
-        audigma_dsp::FilterPhase::Minimum,
+        phase,
     )
     .expect("benchmark chain compiles")
     .expect("benchmark chain is not flat");
-    assert_eq!(
-        chain.chain(0).unwrap().sections().len(),
-        EQ_MAX_SECTIONS_PER_CHANNEL
-    );
+    if let Some(sections) = chain.chain(0) {
+        assert_eq!(sections.sections().len(), EQ_MAX_SECTIONS_PER_CHANNEL);
+    }
     chain
 }
 
@@ -207,6 +230,7 @@ fn parse(args: &[String]) -> Args {
         pin: false,
         out_json: None,
         eq: EqLoad::None,
+        eq_phase: FilterPhase::Minimum,
         loudness: LoudnessLoad::None,
         convolution: 0.0,
     };
@@ -251,7 +275,16 @@ fn parse(args: &[String]) -> Args {
                     "none" => EqLoad::None,
                     "static" => EqLoad::Static,
                     "fade" => EqLoad::Fade,
-                    other => panic!("Unknown eq load: {other} (none|static|fade)"),
+                    "fade-start" => EqLoad::FadeStart,
+                    other => panic!("Unknown eq load: {other} (none|static|fade|fade-start)"),
+                };
+            }
+            "--eq-phase" => {
+                i += 1;
+                a.eq_phase = match args[i].as_str() {
+                    "linear" => FilterPhase::Linear,
+                    "minimum" => FilterPhase::Minimum,
+                    other => panic!("Unknown eq-phase: {other} (minimum|linear)"),
                 };
             }
             "--loudness" => {
@@ -344,9 +377,18 @@ fn run(a: &Args) {
     // DSD input is decoded to the intermediate rate `AudioStreamInfo::new_dsd` advertises.
     let (input_rate, dsd_input) = match a.input.as_str() {
         "pcm44" => (PcmRateHz::PCM_44100, None),
+        "pcm48" => (PcmRateHz::PCM_48000, None),
+        "pcm88" => (PcmRateHz::PCM_88200, None),
         "pcm96" => (PcmRateHz::PCM_96000, None),
+        "pcm176" => (PcmRateHz::PCM_176400, None),
+        "pcm192" => (PcmRateHz::PCM_192000, None),
+        "pcm352" => (PcmRateHz::PCM_352800, None),
+        "pcm384" => (PcmRateHz::PCM_384000, None),
         "dsd64" => (PcmRateHz::PCM_176400, Some(DsdBitRateHz::DSD64)),
-        other => panic!("Unknown input: {other} (pcm44|pcm96|dsd64)"),
+        "dsd128" => (PcmRateHz::PCM_352800, Some(DsdBitRateHz::DSD128)),
+        other => panic!(
+            "Unknown input: {other} (pcm44|pcm48|pcm88|pcm96|pcm176|pcm192|pcm352|pcm384|dsd64|dsd128)"
+        ),
     };
     let target = match a.output.as_str() {
         "pcm384" => TargetRateSpec::Pcm {
@@ -420,7 +462,7 @@ fn run(a: &Args) {
         }),
         TileProcessorExtras {
             convolution: bank.as_ref(),
-            ..TileProcessorExtras::default()
+            eq_phase: a.eq_phase,
         },
     )
     .unwrap_or_else(|e| panic!("Failed to build the processor: {e}"));
@@ -440,25 +482,54 @@ fn run(a: &Args) {
     let gains = vec![FrameGain::Preserve; TILE_BASEBAND_FRAMES];
     let eq_rate = processor.cascade_input_rate();
     let (eq_a, eq_b) = match a.eq {
-        EqLoad::None => (None, None),
-        EqLoad::Static => (Some(full_chain(eq_rate, 0.0)), None),
+        EqLoad::None | EqLoad::FadeStart => (None, None),
+        EqLoad::Static => (Some(full_chain(eq_rate, 0.0, a.eq_phase)), None),
         EqLoad::Fade => (
-            Some(full_chain(eq_rate, 0.0)),
-            Some(full_chain(eq_rate, 0.5)),
+            Some(full_chain(eq_rate, 0.0, a.eq_phase)),
+            Some(full_chain(eq_rate, 0.5, a.eq_phase)),
         ),
     };
-    // A fade that started one sample before every tile: `0 < p < F` for every sample as long as
-    // a tile holds fewer than `F - 1` EQ samples, so both chains run and mix everywhere.
+    // `fade-start`: the production `EqResolver` schedules the fades. A new chain is published every
+    // `fade_period_tiles` tiles, cycling three distinct ones, so each fade is to a chain the stage has
+    // not seen (the first-seen cost of a preset change) and the previous fade's incoming chain is
+    // promoted. The period covers the resolver's lead, the fade and a margin, so every fade starts,
+    // completes and is promoted before the next publish; every tile is timed, so the high percentiles
+    // and the maximum are the worst fade-related tiles.
+    let fade_start = a.eq == EqLoad::FadeStart;
+    let fade_chains: Vec<Arc<CompiledEq>> = if fade_start {
+        (0..3)
+            .map(|k| Arc::new(full_chain(eq_rate, 0.5 * k as f64, a.eq_phase)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let eq_samples_per_tile = (TILE_BASEBAND_FRAMES as u64 * u64::from(eq_rate.get()))
         .div_ceil(u64::from(input_rate.get()));
+    let mut resolver = EqResolver::new(
+        fade_chains.first().cloned(),
+        eq_rate,
+        a.eq_phase,
+        processor.channels(),
+        processor.eq_fade_samples(),
+    );
+    let eq_fade_lead_samples = resolver.fade_lead_samples();
+    let fade_period_tiles = ((eq_fade_lead_samples as u64 + processor.eq_fade_samples() as u64)
+        .div_ceil(eq_samples_per_tile)
+        + FADE_PERIOD_MARGIN_TILES) as usize;
+    let eq_slot: EqSlot = Mutex::new(None);
+    let eq_generation = AtomicU64::new(0);
+    let (mut eq_returns_tx, mut eq_returns_rx) = RingBuffer::<Arc<CompiledEq>>::new(16);
+    // A fade that started one sample before every tile: `0 < p < F` for every sample as long as
+    // a tile holds fewer than `F - 1` EQ samples, so both chains run and mix everywhere.
     if a.eq == EqLoad::Fade {
         assert!(eq_samples_per_tile + 1 < processor.eq_fade_samples() as u64);
     }
-    let eq = match (&eq_a, &eq_b) {
+    let steady = match (&eq_a, &eq_b) {
         (Some(chain), None) => EqControls::current(Some(chain)),
         (Some(from), Some(to)) => EqControls::fading(Some(from), Some(to), -1),
         _ => EqControls::none(),
     };
+    let mut eq_tile = 0usize;
 
     // The loop side of the stage: one controller step per tile (slews, warm solve, peak, section
     // design, preamp), timed on its own because it runs on the loop thread, not in the workers.
@@ -481,7 +552,19 @@ fn run(a: &Args) {
             update_ns.push(started.elapsed().as_nanos() as u64);
             black_box(controls)
         };
-        match &stimulus {
+        let eq = if fade_start {
+            // The apply thread's side: a new chain every `fade_period_tiles` tiles, cycling the three.
+            if eq_tile.is_multiple_of(fade_period_tiles) {
+                let next = &fade_chains[(eq_tile / fade_period_tiles + 1) % 3];
+                *eq_slot.lock().unwrap() = Some(Some(Arc::clone(next)));
+                eq_generation.fetch_add(1, Ordering::Release);
+            }
+            while eq_returns_rx.pop().is_ok() {}
+            resolver.begin(&eq_slot, &eq_generation, &mut eq_returns_tx)
+        } else {
+            steady
+        };
+        let eq_samples = match &stimulus {
             Stimulus::Pcm(samples) => {
                 let block = &samples[tile * TILE_BASEBAND_FRAMES..][..TILE_BASEBAND_FRAMES];
                 let baseband = processor.pcm_baseband_frames(block.len()).unwrap();
@@ -495,7 +578,7 @@ fn run(a: &Args) {
                 };
                 processor
                     .process_input_pcm(&[black_box(block)], controls)
-                    .unwrap();
+                    .unwrap()
             }
             Stimulus::Dsd { bytes, tile_bytes } => {
                 let block = &bytes[tile * tile_bytes..][..*tile_bytes];
@@ -510,14 +593,18 @@ fn run(a: &Args) {
                 };
                 processor
                     .process_input_dsd(&[black_box(block)], controls)
-                    .unwrap();
+                    .unwrap()
             }
+        };
+        if fade_start {
+            resolver.advance(eq_samples, &mut eq_returns_tx);
         }
         if is_dsd_output {
             black_box(processor.channel_dsd(0));
         } else {
             black_box(processor.channel_pcm(0));
         }
+        eq_tile += 1;
     };
 
     for tile in 0..WARMUP_TILES {
@@ -588,8 +675,12 @@ fn run(a: &Args) {
   "p999_percent_of_budget": {:.2},
   "placement": "{}",
   "eq": "{}",
+  "eq_phase": "{}",
+  "eq_stage_delay_samples": {},
   "eq_rate_hz": {},
   "eq_samples_per_tile": {},
+  "eq_fade_lead_samples": {},
+  "eq_fade_period_tiles": {},
   "loudness": "{}",
   "loudness_update_avg_micros": {:.3},
   "loudness_update_p50_micros": {:.3},
@@ -622,8 +713,16 @@ fn run(a: &Args) {
             percent_of_budget(p999_ns),
             pin_desc,
             a.eq.name(),
+            if a.eq_phase == FilterPhase::Minimum {
+                "minimum"
+            } else {
+                "linear"
+            },
+            processor.eq_stage_delay(),
             eq_rate.get(),
             eq_samples_per_tile,
+            eq_fade_lead_samples,
+            fade_period_tiles,
             a.loudness.name(),
             update_avg_micros,
             update_micros(500),

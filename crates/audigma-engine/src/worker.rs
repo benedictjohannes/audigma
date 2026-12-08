@@ -34,7 +34,9 @@ use crate::traits::EngineError;
 use audigma_dsp::config::{
     AppliedApodization, DitherType, FilterPhase, ModulatorNtf, OverloadPolicy,
 };
-use audigma_dsp::convolution::{ConvolutionFilter, Convolver};
+use audigma_dsp::convolution::{
+    ConvolutionFilter, Convolver, ConvolverState, Crossfade, FadePath, Incoming,
+};
 use audigma_dsp::crossfeed::CrossfeedState;
 use audigma_dsp::fir::HalfBandCascade;
 use audigma_dsp::ftz::ScopedFtzDaz;
@@ -77,7 +79,7 @@ struct EqBank {
     id: Option<u64>,
 }
 
-/// The parametric EQ of one channel, at the cascade input rate (the chain's running rate).
+/// The minimum-phase parametric EQ of one channel, at the cascade input rate (the chain's running rate).
 ///
 /// The compiled chains are the caller's ([`EqControls`]); the stage owns only what changes while it
 /// runs: two banks of [`SvfState`]s ([`EQ_MAX_SECTIONS_PER_CHANNEL`] sections each, so a chain and
@@ -89,7 +91,7 @@ struct EqBank {
 /// nor the incoming one is freed (a chain that leaves and returns starts from zero); a chain uses the
 /// bank tagged with its id, or takes a free bank, zeroed. At most two chains are referenced, so one
 /// is always free. A promotion (`current = incoming`, no fade) needs nothing: the bank follows the id.
-struct EqStage {
+struct IirEqStage {
     /// This channel's index into the chain ([`CompiledEq::process`]).
     channel: usize,
     banks: [EqBank; 2],
@@ -100,7 +102,7 @@ struct EqStage {
     incoming: Vec<f64>,
 }
 
-impl EqStage {
+impl IirEqStage {
     fn new(channel: usize, rate: PcmRateHz, subtile_frames: usize) -> Self {
         let bank = || EqBank {
             states: vec![SvfState::ZERO; EQ_MAX_SECTIONS_PER_CHANNEL].into_boxed_slice(),
@@ -172,12 +174,13 @@ impl EqStage {
         let out = &mut self.scratch[..n];
         out[..current_end].copy_from_slice(&tile[..current_end]);
         if let (Some(chain), Some(bank)) = (eq.current, current_bank) {
-            let processed = chain.process(
+            // A linear-phase chain never reaches this stage: the mode is checked when the controls
+            // are published, so there is always a chain to run here.
+            let _ = chain.process(
                 self.channel,
                 &mut self.banks[bank].states,
                 &mut out[..current_end],
             );
-            debug_assert!(processed, "the stage runs minimum-phase chains only");
         }
         let Some(fade) = eq.fade else {
             return out;
@@ -185,8 +188,7 @@ impl EqStage {
         let inc = &mut self.incoming[..n - incoming_begin];
         inc.copy_from_slice(&tile[incoming_begin..]);
         if let (Some(chain), Some(bank)) = (fade.incoming, incoming_bank) {
-            let processed = chain.process(self.channel, &mut self.banks[bank].states, inc);
-            debug_assert!(processed, "the stage runs minimum-phase chains only");
+            let _ = chain.process(self.channel, &mut self.banks[bank].states, inc);
         }
         let f = self.fade_samples as f64;
         for (i, out) in out.iter_mut().enumerate().skip(incoming_begin) {
@@ -209,6 +211,143 @@ impl EqStage {
     }
 }
 
+/// Offset added to every output index the linear stage hands the convolver state.
+///
+/// The state uses an index only as the position of the blend weight, `p - start`, so any origin
+/// works as long as `first_index` and `start` share it. The stage numbers samples from the first
+/// EQ-site sample of the dispatch; a running counter would add state that must survive resets for
+/// nothing. [`EqFade::start`] is relative to the dispatch: negative once the fade began in an earlier one
+/// (by less than `F`), and positive while it is scheduled ahead (the resolver's linear lead of `2 B`,
+/// which lets the state start the incoming filter without a burst), so the origin is lifted to keep the
+/// converted `start` unsigned.
+const LINEAR_INDEX_ORIGIN: u64 = 1 << 32;
+
+/// The linear-phase parametric EQ of one channel, at the cascade input rate: a [`ConvolverState`]
+/// that runs the chain's FIR (or the pure delay for "no EQ") and, during a fade, both paths from one
+/// shared input history.
+///
+/// Whatever the dispatch carries, the signal goes through the state, so the stage delays by
+/// `D = (N - 1) / 2 + B` samples ([`audigma_dsp::linear_stage_delay_samples`]) with and without a
+/// chain, and the delay never changes with the selection. The state (input history ring of `P = 32`
+/// spectra, two partial-result slots, the delay line) and the subtile scratch are allocated when the
+/// channel state is built, whether or not a chain is set then, because a chain can appear later
+/// without a rebuild. Processing never allocates, locks or frees.
+///
+/// [`EqControls`] become a [`Crossfade`] each call: `current` is `FadePath::Filter` with the chain's
+/// FIR for this channel and [`CompiledEq::id`] as token, or `Delay` for no chain; `fade` is an
+/// [`Incoming`] of the same shape, starting at the fade's start and lasting `F`. The blend weight is
+/// applied by *output* index, the EQ-site numbering the controls already use, so a caller schedules
+/// fades exactly as for minimum phase; the output at index `p` carries input `p - D`
+/// ([`ChannelWorkerPool::eq_stage_delay`]).
+///
+/// Borrowing. The filters in the [`Crossfade`] are borrowed from the `&CompiledEq`s of the
+/// [`EqControls`] and live only inside one [`process`](Self::process) call; across calls the state
+/// keeps ids, never references. A chain is therefore free to be dropped, or its `id` reused by
+/// nothing (ids are unique per compile), as soon as the dispatch that carried it returns: its slot
+/// then holds only a partial result that the next call either promotes (same `id` as `current`) or
+/// discards.
+struct LinearEqStage {
+    /// This channel's index into the chain ([`CompiledEq::fir_filter`]).
+    channel: usize,
+    state: ConvolverState,
+    /// Crossfade length in samples at this rate.
+    fade_samples: usize,
+    /// The stage's output per subtile.
+    scratch: Vec<f64>,
+}
+
+impl LinearEqStage {
+    /// Allocates the state for `rate` (`B = block_size_for_rate`, 32 partitions, delay `D`).
+    fn new(channel: usize, rate: PcmRateHz, subtile_frames: usize) -> Self {
+        let mut scratch = vec![0.0; subtile_frames];
+        pretouch(&mut scratch);
+        Self {
+            channel,
+            // Every linear FIR has `P = ceil((16384 k - 1) / (512 k)) = 32` partitions at any tier.
+            state: ConvolverState::new(
+                audigma_dsp::convolution::block_size_for_rate(rate.get()),
+                32,
+                audigma_dsp::linear_stage_delay_samples(rate),
+            ),
+            fade_samples: audigma_dsp::eq_fade_samples(rate),
+            scratch,
+        }
+    }
+
+    /// The path of `chain` for this channel: its FIR, or the delay for no chain.
+    fn path<'c>(&self, chain: Option<&'c CompiledEq>) -> FadePath<'c> {
+        match chain {
+            Some(chain) => FadePath::Filter {
+                filter: chain
+                    .fir_filter(self.channel)
+                    .expect("a linear-phase chain has a FIR for every channel")
+                    .as_ref(),
+                id: chain.id(),
+            },
+            None => FadePath::Delay,
+        }
+    }
+
+    /// Runs `eq` over `tile`, which starts `offset` samples into the dispatch's EQ-site samples.
+    /// Always returns the stage's scratch: even with no chain the signal is delayed.
+    #[inline]
+    fn process<'a>(&'a mut self, tile: &[f64], eq: EqControls<'_>, offset: usize) -> &'a [f64] {
+        let plan = Crossfade {
+            current: self.path(eq.current),
+            incoming: eq.fade.map(|fade| Incoming {
+                path: self.path(fade.incoming),
+                start: LINEAR_INDEX_ORIGIN.wrapping_add_signed(fade.start),
+                len: self.fade_samples,
+            }),
+        };
+        let out = &mut self.scratch[..tile.len()];
+        self.state
+            .process_fade(&plan, LINEAR_INDEX_ORIGIN + offset as u64, tile, out);
+        out
+    }
+
+    fn reset(&mut self) {
+        self.state.reset();
+    }
+}
+
+/// The EQ of one channel, in the pool's phase ([`ChannelWorkerPool::eq_phase`]).
+///
+/// The two realisations differ in kind, not only in arithmetic (state banks against a convolver
+/// state, no delay against a delay of `D`), so each is its own type and the pool picks one at build.
+/// Only `Iir` may return its input untouched; `Linear` always delays.
+enum EqStage {
+    Iir(IirEqStage),
+    /// Boxed: its convolver state is far larger than the SVF banks.
+    Linear(Box<LinearEqStage>),
+}
+
+impl EqStage {
+    fn new(channel: usize, rate: PcmRateHz, subtile_frames: usize, phase: FilterPhase) -> Self {
+        match phase {
+            FilterPhase::Minimum => Self::Iir(IirEqStage::new(channel, rate, subtile_frames)),
+            FilterPhase::Linear => {
+                Self::Linear(Box::new(LinearEqStage::new(channel, rate, subtile_frames)))
+            }
+        }
+    }
+
+    #[inline]
+    fn process<'a>(&'a mut self, tile: &'a [f64], eq: EqControls<'_>, offset: usize) -> &'a [f64] {
+        match self {
+            Self::Iir(stage) => stage.process(tile, eq, offset),
+            Self::Linear(stage) => stage.process(tile, eq, offset),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Iir(stage) => stage.reset(),
+            Self::Linear(stage) => stage.reset(),
+        }
+    }
+}
+
 /// The PCM site ahead of the interpolation cascade, present for every target.
 ///
 /// It runs per subtile, after the input stage and the slewed software gain, and hands the cascade
@@ -221,8 +360,9 @@ impl EqStage {
 /// 4. the DC blocker, only for DSD targets (`Design.md §4.1`). It comes after the EQ, the convolution
 ///    and the loudness bank, so it also removes DC a low-shelf boost adds.
 ///
-/// With no chain, no convolution, no loudness stage and a PCM target the input passes through
-/// untouched, so a pipeline without them is bit-identical to one without the site.
+/// With no chain, no convolution, no loudness stage, a minimum-phase EQ and a PCM target the input
+/// passes through untouched, so a pipeline without them is bit-identical to one without the site. A
+/// linear-phase EQ always delays the signal by its stage delay, chain or not.
 ///
 /// Its stages are built for the cascade input rate (`PipelineTopology::intermediate_rate`), passed
 /// to [`PreCascade::new`]. For a DSD target that rate equals `bit_rate / 2^stages`, which
@@ -263,6 +403,7 @@ impl PreCascade {
     fn new(
         channel: usize,
         rate: PcmRateHz,
+        eq_phase: FilterPhase,
         dc_blocker: bool,
         subtile_frames: usize,
         convolution: Option<Arc<ConvolutionFilter>>,
@@ -274,7 +415,7 @@ impl PreCascade {
             Vec::new()
         };
         Self {
-            eq: EqStage::new(channel, rate, subtile_frames),
+            eq: EqStage::new(channel, rate, subtile_frames, eq_phase),
             conv: convolution.map(|filter| ConvolutionStage::new(filter, subtile_frames)),
             loudness: LoudnessStage::new(subtile_frames, rate),
             dc,
@@ -894,6 +1035,7 @@ fn build_channel_states(
         let pre = PreCascade::new(
             ch,
             cascade_input_rate,
+            extras.eq_phase,
             target_dsd.is_some(),
             subtile_frames,
             convolution.map(|compiled| Arc::clone(&compiled.filters[ch])),
@@ -1427,21 +1569,44 @@ impl ChannelWorkerPool {
         self.eq_phase
     }
 
-    /// The convolution's delay in frames of the decimated input, the unit
-    /// [`LifecycleController`](crate::LifecycleController) counts its drain in: the lifecycle gain
-    /// runs after decimation and ahead of the SRC, at [`Self::input_baseband_rate`], so the stage's
-    /// `B + lead` cascade-input samples are `ceil((B + lead) * baseband_rate / cascade_input_rate)`
-    /// of them. 0 without a convolution. A drain adds it to its base so the faded tail clears the
-    /// stage before the pool is rebuilt.
+    /// Delay of the EQ stage in EQ-site (cascade-input-rate) samples: `D = (N - 1) / 2 + B`
+    /// ([`audigma_dsp::linear_stage_delay_samples`]) for [`FilterPhase::Linear`], 0 for
+    /// [`FilterPhase::Minimum`]. Constant for the pool's life: it does not depend on the chain, or on
+    /// whether there is one.
     ///
-    /// Deliberately `B + lead` only, not the IR length: that is the time the faded signal needs to
-    /// reach the output through the stage. The IR's own ringing after the fade (up to 2 s) is cut when
-    /// the pool is rebuilt, because waiting that long on every stop or rate switch costs more than
-    /// cutting a tail that has been fading and decaying already.
-    pub fn convolution_drain_frames(&self) -> usize {
+    /// A crossfade ([`EqControls::fading`]) is placed by *output* index: the blend weight at stage
+    /// output sample `p` is `(p - start) / F`, and that sample carries the input of EQ-site sample
+    /// `p - D`. An embedder that wants the switch on a content boundary, the first EQ-site input
+    /// sample `n` that must be heard through the new chain, sets `start = n + D`; the new chain is then
+    /// fully in at `n + D + F`. With `start = n` the fade would begin when output sample `n` arrives,
+    /// which still carries input `n - D`: the transition would run `D` samples ahead of the content.
+    /// A caller that does not care about content boundaries (the daemon's "next tile") needs no shift.
+    #[inline]
+    pub fn eq_stage_delay(&self) -> usize {
+        match self.eq_phase {
+            FilterPhase::Minimum => 0,
+            FilterPhase::Linear => audigma_dsp::linear_stage_delay_samples(self.cascade_input_rate),
+        }
+    }
+
+    /// The delay of the pre-cascade FIR stages (the EQ and the convolution, which delay by whole
+    /// blocks) in frames of the decimated input, the unit [`LifecycleController`](crate::LifecycleController)
+    /// counts its drain in. The lifecycle gain runs after decimation and ahead of the SRC, at
+    /// [`Self::input_baseband_rate`], so `s` cascade-input samples are
+    /// `ceil(s * baseband_rate / cascade_input_rate)` of them; `s` is the sum of both stages
+    /// ([`Self::eq_stage_delay`], [`Self::convolution_latency_samples`]), rounded once. A drain adds
+    /// this to its base so the faded tail clears every such stage before the pool is rebuilt.
+    ///
+    /// Deliberately the stages' delay only, not their impulse response lengths: that is the time the
+    /// faded signal needs to reach the output. The IR's own ringing after the fade (up to 2 s) is cut
+    /// when the pool is rebuilt, because waiting that long on every stop or rate switch costs more than
+    /// cutting a tail that has been fading and decaying already. A stage added ahead of the cascade
+    /// that delays by whole blocks belongs in this sum.
+    pub fn pre_cascade_drain_frames(&self) -> usize {
+        let samples = (self.eq_stage_delay() + self.convolution_latency_samples) as u64;
         let rate = u64::from(self.input_baseband_rate().get());
         let cascade = u64::from(self.cascade_input_rate.get());
-        (self.convolution_latency_samples as u64 * rate).div_ceil(cascade) as usize
+        (samples * rate).div_ceil(cascade) as usize
     }
 
     /// Where the pool delays the signal, per stage group and in total (see [`PipelineLatency`]).
@@ -1450,7 +1615,8 @@ impl ChannelWorkerPool {
     /// input `d` EQ-site samples ([`InputStageDelay`], the PCM or the raw-DSD figure) are `d / E`
     /// seconds and `d * m` output samples; the convolution's `B + lead` samples are `(B + lead) / E`
     /// and `(B + lead) * m`; the cascade's group delay `g` output samples is `g / R`. The DC blocker
-    /// and the loudness bank are IIR and count as zero.
+    /// and the loudness bank are IIR and count as zero, and so does a minimum-phase EQ; a linear-phase
+    /// one delays by `D` samples ([`Self::eq_stage_delay`]), `D / E` seconds and `D * m` output samples.
     ///
     /// # Errors
     /// If `raw_dsd_input` is set and the pool does not decode raw DSD.
@@ -1471,7 +1637,7 @@ impl ChannelWorkerPool {
             output_samples: samples * mult,
         };
         let input = at_cascade_input(input_samples);
-        let eq = StageDelay::default();
+        let eq = at_cascade_input(self.eq_stage_delay() as f64);
         let convolution = at_cascade_input(self.convolution_latency_samples as f64);
         let cascade = StageDelay {
             seconds: self.group_delay_output_samples as f64 / (rate * mult),
@@ -1777,6 +1943,13 @@ impl ChannelWorkerPool {
                     self.cascade_input_rate.get()
                 )));
             }
+            if chain.phase() != self.eq_phase {
+                return Err(EngineError::Pipeline(format!(
+                    "EQ chain compiled for {:?} phase; the pool's EQ runs {:?} phase",
+                    chain.phase(),
+                    self.eq_phase
+                )));
+            }
         }
         if let Some(crossfeed) = controls.crossfeed {
             if self.channels() != 2 {
@@ -2029,6 +2202,9 @@ impl Drop for ChannelWorkerPool {
 }
 
 #[cfg(test)]
+mod linear_eq_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::f64::consts::PI;
@@ -2081,6 +2257,7 @@ mod tests {
                             &mut PreCascade::new(
                                 0,
                                 PcmRateHz::PCM_44100,
+                                FilterPhase::Minimum,
                                 false,
                                 subtile_frames,
                                 None,
@@ -2133,7 +2310,14 @@ mod tests {
                     process_dsd_tile(
                         &mut tiled,
                         &mut actual_mod,
-                        &mut PreCascade::new(0, PcmRateHz::PCM_44100, false, subtile_frames, None),
+                        &mut PreCascade::new(
+                            0,
+                            PcmRateHz::PCM_44100,
+                            FilterPhase::Minimum,
+                            false,
+                            subtile_frames,
+                            None,
+                        ),
                         EqControls::none(),
                         None,
                         &input,
@@ -2536,7 +2720,7 @@ mod tests {
         };
 
         for channel in [0, 1] {
-            let mut pre = PreCascade::new(channel, rate, true, SUBTILE, None);
+            let mut pre = PreCascade::new(channel, rate, FilterPhase::Minimum, true, SUBTILE, None);
             let mut dc = DcBlocker::production(f64::from(rate.get()));
             let mut states = vec![SvfState::ZERO; EQ_MAX_SECTIONS_PER_CHANNEL];
             // Sequential reference: the chain over the whole block, then the DC blocker.
@@ -2579,7 +2763,14 @@ mod tests {
 
     #[test]
     fn test_pre_cascade_without_chain_passes_pcm_through() {
-        let mut pre = PreCascade::new(0, PcmRateHz::PCM_44100, false, 16, None);
+        let mut pre = PreCascade::new(
+            0,
+            PcmRateHz::PCM_44100,
+            FilterPhase::Minimum,
+            false,
+            16,
+            None,
+        );
         let tile = [0.25, -0.5, 1.0];
         assert!(std::ptr::eq(
             pre.process(&tile, EqControls::none(), None, 0, tile.len()),

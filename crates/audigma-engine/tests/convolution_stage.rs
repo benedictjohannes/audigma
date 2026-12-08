@@ -647,10 +647,10 @@ fn drain_covers_the_convolution_latency() {
     let bank = bank(cascade_rate, &[decaying_ir(900, 13)], 9);
     let off = processor(PcmRateHz::PCM_48000, target, None, None);
     let on = processor(PcmRateHz::PCM_48000, target, None, Some(&bank));
-    assert_eq!(off.convolution_drain_frames(), 0);
+    assert_eq!(off.pre_cascade_drain_frames(), 0);
     let expected = ((b + 9) * 48_000).div_ceil(44_100);
-    assert_eq!(on.convolution_drain_frames(), expected);
-    assert!(on.convolution_drain_frames() >= b + 9);
+    assert_eq!(on.pre_cascade_drain_frames(), expected);
+    assert!(on.pre_cascade_drain_frames() >= b + 9);
 
     // Same rate throughout: the figure is B + lead itself.
     let same = processor(
@@ -663,13 +663,13 @@ fn drain_covers_the_convolution_latency() {
             9,
         )),
     );
-    assert_eq!(same.convolution_drain_frames(), b + 9);
+    assert_eq!(same.pre_cascade_drain_frames(), b + 9);
 
     // The lifecycle counts the drain in these frames: base + fade + convolution.
     let (base, fade) = (256, 256);
     let mut lifecycle = LifecycleController::new(
         IdleCarrierFormat::Pcm,
-        base + on.convolution_drain_frames(),
+        base + on.pre_cascade_drain_frames(),
         fade,
     );
     lifecycle.start().unwrap();
@@ -683,6 +683,6 @@ fn drain_covers_the_convolution_latency() {
         }
         assert!(frames < 100_000, "never drained");
     }
-    let needed = base + fade + on.convolution_drain_frames();
+    let needed = base + fade + on.pre_cascade_drain_frames();
     assert!(frames >= needed && frames < needed + gains.len());
 }

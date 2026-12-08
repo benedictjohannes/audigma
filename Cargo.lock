@@ -404,6 +404,7 @@ dependencies = [
  "audigma-engine",
  "audigma-io",
  "audigma-settings",
+ "rtrb",
 ]
 
 [[package]]

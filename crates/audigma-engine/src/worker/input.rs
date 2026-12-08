@@ -85,8 +85,17 @@ pub struct InputTileControls<'a> {
 ///   skips; debug-asserted).
 /// - The incoming chain must not change until the fade ends (`p >= F` for the whole dispatch). The
 ///   caller then promotes it (`current = incoming`, `fade = None`) and the bank follows the id.
-/// - Every chain must be compiled for the pool's channel count and cascade input rate; a mismatch is
-///   refused before dispatch.
+/// - Every chain must be compiled for the pool's channel count, cascade input rate and EQ phase
+///   ([`ChannelWorkerPool::eq_phase`](super::ChannelWorkerPool::eq_phase)); a mismatch is refused
+///   before dispatch.
+///
+/// **Linear phase.** In a pool built for [`FilterPhase::Linear`](audigma_dsp::config::FilterPhase) the
+/// chains are FIRs and the stage always delays by `D`
+/// ([`ChannelWorkerPool::eq_stage_delay`](super::ChannelWorkerPool::eq_stage_delay)), with or without a
+/// chain. The same `start` and `F` apply, but to the stage's *output* samples: output sample `k`
+/// carries input `k - D`. The incoming chain has the full input history instead of zero states (no
+/// ring-up), and no bank rule applies: only the ids of the two paths matter between dispatches. To
+/// switch on a content boundary at EQ-site input sample `n`, use `start = n + D`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EqControls<'a> {
     /// The chain this dispatch runs; `None` runs no EQ, bit-identical to a pipeline without the stage.

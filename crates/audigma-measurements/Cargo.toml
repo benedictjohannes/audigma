@@ -16,5 +16,6 @@ path = "src/main.rs"
 audigma-dsp = { path = "../audigma-dsp" }
 audigma-settings = { path = "../audigma-settings" }
 audigma-engine = { path = "../audigma-engine" }
+rtrb = { workspace = true }
 # Only the CPU topology / affinity code is used (benchmark pinning), not the live backends.
 audigma-io = { path = "../audigma-io", default-features = false }

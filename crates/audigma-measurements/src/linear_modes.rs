@@ -14,7 +14,9 @@
 //! - `src-tables`: the bank a `PolyphaseResampler` builds for `--src-mode/--in-hz/--out-hz`, row-major.
 //! - `eq-impulse`: unit impulse through `CompiledEq::process` (per channel, in blocks) for `--filters`
 //!   (+ `--overlay`) at `--rate-hz`; the JSON adds the chain's preamp, peak and its own `|H|` at
-//!   log-spaced FFT bins (method check).
+//!   log-spaced FFT bins (method check). `--eq-phase linear` renders the FIR and runs it on the
+//!   convolver state of the engine's linear EQ stage; the response is then `delay_samples` (`D`) behind
+//!   the zero-phase one, and `check_mag` is the analytic target the FIR is held to.
 //! - `convolution-impulse`: a deterministic test IR (`--ir-kind minimum|linear|boost`) built at `--in-hz`,
 //!   resampled to `--out-hz` (`resample_ir`), compiled (`Auto` and `Fixed(0)`) and a unit impulse run through
 //!   `Convolver::process` in alternating 37- and 256-sample calls. The bin holds, in order: the source IR, the
@@ -24,10 +26,14 @@ use std::f64::consts::PI;
 use std::fs::File;
 use std::io::Write;
 
-use audigma_dsp::convolution::{CompiledConvolution, Convolver, resample_ir};
+use audigma_dsp::convolution::{
+    CompiledConvolution, Convolver, ConvolverState, Crossfade, FadePath, block_size_for_rate,
+    resample_ir,
+};
 use audigma_dsp::{
     Apodization, CompiledEq, EQ_MAX_SECTIONS_PER_CHANNEL, EqFilter, EqFilterType, FilterPhase,
     HalfBandCascade, PcmRateHz, PolyphaseResampler, PreampMode, SvfState,
+    linear_stage_delay_samples, linear_taps,
 };
 
 /// Modes handled by this module.
@@ -79,6 +85,8 @@ struct Args {
     eq_preamp: PreampMode,
     /// `None` = auto.
     eq_frames: Option<usize>,
+    /// `eq-impulse`: `minimum` (the SVF chain) or `linear` (the FIR on the convolver state).
+    eq_phase: FilterPhase,
     ir_kind: String,
 }
 
@@ -104,6 +112,7 @@ fn parse(args: &[String]) -> Args {
         eq_positions: vec!["FL".to_string()],
         eq_preamp: PreampMode::Auto,
         eq_frames: None,
+        eq_phase: FilterPhase::Minimum,
         ir_kind: "minimum".to_string(),
     };
     let mut i = 1;
@@ -154,6 +163,13 @@ fn parse(args: &[String]) -> Args {
                 a.eq_preamp = match val.as_str() {
                     "auto" => PreampMode::Auto,
                     db => PreampMode::Fixed(db.parse().expect("Invalid preamp")),
+                }
+            }
+            "--eq-phase" => {
+                a.eq_phase = match val.as_str() {
+                    "linear" => FilterPhase::Linear,
+                    "minimum" => FilterPhase::Minimum,
+                    other => panic!("Unknown eq-phase: {other}"),
                 }
             }
             "--frames" => {
@@ -433,26 +449,60 @@ fn eq_impulse(a: &Args) {
         &a.eq_positions,
         rate,
         a.eq_preamp,
-        audigma_dsp::FilterPhase::Minimum,
+        a.eq_phase,
     )
     .unwrap_or_else(|e| panic!("EQ compile failed: {e}"));
     let channels = a.eq_positions.len();
 
-    // One response per channel, recorded block by block through the production processing path.
+    // One response per channel, recorded block by block through the production processing path: the
+    // SVF chain for minimum phase, the engine's `ConvolverState` (the linear EQ stage's state, built
+    // as the stage builds it) for linear phase, where no chain is the delay path.
     let mut out: Vec<Vec<f64>> = vec![Vec::new(); channels];
     let mut states = vec![[SvfState::ZERO; EQ_MAX_SECTIONS_PER_CHANNEL]; channels];
+    let mut linear_states: Vec<ConvolverState> = match a.eq_phase {
+        FilterPhase::Linear => (0..channels)
+            .map(|_| {
+                ConvolverState::new(
+                    block_size_for_rate(rate.get()),
+                    32,
+                    linear_stage_delay_samples(rate),
+                )
+            })
+            .collect(),
+        FilterPhase::Minimum => Vec::new(),
+    };
     let mut block = [0.0f64; EQ_BLOCK];
+    let mut dry = [0.0f64; EQ_BLOCK];
     let mut frames = 0;
     loop {
         let mut block_peak = 0.0f64;
         for (ch, response) in out.iter_mut().enumerate() {
-            block.fill(0.0);
+            dry.fill(0.0);
             if frames == 0 {
-                block[0] = 1.0;
+                dry[0] = 1.0;
             }
-            if let Some(eq) = &eq {
-                let processed = eq.process(ch, &mut states[ch], &mut block);
-                debug_assert!(processed, "minimum-phase chain");
+            match a.eq_phase {
+                FilterPhase::Minimum => {
+                    block = dry;
+                    if let Some(eq) = &eq {
+                        let processed = eq.process(ch, &mut states[ch], &mut block);
+                        assert!(processed, "minimum-phase chain");
+                    }
+                }
+                FilterPhase::Linear => {
+                    let current = match &eq {
+                        Some(eq) => FadePath::Filter {
+                            filter: eq.fir_filter(ch).expect("linear chain").as_ref(),
+                            id: eq.id(),
+                        },
+                        None => FadePath::Delay,
+                    };
+                    let plan = Crossfade {
+                        current,
+                        incoming: None,
+                    };
+                    linear_states[ch].process_fade(&plan, 0, &dry, &mut block);
+                }
             }
             block_peak = block_peak.max(block.iter().fold(0.0, |m, x| m.max(x.abs())));
             response.extend_from_slice(&block);
@@ -522,8 +572,17 @@ fn eq_impulse(a: &Args) {
     write_json(
         &a.out_json,
         &format!(
-            r#"{{"mode":"eq-impulse","rate_hz":{},"positions":[{}],"frames":{},"compiled":{},"preamp_db":{},"peak_gain_db":{},"overlay_active":{},"filters":{},"overlay":{},"check_bins":[{}],"check_mag":[{}]}}"#,
+            r#"{{"mode":"eq-impulse","rate_hz":{},"eq_phase":"{}","delay_samples":{},"taps":{},"positions":[{}],"frames":{},"compiled":{},"preamp_db":{},"peak_gain_db":{},"overlay_active":{},"filters":{},"overlay":{},"check_bins":[{}],"check_mag":[{}]}}"#,
             rate.get(),
+            phase_name(a.eq_phase),
+            match a.eq_phase {
+                FilterPhase::Linear => linear_stage_delay_samples(rate),
+                FilterPhase::Minimum => 0,
+            },
+            match a.eq_phase {
+                FilterPhase::Linear => linear_taps(rate),
+                FilterPhase::Minimum => 0,
+            },
             positions.join(","),
             frames,
             eq.is_some(),

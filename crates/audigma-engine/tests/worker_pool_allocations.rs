@@ -90,6 +90,7 @@ fn test_dsd_subtiles_allocate_nothing_in_steady_state() {
         assert!(pool.total_overload_count() > 0);
     }
     check_input_dsp_allocations();
+    check_linear_eq_allocations();
 }
 
 // Keep all accounting in the same test: concurrent test setup would otherwise
@@ -244,4 +245,102 @@ fn check_input_dsp_allocations() {
         assert_eq!(ALLOCATIONS.load(Ordering::Relaxed), 0);
         assert!(pool.total_overload_count() > 0);
     }
+}
+
+/// The linear-phase EQ stage: switching chains, every kind of fade (between chains, to and from no
+/// EQ, scheduled ahead, ending and promoting) and a reset, in steady state. The convolver state is built
+/// with the pool and the chains are compiled before the accounting, as a caller does off the real-time
+/// thread.
+fn check_linear_eq_allocations() {
+    let mut pool = ChannelWorkerPool::new_with_input(
+        2,
+        FilterPhase::Linear,
+        AppliedApodization::Off,
+        1,
+        PcmRateHz::PCM_44100,
+        512,
+        None,
+        Some(InputDspConfig {
+            pcm_decimation_stages: 0,
+            dsd: None,
+            resampling: InputResampling::None,
+        }),
+        None,
+        TileProcessorExtras {
+            convolution: None,
+            eq_phase: FilterPhase::Linear,
+        },
+    )
+    .unwrap();
+    let chain = |freq_hz: f64| {
+        let mut peak = EqFilter::new(EqFilterType::Peaking, freq_hz);
+        peak.gain_db = Some(6.0);
+        CompiledEq::compile(
+            &[peak],
+            None,
+            &["FL", "FR"],
+            PcmRateHz::PCM_44100,
+            PreampMode::Auto,
+            FilterPhase::Linear,
+        )
+        .unwrap()
+    };
+    let (first, second) = (chain(1_000.0), chain(3_000.0));
+    let pcm = [0.1; 2048];
+    let gains = [FrameGain::Preserve; 512];
+    let run = |pool: &mut ChannelWorkerPool, frames: usize, eq: EqControls<'_>| {
+        let out = pool.pcm_baseband_frames(frames).unwrap();
+        pool.process_input_pcm(
+            &[&pcm[..frames], &pcm[..frames]],
+            InputTileControls {
+                frame_gains: &gains[..out],
+                gain: GainRamp::constant(1.0),
+                drift_ppm: 0.0,
+                eq,
+                loudness: None,
+                crossfeed: None,
+            },
+        )
+        .unwrap();
+    };
+    let fade = pool.eq_fade_samples() as i64;
+    assert!(fade > 512);
+    let sequence = |pool: &mut ChannelWorkerPool| {
+        // Chain switches without a fade (a burst rebuilds the path each time), dispatch sizes that
+        // are not a block multiple.
+        for (n, frames) in [0, 1, 7, 31, 511, 512, 300].into_iter().enumerate() {
+            let eq = [first.as_ref(), None, second.as_ref()][n % 3];
+            run(pool, frames, EqControls::current(eq));
+        }
+        // First -> second: starts mid-dispatch, runs over several dispatches, then the promotion;
+        // second -> no EQ and no EQ -> first the same way; one fade scheduled ahead of its dispatch.
+        let steps = [
+            EqControls::fading(first.as_ref(), second.as_ref(), 100),
+            EqControls::fading(first.as_ref(), second.as_ref(), 100 - 512),
+            EqControls::fading(first.as_ref(), second.as_ref(), 100 - 1024),
+            EqControls::current(second.as_ref()),
+            EqControls::fading(second.as_ref(), None, 50),
+            EqControls::fading(second.as_ref(), None, 50 - 512),
+            EqControls::fading(second.as_ref(), None, 50 - 1024),
+            EqControls::current(None),
+            EqControls::fading(None, first.as_ref(), 30),
+            EqControls::fading(None, first.as_ref(), 30 - 512),
+            EqControls::fading(None, first.as_ref(), 30 - 1024),
+            EqControls::current(first.as_ref()),
+            EqControls::fading(first.as_ref(), second.as_ref(), 4 * 512 + fade),
+        ];
+        for eq in steps {
+            run(pool, 512, eq);
+        }
+    };
+    // Warm-up: the first pass may fault in lazily initialised library state.
+    sequence(&mut pool);
+    ALLOCATIONS.store(0, Ordering::Relaxed);
+    ENABLED.store(true, Ordering::Relaxed);
+    sequence(&mut pool);
+    pool.reset_output().unwrap();
+    pool.reset().unwrap();
+    run(&mut pool, 512, EqControls::current(first.as_ref()));
+    ENABLED.store(false, Ordering::Relaxed);
+    assert_eq!(ALLOCATIONS.load(Ordering::Relaxed), 0);
 }

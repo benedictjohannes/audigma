@@ -1729,8 +1729,9 @@ pub enum StreamExitReason {
 const LIFECYCLE_FADE_FRAMES: usize = 256;
 
 /// The part of the stop/rate-switch drain that clears the SRC and the interpolation cascade, in
-/// frames of the decimated input. A convolution's own delay is added on top of it
-/// ([`ChannelWorkerPool::convolution_drain_frames`]), so with no convolution the drain is exactly
+/// frames of the decimated input. The delay of the stages ahead of the cascade (a linear-phase EQ
+/// and a convolution) is added on top of it ([`ChannelWorkerPool::pre_cascade_drain_frames`]), so
+/// with neither the drain is exactly
 /// this plus the fade.
 const DRAIN_BASE_FRAMES: usize = 256;
 
@@ -1869,6 +1870,12 @@ impl LivePipeline {
     /// there is none.
     pub fn eq(&self) -> Option<&CompiledEq> {
         self.eq.as_deref()
+    }
+
+    /// [`Self::eq`] as the shared chain, so a caller that compiled this pipeline only to check a
+    /// configuration can publish the same chain instead of compiling it again.
+    pub fn eq_shared(&self) -> Option<Arc<CompiledEq>> {
+        self.eq.clone()
     }
 
     /// Sets or replaces the thread initialization hook for channel worker threads.
@@ -2108,6 +2115,7 @@ impl LivePipeline {
         let mut eq_resolver = EqResolver::new(
             self.eq.clone(),
             processor.cascade_input_rate(),
+            processor.eq_phase(),
             processor.channels(),
             processor.eq_fade_samples(),
         );
@@ -2185,10 +2193,11 @@ impl LivePipeline {
             _ => None,
         };
 
-        // The drain clears the fade, the cascade and, with a convolution, the stage's own delay.
+        // The drain clears the fade, the cascade and the delay of every stage ahead of it that
+        // delays by whole blocks (the linear-phase EQ and the convolution).
         let mut lifecycle = LifecycleController::new(
             carrier,
-            DRAIN_BASE_FRAMES + processor.convolution_drain_frames(),
+            DRAIN_BASE_FRAMES + processor.pre_cascade_drain_frames(),
             LIFECYCLE_FADE_FRAMES,
         );
         let _ = lifecycle.start();

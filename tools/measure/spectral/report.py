@@ -28,6 +28,10 @@ FAMILIES = {
         "Parametric EQ",
         "Parametric EQ sections as realised (`CompiledEq`, impulse through the processing path) against the analog prototype at the six cascade input rates; method check; auto-preamp; the production DSD chain's quality anchors with a boosting preset.",
     ),
+    "equalizer_linear": (
+        "Linear-phase EQ",
+        "Linear-phase EQ FIRs as rendered (`eq-impulse --eq-phase linear`, impulse through the engine's convolver state) against the analog prototype at 44.1 and 48 kHz, by bandwidth class; Type I symmetry; auto-preamp.",
+    ),
     "convolution": (
         "Convolution",
         "Per-channel FIR convolution (`audigma_dsp::convolution`): Convolver output against the delayed taps, IR resampling (magnitude, group delay, DC gain) against the source IR, auto-preamp on a dense grid.",

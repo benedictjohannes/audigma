@@ -78,7 +78,7 @@ fn resolver_neither_allocates_nor_frees() {
     let slot: EqSlot = Mutex::new(None);
     let generation = AtomicU64::new(0);
     let (mut tx, mut rx) = RingBuffer::<Arc<CompiledEq>>::new(16);
-    let mut resolver = EqResolver::new(Some(c0), rate, 2, fade);
+    let mut resolver = EqResolver::new(Some(c0), rate, audigma_dsp::FilterPhase::Minimum, 2, fade);
 
     // The apply thread's publishes, in order: the loop thread must see exactly these chains.
     let publish = |chain: Option<Arc<CompiledEq>>| {

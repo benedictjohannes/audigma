@@ -28,6 +28,8 @@ Writes one report per measurement family to docs/measurements/ plus an index (RE
   anchors (Design.md §8.6) of the production DSD chain with a boosting preset at its auto-preamp (harness mode dsd-chain).
 - convolution.md: per-channel FIR convolution (Convolver, IR resampling, DC gain, auto-preamp) through the harness mode
   convolution-impulse, against time-domain and DTFT references.
+- equalizer_linear.md: the linear-phase EQ's rendered FIRs (harness mode eq-impulse --eq-phase linear) against the scipy analog
+  prototype at 44.1 and 48 kHz with the stated bounds, Type I symmetry and the auto-preamp.
 Usage:
     uv run tools/measure/measure_spectral.py                       # all spectral families + index
     uv run tools/measure/measure_spectral.py --only resampler      # one family; the index is not updated
@@ -50,6 +52,7 @@ from spectral import (  # noqa: E402
     convolution,
     direct,
     eq_anchors,
+    linear_eq,
     oracle,
     parametric_eq,
     presets,
@@ -71,6 +74,7 @@ SPECTRAL_FAMILIES = [
     "presets",
     "remodulation",
     "equalizer",
+    "equalizer_linear",
     "convolution",
 ]
 
@@ -204,6 +208,13 @@ def main():
         headlines["equalizer"] = (
             f"{eq_anchors.headline(a_sec.failures)}; {parametric_eq.headline(eq, failures['equalizer'])}"
         )
+
+    if "equalizer_linear" in families or full:
+        lin = linear_eq.run(harness_bin)
+        lin_sec = linear_eq.render(lin)
+        report.write_family("equalizer_linear", [lin_sec])
+        failures["equalizer_linear"] = lin_sec.failures
+        headlines["equalizer_linear"] = linear_eq.headline(lin, lin_sec.failures)
 
     if "convolution" in families or full:
         conv = convolution.run(harness_bin)
