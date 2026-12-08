@@ -212,6 +212,7 @@ fn resolved(s: &Settings, path: &str) -> Option<Value> {
         "resampler.max_clock_drift_ppm" => json!(s.resolved_max_clock_drift_ppm()),
         "logging.rt_report_interval_ms" => json!(s.logging.as_ref()?.rt_report_interval_ms()),
         "eq.enabled" => json!(s.eq_config().enabled()),
+        "eq.phase" => to(&s.eq_config().phase()),
         "convolution.enabled" => json!(s.convolution_config().enabled()),
         "loudness.enabled" => json!(s.loudness().enabled),
         "crossfeed.enabled" => json!(s.crossfeed.clone().unwrap_or_default().enabled),

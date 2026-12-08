@@ -836,6 +836,8 @@ impl ConvolutionTelemetry {
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LatencyTelemetry {
     pub input_ms: f64,
+    /// Zero for a minimum-phase EQ.
+    pub eq_ms: f64,
     /// Zero without a convolution.
     pub convolution_ms: f64,
     pub cascade_ms: f64,
@@ -847,6 +849,7 @@ impl LatencyTelemetry {
     pub fn of(latency: &PipelineLatency) -> Self {
         Self {
             input_ms: latency.input.seconds * 1e3,
+            eq_ms: latency.eq.seconds * 1e3,
             convolution_ms: latency.convolution.seconds * 1e3,
             cascade_ms: latency.cascade.seconds * 1e3,
             total_ms: latency.total.seconds * 1e3,
@@ -1963,7 +1966,7 @@ impl LivePipeline {
             }),
             TileProcessorExtras {
                 convolution: self.convolution.as_deref(),
-                ..TileProcessorExtras::default()
+                eq_phase: self.settings.eq_config().phase(),
             },
         )?;
         pool.latency(raw_dsd)
@@ -2064,7 +2067,7 @@ impl LivePipeline {
             input_config,
             TileProcessorExtras {
                 convolution: self.convolution.as_deref(),
-                ..TileProcessorExtras::default()
+                eq_phase: self.settings.eq_config().phase(),
             },
             self.worker_setup.clone(),
         )?;

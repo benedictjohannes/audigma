@@ -802,6 +802,7 @@ mod tests {
     fn the_latency_line_splits_the_total() {
         let l = audigma_engine::LatencyTelemetry {
             input_ms: 0.94,
+            eq_ms: 0.0,
             convolution_ms: 5.3,
             cascade_ms: 0.06,
             total_ms: 6.3,

@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 
 use audigma_dsp::{
     CompiledEq, EQ_DEFAULT_Q, EQ_FC_CLAMP_FRACTION, EQ_MAX_FILTERS_PER_PRESET, EqError, EqFilter,
-    EqFilterType, EqSlot, FilterProblem, GRAPHIC_SLIDER_LIMIT_DB, GraphicLayout, PcmRateHz,
-    PreampMode,
+    EqFilterType, EqSlot, FilterPhase, FilterProblem, GRAPHIC_SLIDER_LIMIT_DB, GraphicLayout,
+    PcmRateHz, PreampMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,8 @@ pub const EQ_SLOT_OFF: &str = "off";
 pub struct EqConfig {
     /// Global bypass (default `true`). Presets and slots stay set while it is `false`.
     pub enabled: Option<bool>,
+    /// Phase characteristic of every EQ chain (default `minimum`, read through [`EqConfig::phase`]).
+    pub phase: Option<FilterPhase>,
     /// Preset name, or `"off"` (read through [`EqConfig::slot`]).
     pub primary: Option<String>,
     /// Preset name, or `"off"` (read through [`EqConfig::slot`]).
@@ -187,6 +189,7 @@ impl EqPreset {
 /// `[eq]` with every key unset, for a configuration without the section.
 static NO_EQ: EqConfig = EqConfig {
     enabled: None,
+    phase: None,
     primary: None,
     overlay: None,
     presets: BTreeMap::new(),
@@ -196,6 +199,11 @@ impl EqConfig {
     /// `enabled` (default `true`).
     pub fn enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
+    }
+
+    /// `phase` (default [`FilterPhase::Minimum`]).
+    pub fn phase(&self) -> FilterPhase {
+        self.phase.unwrap_or(FilterPhase::Minimum)
     }
 
     /// The preset name `slot` selects: `None` when the key is missing or `"off"`.
@@ -497,7 +505,7 @@ impl Settings {
             channel_positions,
             rate,
             preamp,
-            audigma_dsp::FilterPhase::Minimum,
+            eq.phase(),
         )
         .map_err(|e| {
             let name = |slot| match slot {

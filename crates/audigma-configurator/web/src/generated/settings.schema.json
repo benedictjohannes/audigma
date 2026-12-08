@@ -352,6 +352,16 @@
             "null"
           ]
         },
+        "phase": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FilterPhase"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "presets": {
           "type": "object",
           "additionalProperties": {

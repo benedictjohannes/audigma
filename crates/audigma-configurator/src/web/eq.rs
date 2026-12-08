@@ -396,6 +396,7 @@ mod tests {
     ) -> EqConfig {
         EqConfig {
             enabled: None,
+            phase: None,
             primary: primary.map(str::to_string),
             overlay: overlay.map(str::to_string),
             presets: presets

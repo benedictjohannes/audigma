@@ -583,17 +583,20 @@ fn crossfeed(o: &CrossfeedConfig, n: &CrossfeedConfig, w: &mut Walk) {
     w.key("crossfeed.feed_db", Live, o.feed_db, n.feed_db);
 }
 
-/// Every `[eq]` key is published to the running pipeline, which crossfades to the new chain.
-/// The slots compare by the preset they select, so `"off"` and a missing key are no change.
+/// Every `[eq]` key but `phase` is published to the running pipeline, which crossfades to the new
+/// chain. The slots compare by the preset they select, so `"off"` and a missing key are no change.
+/// `phase` changes the EQ stage's latency, so it rebuilds.
 fn eq(o: &EqConfig, n: &EqConfig, w: &mut Walk) {
     use ApplyTier::*;
     let EqConfig {
         enabled: _,
+        phase: _,
         primary: _,
         overlay: _,
         presets: _,
     } = o;
     w.key("eq.enabled", Live, o.enabled(), n.enabled());
+    w.key("eq.phase", Rebuild, o.phase(), n.phase());
     w.key_by(
         "eq.primary",
         Live,

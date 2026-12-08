@@ -68,6 +68,7 @@ fn with_presets(mut settings: Settings, primary: &str) -> Settings {
     center.channels = Some(vec!["FC".into()]);
     settings.eq = Some(EqConfig {
         enabled: None,
+        phase: None,
         primary: Some(primary.into()),
         overlay: None,
         presets: BTreeMap::from([

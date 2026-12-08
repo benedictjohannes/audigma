@@ -7,7 +7,7 @@ summary = "Parametric EQ presets and the two slots that select them."
 description = """
 Named presets of parametric filters, and two slots that pick which presets run: `primary` (for example a headphone correction) and `overlay` (for example a taste or content EQ on top). Both run as one chain at the rate the upsampling cascade starts from (the source rate for most PCM, the decimated rate for DSD and high-rate PCM), with an automatic preamp that keeps the chain from adding gain at any frequency.
 
-Every change here takes effect while playing, with a short crossfade.
+Every change here takes effect while playing, with a short crossfade, except `phase`, which rebuilds the pipeline.
 """
 
 [[field]]
@@ -20,6 +20,29 @@ Turning it off bypasses the EQ without changing the slots or the presets, so tur
 With EQ off, or with no slot set, there is no EQ stage at all and the output is bit-identical to a configuration without this section.
 """
 default = true
+
+[[field]]
+key = "phase"
+apply = "rebuild"
+summary = "Phase response of every EQ chain."
+description = """
+Applies to every preset and both slots. The level response is the same in both modes; only the timing differs.
+
+With `linear`, every filter whose bandwidth (`freq_hz / q`) is below 20 Hz is realised less accurately, and an `all-pass` filter has no effect; `audigma config explain` lists the filters this affects.
+"""
+default = "minimum"
+
+[[field.options]]
+key = "minimum"
+label = "Minimum phase"
+summary = "No added delay; phase shifts around each filter."
+description = "Each filter shifts the phase near its frequency, as an analog equalizer does. The EQ adds no delay."
+
+[[field.options]]
+key = "linear"
+label = "Linear phase"
+summary = "No phase shift; pre-ringing; about 0.2 s of delay."
+description = "All frequencies stay time-aligned, but a filter rings before transients as well as after them. The EQ adds about 197 ms of delay for 44.1 kHz-family rates and 181 ms for 48 kHz-family rates, also while no preset is selected, so switching presets never changes the delay."
 
 [[field]]
 key = "primary"

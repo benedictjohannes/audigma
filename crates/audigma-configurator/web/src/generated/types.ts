@@ -2,6 +2,7 @@
 
 
 export type ConvolutionChannel = (string | PinnedFile)
+export type FilterPhase = ("linear" | "minimum")
 export type EqFilterType = ("peaking" | "low-shelf" | "high-shelf" | "low-pass" | "high-pass" | "notch" | "all-pass")
 export type GraphicLayout = ((4 | 5 | 6 | 7 | 8 | 10 | 15 | 31) | ("4" | "5" | "6" | "7" | "8" | "10" | "15" | "31" | "10_winamp" | "6_spotify"))
 export type InputBackend = "pipewire"
@@ -62,6 +63,7 @@ variant?: ("bauer" | "meier")
 export interface EqConfig {
 enabled?: (boolean | null)
 overlay?: (string | null)
+phase?: (FilterPhase | null)
 presets?: {
 [k: string]: EqPreset
 }

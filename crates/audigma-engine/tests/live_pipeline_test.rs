@@ -439,6 +439,7 @@ fn live_pipeline_compiles_the_eq_for_the_running_rate_and_positions() {
     settings.input.as_mut().unwrap().channel_positions = Some(vec!["FR".into(), "FL".into()]);
     settings.eq = Some(EqConfig {
         enabled: None,
+        phase: None,
         primary: Some("left".into()),
         overlay: None,
         presets: [(

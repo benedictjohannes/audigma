@@ -565,7 +565,7 @@ impl OfflinePipeline {
         };
 
         let target_dsd = topology.target_dsd_config(&plan.dsp_config);
-        let eq_phase = TileProcessorExtras::default().eq_phase;
+        let eq_phase = settings.eq_config().phase();
 
         let processor = TileProcessor::new_with_input(
             2,
