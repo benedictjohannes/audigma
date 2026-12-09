@@ -518,6 +518,7 @@ fn dispatch(
         loudness: None,
         crossfeed: None,
         hook: audigma_engine::HookControls::none(),
+        dsd_safety_margin_db: 0.0,
     };
     if signals.raw_dsd {
         let inputs = [&signals.dsd[0][..size], &signals.dsd[1][..size]];
@@ -970,6 +971,7 @@ fn incoming_chain_must_match_the_pool_channels_and_rate() {
                 loudness: None,
                 crossfeed: None,
                 hook: audigma_engine::HookControls::none(),
+                dsd_safety_margin_db: 0.0,
             },
         )
     };

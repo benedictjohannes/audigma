@@ -57,7 +57,15 @@ pub fn measure_true_peak_pass1(
 
     let mult = processor.rate_multiplier();
     let linear_gain = DspConfiguration::compute_linear_gain(gain_db, false);
-    let mut feeder = InputFeeder::new(processor, raw_dsd, eq, loudness, crossfeed, hook);
+    let mut feeder = InputFeeder::new(
+        processor,
+        raw_dsd,
+        eq,
+        loudness,
+        crossfeed,
+        hook,
+        dsp_config.safety_margin_db,
+    );
     let mut max_peak = 0.0f64;
     let mut total_frames = 0u64;
 

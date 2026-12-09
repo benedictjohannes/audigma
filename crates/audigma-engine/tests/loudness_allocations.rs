@@ -104,6 +104,7 @@ fn moving_loudness_allocates_nothing_in_steady_state() {
                 loudness,
                 crossfeed: None,
                 hook: audigma_engine::HookControls::none(),
+                dsd_safety_margin_db: 0.0,
             },
         )
         .unwrap();

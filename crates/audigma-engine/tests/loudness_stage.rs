@@ -96,6 +96,7 @@ fn run_with_gain(
             loudness,
             crossfeed: None,
             hook: audigma_engine::HookControls::none(),
+            dsd_safety_margin_db: 0.0,
         };
         processor
             .process_input_pcm_interpolated(&[block], controls)

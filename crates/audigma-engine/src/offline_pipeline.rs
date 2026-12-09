@@ -29,7 +29,7 @@ use audigma_dsp::config::{
 use audigma_dsp::crossfeed::CrossfeedParams;
 use audigma_dsp::ftz::ScopedFtzDaz;
 use audigma_dsp::rates::PcmRateHz;
-use audigma_dsp::{CompiledEq, PreampMode};
+use audigma_dsp::{CompiledEq, LimiterStats, PreampMode};
 use audigma_format::dop::DopPacker;
 use audigma_format::dsd_u32::{STEREO_DSD_U32_FRAME_BYTES, pack_stereo_dsd_u32_be};
 use audigma_format::dsf::{DsfBitOrder, DsfPadMode};
@@ -80,6 +80,12 @@ pub struct OfflineReport {
     pub applied_gain_db: f64,
     /// Cumulative count of modulator overload events.
     pub overload_count: u64,
+    /// The safety limiter's figures per channel (left, right), `None` when it was off
+    /// ([`OfflinePipeline::with_limiter`], [`crate::ChannelWorkerPool::channel_limiter_stats`]).
+    pub limiter: Option<[LimiterStats; 2]>,
+    /// PCM samples written above full scale per channel (left, right): clipped for integer formats,
+    /// verbatim for float ones ([`PcmQuantizer::over_counts`]). Zero for DSD targets.
+    pub pcm_over_counts: [u64; 2],
     /// Total conversion wall-clock time in milliseconds.
     pub elapsed_ms: u64,
 }
@@ -401,6 +407,17 @@ impl<'a> ContainerWriter<'a> {
         Ok(())
     }
 
+    /// Samples above full scale written so far, per channel (zero for DSD containers).
+    fn pcm_over_counts(&self) -> [u64; 2] {
+        let counts = match self {
+            Self::Wav(w) => w.over_counts(),
+            Self::Flac(w) => w.over_counts(),
+            Self::RawPcm { quantizer, .. } => quantizer.over_counts(),
+            _ => return [0; 2],
+        };
+        [counts[0], counts[1]]
+    }
+
     fn finalize(self) -> Result<(u64, u64), EngineError> {
         match self {
             Self::Dsf(w) => {
@@ -510,6 +527,8 @@ pub struct OfflinePipeline {
     hooks: Option<Arc<dyn HookFactory>>,
     /// Owned hook controls lent to every dispatch.
     hook_controls: OfflineHookControls,
+    /// Whether the processor runs the safety limiter ([`Self::with_limiter`]).
+    limiter: bool,
 }
 
 impl OfflinePipeline {
@@ -601,6 +620,7 @@ impl OfflinePipeline {
                 convolution: None,
                 eq_phase,
                 hooks: None,
+                limiter: false,
             },
         )?;
         let mult = processor.rate_multiplier();
@@ -621,6 +641,7 @@ impl OfflinePipeline {
             convolution: None,
             hooks: None,
             hook_controls: OfflineHookControls::default(),
+            limiter: false,
         })
     }
 
@@ -722,6 +743,7 @@ impl OfflinePipeline {
                 convolution,
                 eq_phase: self.eq_phase,
                 hooks,
+                limiter: self.limiter,
             },
         )
     }
@@ -759,6 +781,23 @@ impl OfflinePipeline {
         self.reconfigure_processor(convolution.as_ref(), Some(factory.as_ref()))?;
         self.hooks = Some(factory);
         self.hook_controls = controls;
+        Ok(self)
+    }
+
+    /// Runs the safety limiter at the cascade output ([`TileProcessorExtras::limiter`]), with the
+    /// ceiling of the plan's safety margin, preserving any configured convolution and hooks.
+    /// Rebuilds the processor's per-rate state on the calling thread, keeping the worker threads.
+    ///
+    /// Its delay is discarded at the start and flushed at the end like every other stage's, so the
+    /// output keeps its length and alignment. Two-pass peak analysis measures ahead of it.
+    ///
+    /// # Errors
+    /// As [`TileProcessor::reconfigure`].
+    pub fn with_limiter(mut self, enabled: bool) -> Result<Self, EngineError> {
+        self.limiter = enabled;
+        let convolution = self.convolution.clone();
+        let hooks = self.hooks.clone();
+        self.reconfigure_processor(convolution.as_ref(), hooks.as_deref())?;
         Ok(self)
     }
 
@@ -957,6 +996,7 @@ impl OfflinePipeline {
             loudness,
             crossfeed,
             hook_controls,
+            self.plan.dsp_config.safety_margin_db,
         );
         let mut total_input_frames = 0u64;
 
@@ -1007,8 +1047,16 @@ impl OfflinePipeline {
         }
 
         // Step 5: Finalize Container
+        let pcm_over_counts = container_writer.pcm_over_counts();
         let (total_output_frames, total_bytes_written) = container_writer.finalize()?;
         let overload_count = self.processor.total_overload_count();
+        let limiter = self.processor.has_limiter().then(|| {
+            [0, 1].map(|channel| {
+                self.processor
+                    .channel_limiter_stats(channel)
+                    .unwrap_or_default()
+            })
+        });
         let elapsed_ms = start_time.elapsed().as_millis() as u64;
 
         Ok(OfflineReport {
@@ -1026,6 +1074,8 @@ impl OfflinePipeline {
             peak_converged,
             applied_gain_db,
             overload_count,
+            limiter,
+            pcm_over_counts,
             elapsed_ms,
         })
     }

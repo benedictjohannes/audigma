@@ -27,11 +27,18 @@
 //! envelope needs must be at least one dispatch old: with dispatches of at most `K` blocks,
 //! `D = K + A + 1` blocks. The ratio window a call consumes therefore lags the blocks it pushes by
 //! `K`, and the history holds `2K` ratios so the owner's writes never touch what the others read.
+//! Each channel's history is shared with the threads of the other channels: the owner publishes
+//! while they read the older window, so the slots are relaxed atomics and the caller orders a
+//! dispatch's publications before the next dispatch's reads (the engine's dispatch barrier).
 //!
 //! # Exactly 1.0 when idle
 //! The release snaps to 1.0 once it is within [`RELEASE_SNAP`] of it, and the mean is kept as a sum of
 //! deficits `1 - e` recomputed exactly every `A + 1` blocks; with no deficit in the window the gain is
 //! exactly 1.0. So after an engagement the limiter is bit-identical again, not only before the first.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::mem::zeroed;
 
 /// Attack time: the gain ramps down over this long before a peak, and the look-ahead it needs.
 pub const LIMITER_ATTACK_S: f64 = 1e-3;
@@ -149,15 +156,20 @@ impl LimiterStats {
     }
 }
 
-/// One channel's published block ratios, read back as the window a [`Limiter`] consumes.
+/// One channel's published block ratios, read back by every linked channel as the window a
+/// [`Limiter`] consumes.
 ///
-/// Holds `2K` ratios: a call consumes the window `[n - K, n - K + k)` while the owner pushes
-/// `[n, n + k)` (`n` blocks pushed so far, `k <= K`), so the two never share a slot. Ratios before
-/// the first push read as 1.0.
-#[derive(Debug, Clone)]
+/// Holds `2K` ratios. At position `n` ([`Limiter::position`], the blocks the limiter processed so
+/// far) a call of `k <= K` blocks consumes the window `[n - K, n - K + k)` and publishes
+/// `[n, n + k)`, so the two never share a slot. Ratios before the first push read as 1.0.
+///
+/// Shared across threads: the owner pushes through `&self` while the other channels fold the older
+/// window. The slots are relaxed atomics (`f64` bits), which is enough only because the caller orders
+/// every push before the reads that consume it: in the engine a dispatch publishes and the next one
+/// reads, with the dispatch barrier (release/acquire) between them.
+#[derive(Debug)]
 pub struct LinkHistory {
-    buf: Box<[f64]>,
-    head: usize,
+    buf: Box<[AtomicU64]>,
     lag: usize,
 }
 
@@ -166,44 +178,43 @@ impl LinkHistory {
     pub fn new(config: &LimiterConfig) -> Self {
         config.validate();
         Self {
-            buf: vec![1.0; 2 * config.max_blocks].into_boxed_slice(),
-            head: 0,
+            buf: (0..2 * config.max_blocks)
+                .map(|_| AtomicU64::new(1f64.to_bits()))
+                .collect(),
             lag: config.max_blocks,
         }
     }
 
-    /// Appends the ratios a [`Limiter::process`] call wrote.
+    /// Publishes the ratios a [`Limiter::process`] call at `position` wrote.
     #[inline]
-    pub fn push(&mut self, ratios: &[f64]) {
+    pub fn push(&self, position: u64, ratios: &[f64]) {
         debug_assert!(ratios.len() <= self.lag);
         let len = self.buf.len();
+        let mut at = (position % len as u64) as usize;
         for &r in ratios {
-            self.buf[self.head] = r;
-            self.head = if self.head + 1 == len {
-                0
-            } else {
-                self.head + 1
-            };
+            self.buf[at].store(r.to_bits(), Ordering::Relaxed);
+            at = wrap(at + 1, len);
         }
     }
 
-    /// Folds the ratios of the next `out.len()` blocks a limiter consumes into `out` by minimum.
-    /// Start `out` at 1.0 and fold every linked channel's history into it.
+    /// Folds the ratios a limiter at `position` consumes next (`out.len()` blocks) into `out` by
+    /// minimum. Start `out` at 1.0 and fold every linked channel's history into it.
     #[inline]
-    pub fn min_into(&self, out: &mut [f64]) {
+    pub fn min_into(&self, position: u64, out: &mut [f64]) {
         debug_assert!(out.len() <= self.lag);
         let len = self.buf.len();
-        let mut at = (self.head + len - self.lag) % len;
+        let mut at = ((position + self.lag as u64) % len as u64) as usize;
         for o in out {
-            *o = o.min(self.buf[at]);
-            at = if at + 1 == len { 0 } else { at + 1 };
+            *o = o.min(f64::from_bits(self.buf[at].load(Ordering::Relaxed)));
+            at = wrap(at + 1, len);
         }
     }
 
-    /// Back to no history (every ratio 1.0).
-    pub fn reset(&mut self) {
-        self.buf.fill(1.0);
-        self.head = 0;
+    /// Back to no history (every ratio 1.0), for a limiter [`reset`](Limiter::reset) to position 0.
+    pub fn reset(&self) {
+        for slot in &self.buf {
+            slot.store(1f64.to_bits(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -357,7 +368,8 @@ impl Envelope {
 
 /// One channel's look-ahead peak limiter (module docs).
 ///
-/// Zero allocation after [`Self::new`]; [`Self::reset`] keeps the [`LimiterStats`].
+/// Zero allocation after [`Self::new`], which also faults in the delay line's pages;
+/// [`Self::reset`] keeps the [`LimiterStats`].
 #[derive(Debug, Clone)]
 pub struct Limiter {
     multiplier: usize,
@@ -366,6 +378,8 @@ pub struct Limiter {
     /// `D` blocks of `m` samples; block `n` lives in slot `n mod D`.
     ring: Box<[f64]>,
     slot: usize,
+    /// Blocks processed since construction or the last reset.
+    position: u64,
     /// `s / m` for `s` in `0..m`: the interpolation position of each sample of a block.
     ramp: Box<[f64]>,
     envelope: Envelope,
@@ -387,8 +401,9 @@ impl Limiter {
             multiplier: m,
             max_blocks: config.max_blocks,
             delay_blocks,
-            ring: vec![0.0; delay_blocks * m].into_boxed_slice(),
+            ring: zeroed(0.0, delay_blocks * m).into_boxed_slice(),
             slot: 0,
+            position: 0,
             ramp: (0..m).map(|s| s as f64 / m as f64).collect(),
             envelope: Envelope::new(config),
             stats: LimiterStats::default(),
@@ -412,10 +427,17 @@ impl Limiter {
         self.stats
     }
 
+    /// Blocks processed since construction or the last [`reset`](Self::reset): the position the
+    /// [`LinkHistory`] calls of the next [`process`](Self::process) take.
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
     /// Silences the delay line and returns the gain to 1.0; the stats are kept.
     pub fn reset(&mut self) {
         self.ring.fill(0.0);
         self.slot = 0;
+        self.position = 0;
         self.envelope.reset();
         self.in_over = false;
         self.in_engagement = false;
@@ -423,13 +445,15 @@ impl Limiter {
 
     /// Advances by `k = linked.len()` blocks (`k <= K`).
     ///
-    /// 1. Applies the envelope, driven by `linked` (the window [`LinkHistory::min_into`] gives), to
+    /// 1. Applies the envelope, driven by `linked` (the window [`LinkHistory::min_into`] gives at
+    ///    [`Self::position`]), to
     ///    the `k` delayed blocks and hands them to `emit` as one or two contiguous slices (two where
     ///    the ring wraps; each a whole number of blocks).
     /// 2. Hands the same slots to `fill`, which must overwrite every sample with the next `k * m`
     ///    input samples (the cascade writes its output straight into them).
     /// 3. Scans the new blocks against `ceiling` (linear, finite, positive) and writes their ratios
-    ///    to `ratios` (length `k`), for the caller to publish ([`LinkHistory::push`]).
+    ///    to `ratios` (length `k`), for the caller to publish ([`LinkHistory::push`] at the
+    ///    position before this call).
     ///
     /// Returns what `emit` and `fill` return.
     ///
@@ -504,6 +528,7 @@ impl Limiter {
             slot = wrap(slot + 1, self.delay_blocks);
         }
         self.slot = slot;
+        self.position += k as u64;
         (a, b)
     }
 }
@@ -578,16 +603,17 @@ mod tests {
     ) -> (Vec<Vec<f64>>, Vec<LimiterStats>) {
         let m = config.multiplier;
         let mut limiters: Vec<_> = inputs.iter().map(|_| Limiter::new(config)).collect();
-        let mut histories: Vec<_> = inputs.iter().map(|_| LinkHistory::new(config)).collect();
+        let histories: Vec<_> = inputs.iter().map(|_| LinkHistory::new(config)).collect();
         let mut outputs = vec![Vec::new(); inputs.len()];
         let blocks = inputs[0].len() / m;
         let (mut at, mut call) = (0, 0);
         while at < blocks {
             let k = sizes[call % sizes.len()].min(blocks - at);
             call += 1;
+            let position = limiters[0].position();
             let mut linked = vec![1.0; k];
             for h in &histories {
-                h.min_into(&mut linked);
+                h.min_into(position, &mut linked);
             }
             let mut published = Vec::new();
             for (c, lim) in limiters.iter_mut().enumerate() {
@@ -610,8 +636,8 @@ mod tests {
                 );
                 published.push(ratios);
             }
-            for (h, r) in histories.iter_mut().zip(&published) {
-                h.push(r);
+            for (h, r) in histories.iter().zip(&published) {
+                h.push(position, r);
             }
             at += k;
         }
@@ -670,12 +696,13 @@ mod tests {
                 HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, stages, tile);
             let config = LimiterConfig::new(rate, m, tile);
             let mut lim = Limiter::new(&config);
-            let mut hist = LinkHistory::new(&config);
+            let hist = LinkHistory::new(&config);
             let input: Vec<f64> = (0..n).map(source).collect();
             let mut out = Vec::new();
             for chunk in input.chunks(tile) {
+                let position = lim.position();
                 let mut linked = vec![1.0; chunk.len()];
-                hist.min_into(&mut linked);
+                hist.min_into(position, &mut linked);
                 let mut ratios = vec![0.0; chunk.len()];
                 lim.process(
                     &linked,
@@ -691,7 +718,7 @@ mod tests {
                         cascade.process_tile(&chunk[split..], b).unwrap();
                     },
                 );
-                hist.push(&ratios);
+                hist.push(position, &ratios);
             }
             let peak = out.iter().fold(0.0f64, |p, x| p.max(x.abs()));
             assert!(peak <= ceiling, "peak {peak} above ceiling {ceiling}");

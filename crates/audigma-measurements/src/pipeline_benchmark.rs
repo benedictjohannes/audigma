@@ -464,6 +464,7 @@ fn run(a: &Args) {
             convolution: bank.as_ref(),
             eq_phase: a.eq_phase,
             hooks: None,
+            limiter: false,
         },
     )
     .unwrap_or_else(|e| panic!("Failed to build the processor: {e}"));
@@ -577,6 +578,7 @@ fn run(a: &Args) {
                     loudness,
                     crossfeed: None,
                     hook: audigma_engine::HookControls::none(),
+                    dsd_safety_margin_db: 0.0,
                 };
                 processor
                     .process_input_pcm(&[black_box(block)], controls)
@@ -593,6 +595,7 @@ fn run(a: &Args) {
                     loudness,
                     crossfeed: None,
                     hook: audigma_engine::HookControls::none(),
+                    dsd_safety_margin_db: 0.0,
                 };
                 processor
                     .process_input_dsd(&[black_box(block)], controls)

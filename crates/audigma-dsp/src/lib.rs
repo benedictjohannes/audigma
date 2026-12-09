@@ -13,6 +13,7 @@ pub mod fir;
 pub mod ftz;
 pub mod limiter;
 pub mod loudness;
+mod mem;
 pub mod modulator;
 pub mod quantizer;
 pub mod rates;

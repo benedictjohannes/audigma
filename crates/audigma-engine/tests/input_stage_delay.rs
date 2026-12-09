@@ -88,6 +88,7 @@ fn eq_site(processor: &mut TileProcessor, pcm: &[f64], dsd: &[u8]) -> Vec<f64> {
         loudness: None,
         crossfeed: None,
         hook: audigma_engine::HookControls::none(),
+        dsd_safety_margin_db: 0.0,
     };
     let mut out = Vec::new();
     for block in dsd.chunks(processor.input_dsd_byte_capacity().max(1)) {

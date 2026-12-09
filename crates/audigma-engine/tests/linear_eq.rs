@@ -50,6 +50,7 @@ fn input_pool(phase: FilterPhase) -> ChannelWorkerPool {
             convolution: None,
             eq_phase: phase,
             hooks: None,
+            limiter: false,
         },
     )
     .unwrap()
@@ -68,6 +69,7 @@ fn dispatch(pool: &mut ChannelWorkerPool, eq: EqControls<'_>) -> Result<usize, E
             loudness: None,
             crossfeed: None,
             hook: audigma_engine::HookControls::none(),
+            dsd_safety_margin_db: 0.0,
         },
     )
 }
@@ -144,6 +146,7 @@ fn dsd_free_processor(
             convolution,
             eq_phase: phase,
             hooks: None,
+            limiter: false,
         },
     )
     .unwrap()
@@ -207,6 +210,7 @@ fn without_a_chain_the_pool_delays_by_exactly_d() {
                 convolution: None,
                 eq_phase: phase,
                 hooks: None,
+                limiter: false,
             },
         )
         .unwrap()
@@ -263,25 +267,22 @@ fn drain_covers_the_eq_delay_and_the_convolution_together() {
 
     let off = dsd_free_processor(input, target, FilterPhase::Minimum, None);
     assert_eq!(off.cascade_input_rate(), cascade);
-    assert_eq!(off.pre_cascade_drain_frames(), 0);
+    assert_eq!(off.stage_drain_frames(), 0);
     let eq_only = dsd_free_processor(input, target, FilterPhase::Linear, None);
-    assert_eq!(
-        eq_only.pre_cascade_drain_frames(),
-        (d * 48_000).div_ceil(44_100)
-    );
+    assert_eq!(eq_only.stage_drain_frames(), (d * 48_000).div_ceil(44_100));
     let conv_only = dsd_free_processor(input, target, FilterPhase::Minimum, Some(&bank));
     assert_eq!(
-        conv_only.pre_cascade_drain_frames(),
+        conv_only.stage_drain_frames(),
         ((b + 9) * 48_000).div_ceil(44_100)
     );
     let both = dsd_free_processor(input, target, FilterPhase::Linear, Some(&bank));
     let expected = ((d + b + 9) * 48_000).div_ceil(44_100);
-    assert_eq!(both.pre_cascade_drain_frames(), expected);
+    assert_eq!(both.stage_drain_frames(), expected);
 
     let (base, fade) = (256, 256);
     let mut lifecycle = LifecycleController::new(
         IdleCarrierFormat::Pcm,
-        base + both.pre_cascade_drain_frames(),
+        base + both.stage_drain_frames(),
         fade,
     );
     lifecycle.start().unwrap();

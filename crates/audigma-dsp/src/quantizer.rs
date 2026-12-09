@@ -14,11 +14,17 @@ pub const PCM_DITHER_AMPLITUDE_LSB: f64 = 0.5;
 pub const DEFAULT_PCM_DITHER_SEED: u64 = 12345;
 
 /// Per-channel PCM quantizer with independent dither streams.
+///
+/// It also counts PCM overs per channel: samples with `|x| > 1.0` (above 0 dBFS) before dither, for
+/// every format. Integer formats clip them; float formats still write them verbatim (a float stream
+/// above full scale is legal, and downstream may have headroom), so the count is the only trace.
 #[derive(Debug, Clone)]
 pub struct PcmQuantizer {
     format: SampleFormat,
     /// Empty when dither is off or the format is floating point.
     dithers: Vec<TpdfDither>,
+    /// Samples above full scale, per channel.
+    overs: Vec<u64>,
 }
 
 impl PcmQuantizer {
@@ -47,7 +53,11 @@ impl PcmQuantizer {
         } else {
             Vec::new()
         };
-        Some(Self { format, dithers })
+        Some(Self {
+            format,
+            dithers,
+            overs: vec![0; channels],
+        })
     }
 
     fn is_integer(format: SampleFormat) -> bool {
@@ -62,6 +72,26 @@ impl PcmQuantizer {
         self.format
     }
 
+    /// Samples above full scale (`|x| > 1.0`) seen on each channel so far.
+    pub fn over_counts(&self) -> &[u64] {
+        &self.overs
+    }
+
+    #[inline]
+    fn count_over(&mut self, channel: usize, x: f64) {
+        if x.abs() > 1.0 {
+            self.overs[channel] += 1;
+        }
+    }
+
+    /// Counts `x` like [`Self::quantize`] does and returns it unchanged, for a writer that stores
+    /// float samples itself.
+    #[inline]
+    pub fn pass_float(&mut self, channel: usize, x: f64) -> f64 {
+        self.count_over(channel, x);
+        x
+    }
+
     /// Bytes occupied by one sample of the target format.
     pub fn bytes_per_sample(&self) -> usize {
         match self.format {
@@ -73,9 +103,11 @@ impl PcmQuantizer {
     }
 
     /// Quantizes one sample to the integer code of the target format
-    /// (S16: ±15 bits, S24*: ±23 bits, S32: ±31 bits). Float formats return `0`.
+    /// (S16: ±15 bits, S24*: ±23 bits, S32: ±31 bits) and counts it if it is over. Float formats
+    /// return `0`.
     #[inline]
     pub fn quantize(&mut self, channel: usize, x: f64) -> i32 {
+        self.count_over(channel, x);
         let (scale, lo, hi) = match self.format {
             SampleFormat::S16Le => (32767.0, -32768.0, 32767.0),
             SampleFormat::S24Le | SampleFormat::S24_3Le => (8388607.0, -8388608.0, 8388607.0),
@@ -102,8 +134,14 @@ impl PcmQuantizer {
     #[inline]
     fn push_sample(&mut self, channel: usize, x: f64, out: &mut Vec<u8>) {
         match self.format {
-            SampleFormat::F32 => out.extend_from_slice(&(x as f32).to_le_bytes()),
-            SampleFormat::F64 => out.extend_from_slice(&x.to_le_bytes()),
+            SampleFormat::F32 => {
+                self.count_over(channel, x);
+                out.extend_from_slice(&(x as f32).to_le_bytes());
+            }
+            SampleFormat::F64 => {
+                self.count_over(channel, x);
+                out.extend_from_slice(&x.to_le_bytes());
+            }
             SampleFormat::S16Le => {
                 out.extend_from_slice(&(self.quantize(channel, x) as i16).to_le_bytes());
             }
@@ -224,5 +262,21 @@ mod tests {
         out.clear();
         s24.write_interleaved(&[[1.0f64], [0.0]], &mut out);
         assert_eq!(out, [0xFF, 0xFF, 0x7F, 0x00, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn overs_are_counted_per_channel_for_every_format() {
+        // Full scale itself is not an over; the dither cannot create one (counted before it).
+        let left = [1.0, 1.0 + f64::EPSILON, -1.5, 0.3];
+        let right = [-1.0, 0.99, 2.0, f64::NAN];
+        for format in [SampleFormat::S16Le, SampleFormat::F32, SampleFormat::F64] {
+            let mut quantizer = q(format, DitherType::Tpdf);
+            let mut out = Vec::new();
+            quantizer.write_interleaved(&[left, right], &mut out);
+            assert_eq!(quantizer.over_counts(), &[2, 1], "{format:?}");
+        }
+        let mut float_writer = q(SampleFormat::F32, DitherType::None);
+        assert_eq!(float_writer.pass_float(1, -1.25), -1.25);
+        assert_eq!(float_writer.over_counts(), &[0, 1]);
     }
 }

@@ -1774,10 +1774,10 @@ pub enum StreamExitReason {
 const LIFECYCLE_FADE_FRAMES: usize = 256;
 
 /// The part of the stop/rate-switch drain that clears the SRC and the interpolation cascade, in
-/// frames of the decimated input. The delay of the stages ahead of the cascade (a linear-phase EQ
-/// and a convolution) is added on top of it ([`ChannelWorkerPool::pre_cascade_drain_frames`]), so
-/// with neither the drain is exactly
-/// this plus the fade.
+/// frames of the decimated input. The delay of the stages that delay by whole blocks (a linear-phase
+/// EQ, a convolution, the limiter) is added on top of it
+/// ([`ChannelWorkerPool::stage_drain_frames`]), so with none of them the drain is exactly this plus
+/// the fade.
 const DRAIN_BASE_FRAMES: usize = 256;
 
 /// Long-lived DSP worker pool shared by successive streaming sessions (Design §3.4).
@@ -2020,6 +2020,7 @@ impl LivePipeline {
                 convolution: self.convolution.as_deref(),
                 eq_phase: self.settings.eq_config().phase(),
                 hooks: None,
+                limiter: false,
             },
         )?;
         pool.latency(raw_dsd)
@@ -2122,6 +2123,7 @@ impl LivePipeline {
                 convolution: self.convolution.as_deref(),
                 eq_phase: self.settings.eq_config().phase(),
                 hooks: None,
+                limiter: false,
             },
             self.worker_setup.clone(),
         )?;
@@ -2265,11 +2267,11 @@ impl LivePipeline {
             _ => None,
         };
 
-        // The drain clears the fade, the cascade and the delay of every stage ahead of it that
-        // delays by whole blocks (the linear-phase EQ and the convolution).
+        // The drain clears the fade, the cascade and the delay of every stage that delays by whole
+        // blocks (the linear-phase EQ, the convolution, the limiter).
         let mut lifecycle = LifecycleController::new(
             carrier,
-            DRAIN_BASE_FRAMES + processor.pre_cascade_drain_frames(),
+            DRAIN_BASE_FRAMES + processor.stage_drain_frames(),
             LIFECYCLE_FADE_FRAMES,
         );
         let _ = lifecycle.start();
@@ -2682,6 +2684,9 @@ impl LivePipeline {
                 loudness,
                 crossfeed,
                 hook: HookControls::none(),
+                // `L - M` is published live as the profile headroom (0 for PCM targets).
+                dsd_safety_margin_db: self.plan.dsp_config.max_stable_input_dbfs
+                    - profile_headroom_db,
             };
             let t_dsp0 = Instant::now();
             let proc_len = if read_raw_dsd {

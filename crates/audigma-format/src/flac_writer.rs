@@ -94,6 +94,11 @@ impl<W: Write> FlacEncoder<W> {
         Ok(())
     }
 
+    /// Samples above full scale written so far, per channel ([`PcmQuantizer::over_counts`]).
+    pub fn over_counts(&self) -> &[u64] {
+        self.quantizer.over_counts()
+    }
+
     /// Encodes all accumulated samples and writes the FLAC bitstream to the underlying writer.
     pub fn finalize(mut self) -> Result<u64, FormatError> {
         let mut encoder = Encoder::new(self.sample_rate.get(), 2, self.bits_per_sample as u32)

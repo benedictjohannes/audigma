@@ -40,9 +40,12 @@ use audigma_dsp::convolution::{
     ConvolutionFilter, Convolver, ConvolverState, Crossfade, FadePath, Incoming,
 };
 use audigma_dsp::crossfeed::CrossfeedState;
-use audigma_dsp::fir::HalfBandCascade;
+use audigma_dsp::fir::{FirError, HalfBandCascade};
 use audigma_dsp::ftz::ScopedFtzDaz;
-use audigma_dsp::modulator::Modulator;
+use audigma_dsp::limiter::{
+    Limiter, LimiterConfig, LimiterStats, LinkHistory, PCM_LIMITER_CEILING, dsd_limiter_ceiling,
+};
+use audigma_dsp::modulator::{Modulator, max_stable_input_dbfs};
 use audigma_dsp::rates::{DsdBitRateHz, PcmRateHz};
 use audigma_dsp::{CompiledEq, DcBlocker, EQ_MAX_SECTIONS_PER_CHANNEL, SvfState};
 use input::{InputBounds, InputProcessor};
@@ -539,10 +542,125 @@ impl PreCascade {
     }
 }
 
+/// What the safety limiters of all channels share: every channel's published block ratios, and the
+/// ceiling of the dispatch in flight.
+///
+/// Each channel pushes into its own [`LinkHistory`] and folds all of them; the histories' slots
+/// are relaxed atomics, ordered by the dispatch barrier: a worker's pushes happen before it
+/// publishes its completed generation (release), which the coordinator acquires before it releases
+/// the next target generation, which the other workers acquire before they fold. Within one
+/// dispatch the window a channel folds and the slots any channel pushes never overlap
+/// ([`LinkHistory`]), so no read races a write. The ceiling follows the same order: the
+/// coordinator stores it before it starts a dispatch.
+struct LimiterLink {
+    histories: Box<[LinkHistory]>,
+    /// The linear ceiling of the dispatch in flight, as `f64` bits.
+    ceiling: AtomicU64,
+}
+
+/// One channel's safety limiter at the cascade output, ahead of the modulator or the PCM output
+/// (lagged linking: [`audigma_dsp::limiter`]).
+///
+/// The cascade writes each subtile straight into the limiter's delay line; the delayed blocks go to
+/// the modulator (DSD) or are copied to the channel's PCM output. The interpolate-only dispatches of
+/// two-pass peak analysis bypass it without advancing it, so pass 1 measures the cascade output
+/// ahead of the limiter.
+struct LimiterStage {
+    limiter: Limiter,
+    link: Arc<LimiterLink>,
+    channel: usize,
+    /// The linked ratios of the dispatch in flight, `K` blocks.
+    linked: Vec<f64>,
+    /// The ratios of one subtile, `subtile_frames` blocks.
+    ratios: Vec<f64>,
+}
+
+impl LimiterStage {
+    fn new(
+        config: &LimiterConfig,
+        link: Arc<LimiterLink>,
+        channel: usize,
+        subtile_frames: usize,
+    ) -> Self {
+        let mut linked = vec![0.0; config.max_blocks];
+        let mut ratios = vec![0.0; subtile_frames];
+        pretouch(&mut linked);
+        pretouch(&mut ratios);
+        Self {
+            // Faults its delay line in here, on the building thread.
+            limiter: Limiter::new(config),
+            link,
+            channel,
+            linked,
+            ratios,
+        }
+    }
+
+    /// Folds every channel's history into the linked window of a dispatch of `blocks` blocks and
+    /// returns the dispatch's ceiling.
+    fn begin(&mut self, blocks: usize) -> f64 {
+        let position = self.limiter.position();
+        let linked = &mut self.linked[..blocks];
+        linked.fill(1.0);
+        for history in &self.link.histories {
+            history.min_into(position, linked);
+        }
+        f64::from_bits(self.link.ceiling.load(Ordering::Relaxed))
+    }
+
+    /// [`Limiter::process`] over blocks `offset..offset + blocks` of the dispatch [`begin`](Self::begin)
+    /// opened, then publishes their ratios.
+    fn process<A, B>(
+        &mut self,
+        offset: usize,
+        blocks: usize,
+        ceiling: f64,
+        emit: impl FnOnce(&[f64], &[f64]) -> A,
+        fill: impl FnOnce(&mut [f64], &mut [f64]) -> B,
+    ) -> (A, B) {
+        let position = self.limiter.position();
+        let ratios = &mut self.ratios[..blocks];
+        let out = self.limiter.process(
+            &self.linked[offset..offset + blocks],
+            ceiling,
+            ratios,
+            emit,
+            fill,
+        );
+        self.link.histories[self.channel].push(position, ratios);
+        out
+    }
+
+    /// Silent delay line, gain 1.0, empty history; the stats are kept.
+    fn reset(&mut self) {
+        self.limiter.reset();
+        self.link.histories[self.channel].reset();
+    }
+}
+
+/// The cascade output of `tile` into the limiter's slots `a` and `b` (split on a block boundary;
+/// `b` is empty unless the delay line wraps).
+fn cascade_into(
+    cascade: &mut HalfBandCascade,
+    tile: &[f64],
+    a: &mut [f64],
+    b: &mut [f64],
+) -> Result<(), FirError> {
+    let split = a.len() / cascade.rate_multiplier();
+    cascade.process_tile(&tile[..split], a)?;
+    if !b.is_empty() {
+        cascade.process_tile(&tile[split..], b)?;
+    }
+    Ok(())
+}
+
+/// The cascade per subtile into `output`: directly, or through the limiter's delay line when there
+/// is one (then `output` holds the delayed, limited cascade output).
 #[allow(clippy::too_many_arguments)]
 fn process_pcm_tile(
     cascade: &mut HalfBandCascade,
     pre: &mut PreCascade,
+    limiter: Option<&mut LimiterStage>,
     eq: EqControls<'_>,
     loudness: Option<&LoudnessControls>,
     hook: Option<PreCascadeHook<'_>>,
@@ -552,24 +670,49 @@ fn process_pcm_tile(
 ) -> Result<(), EngineError> {
     let total = input.len();
     let subtile_samples = subtile_frames * cascade.rate_multiplier();
+    let mut limiter = limiter.map(|stage| {
+        let ceiling = stage.begin(total);
+        (stage, ceiling)
+    });
     for (index, (tile, out)) in input
         .chunks(subtile_frames)
         .zip(output.chunks_mut(subtile_samples))
         .enumerate()
     {
-        cascade.process_tile(
-            pre.process(tile, eq, loudness, hook, index * subtile_frames, total),
-            out,
-        )?;
+        let offset = index * subtile_frames;
+        let tile = pre.process(tile, eq, loudness, hook, offset, total);
+        match &mut limiter {
+            None => {
+                cascade.process_tile(tile, out)?;
+            }
+            Some((stage, ceiling)) => {
+                let ((), filled) = stage.process(
+                    offset,
+                    tile.len(),
+                    *ceiling,
+                    |a, b| {
+                        let (out_a, out_b) = out.split_at_mut(a.len());
+                        out_a.copy_from_slice(a);
+                        out_b.copy_from_slice(b);
+                    },
+                    |a, b| cascade_into(cascade, tile, a, b),
+                );
+                filled?;
+            }
+        }
     }
     Ok(())
 }
 
+/// The cascade and the modulator per subtile. Without a limiter the cascade writes into `pcm` and
+/// the modulator reads it back while it is hot; with one, the cascade writes into the limiter's
+/// delay line, the modulator reads the delayed blocks from it, and `pcm` is left untouched.
 #[allow(clippy::too_many_arguments)]
 fn process_dsd_tile(
     cascade: &mut HalfBandCascade,
     modulator: &mut Modulator,
     pre: &mut PreCascade,
+    limiter: Option<&mut LimiterStage>,
     eq: EqControls<'_>,
     loudness: Option<&LoudnessControls>,
     hook: Option<PreCascadeHook<'_>>,
@@ -580,8 +723,19 @@ fn process_dsd_tile(
 ) -> Result<(), EngineError> {
     // Preserve the original validation/error ordering: the FIR advances through
     // the entire tile even if the modulator rejects an unaligned input length.
+    // Never taken with a limiter: it requires a multiplier divisible by 8.
     if !pcm.len().is_multiple_of(8) {
-        process_pcm_tile(cascade, pre, eq, loudness, hook, input, pcm, subtile_frames)?;
+        process_pcm_tile(
+            cascade,
+            pre,
+            limiter,
+            eq,
+            loudness,
+            hook,
+            input,
+            pcm,
+            subtile_frames,
+        )?;
         return Ok(modulator.process_tile_bytes(pcm, dsd)?);
     }
     if input.is_empty() {
@@ -590,6 +744,12 @@ fn process_dsd_tile(
 
     let total = input.len();
     let subtile_samples = subtile_frames * cascade.rate_multiplier();
+    let mut limiter = limiter.map(|stage| {
+        let ceiling = stage.begin(total);
+        (stage, ceiling)
+    });
+    // On OverloadPolicy::Error, finish the FIR (and the limiter) but stop advancing the
+    // modulator. Both states and the PCM view then match whole-tile execution.
     let mut result = Ok(());
     for (index, ((tile, out_pcm), out_dsd)) in input
         .chunks(subtile_frames)
@@ -597,14 +757,33 @@ fn process_dsd_tile(
         .zip(dsd.chunks_mut(subtile_samples / 8))
         .enumerate()
     {
-        cascade.process_tile(
-            pre.process(tile, eq, loudness, hook, index * subtile_frames, total),
-            out_pcm,
-        )?;
-        // On OverloadPolicy::Error, finish the FIR but stop advancing the
-        // modulator. Both states and the PCM view then match whole-tile execution.
-        if result.is_ok() {
-            result = modulator.process_tile_bytes(out_pcm, out_dsd);
+        let offset = index * subtile_frames;
+        let tile = pre.process(tile, eq, loudness, hook, offset, total);
+        match &mut limiter {
+            None => {
+                cascade.process_tile(tile, out_pcm)?;
+                if result.is_ok() {
+                    result = modulator.process_tile_bytes(out_pcm, out_dsd);
+                }
+            }
+            Some((stage, ceiling)) => {
+                let ((), filled) = stage.process(
+                    offset,
+                    tile.len(),
+                    *ceiling,
+                    |a, b| {
+                        // Each slot is whole blocks of `m >= 8` samples: whole DSD bytes.
+                        let (dsd_a, dsd_b) = out_dsd.split_at_mut(a.len() / 8);
+                        for (pcm, bytes) in [(a, dsd_a), (b, dsd_b)] {
+                            if result.is_ok() && !pcm.is_empty() {
+                                result = modulator.process_tile_bytes(pcm, bytes);
+                            }
+                        }
+                    },
+                    |a, b| cascade_into(cascade, tile, a, b),
+                );
+                filled?;
+            }
         }
     }
     Ok(result?)
@@ -652,9 +831,54 @@ struct WorkerBuffers {
     dsd_out_buf: UnsafeCell<Vec<u8>>,
     /// Modulator overload count of this channel (written by its worker).
     overload_count: AtomicU64,
+    /// Limiter figures of this channel (written by its worker; all zero without a limiter).
+    limiter_stats: SharedLimiterStats,
 }
 
 unsafe impl Sync for WorkerBuffers {}
+
+/// A [`LimiterStats`] a worker publishes after every limited dispatch and any thread reads, like
+/// the overload count: each field is current, the set may straddle a dispatch.
+struct SharedLimiterStats {
+    over_blocks: AtomicU64,
+    overs: AtomicU64,
+    engaged_blocks: AtomicU64,
+    engagements: AtomicU64,
+    /// `f64` bits.
+    min_gain: AtomicU64,
+}
+
+impl SharedLimiterStats {
+    fn new() -> Self {
+        Self {
+            over_blocks: AtomicU64::new(0),
+            overs: AtomicU64::new(0),
+            engaged_blocks: AtomicU64::new(0),
+            engagements: AtomicU64::new(0),
+            min_gain: AtomicU64::new(1f64.to_bits()),
+        }
+    }
+
+    fn store(&self, stats: LimiterStats) {
+        self.over_blocks.store(stats.over_blocks, Ordering::Relaxed);
+        self.overs.store(stats.overs, Ordering::Relaxed);
+        self.engaged_blocks
+            .store(stats.engaged_blocks, Ordering::Relaxed);
+        self.engagements.store(stats.engagements, Ordering::Relaxed);
+        self.min_gain
+            .store(stats.min_gain.to_bits(), Ordering::Relaxed);
+    }
+
+    fn load(&self) -> LimiterStats {
+        LimiterStats {
+            over_blocks: self.over_blocks.load(Ordering::Relaxed),
+            overs: self.overs.load(Ordering::Relaxed),
+            engaged_blocks: self.engaged_blocks.load(Ordering::Relaxed),
+            engagements: self.engagements.load(Ordering::Relaxed),
+            min_gain: f64::from_bits(self.min_gain.load(Ordering::Relaxed)),
+        }
+    }
+}
 
 /// One immutable control block shared by all channel workers. Publication and
 /// reclamation use the same generation barrier as the per-channel audio buffers.
@@ -763,6 +987,8 @@ impl InputControlBuffer {
             loudness: unsafe { *self.loudness.get() },
             crossfeed: None,
             hook: HookControls { s1: None, s2 },
+            // The workers read the dispatch's limiter ceiling from `LimiterLink`.
+            dsd_safety_margin_db: 0.0,
         }
     }
 }
@@ -787,6 +1013,8 @@ struct ChannelState {
     input_controls: Option<Arc<InputControlBuffer>>,
     mult: usize,
     subtile_frames: usize,
+    /// The safety limiter at the cascade output, when the pool was built with one.
+    limiter: Option<LimiterStage>,
 }
 
 impl ChannelState {
@@ -801,6 +1029,9 @@ impl ChannelState {
                 self.pre.reset();
                 if let Some(ref mut m) = self.modulator {
                     m.reset();
+                }
+                if let Some(stage) = &mut self.limiter {
+                    stage.reset();
                 }
                 if cmd == CMD_RESET
                     && let Some(ref mut processor) = self.input_processor
@@ -824,6 +1055,7 @@ impl ChannelState {
                         &mut self.cascade,
                         m,
                         &mut self.pre,
+                        self.limiter.as_mut(),
                         EqControls::none(),
                         None,
                         None,
@@ -840,6 +1072,7 @@ impl ChannelState {
                     process_pcm_tile(
                         &mut self.cascade,
                         &mut self.pre,
+                        self.limiter.as_mut(),
                         EqControls::none(),
                         None,
                         None,
@@ -872,17 +1105,19 @@ impl ChannelState {
                     output_frames = frames;
                     let pcm_buf = unsafe { &mut *self.buffers.pcm_out_buf.get() };
                     let pcm_out = &mut pcm_buf[..frames * mult];
-                    if let Some(m) = self
-                        .modulator
-                        .as_mut()
-                        .filter(|_| !matches!(cmd, CMD_INPUT_PCM_INTERP | CMD_INPUT_DSD_INTERP))
-                    {
+                    // Two-pass peak analysis measures the cascade output: no modulator, and the
+                    // limiter is bypassed without advancing.
+                    let interpolate_only =
+                        matches!(cmd, CMD_INPUT_PCM_INTERP | CMD_INPUT_DSD_INTERP);
+                    let limiter = self.limiter.as_mut().filter(|_| !interpolate_only);
+                    if let Some(m) = self.modulator.as_mut().filter(|_| !interpolate_only) {
                         let dsd_buf = unsafe { &mut *self.buffers.dsd_out_buf.get() };
                         let dsd_bytes = pcm_out.len() / 8;
                         let result = process_dsd_tile(
                             &mut self.cascade,
                             m,
                             &mut self.pre,
+                            limiter,
                             eq,
                             loudness,
                             s2_hook,
@@ -899,6 +1134,7 @@ impl ChannelState {
                         process_pcm_tile(
                             &mut self.cascade,
                             &mut self.pre,
+                            limiter,
                             eq,
                             loudness,
                             s2_hook,
@@ -911,6 +1147,11 @@ impl ChannelState {
             }
             _ => Ok(()),
         };
+        if let Some(stage) = &self.limiter
+            && matches!(cmd, CMD_PCM | CMD_DSD | CMD_INPUT_PCM | CMD_INPUT_DSD)
+        {
+            self.buffers.limiter_stats.store(stage.limiter.stats());
+        }
         (result, output_frames)
     }
 }
@@ -991,6 +1232,34 @@ struct PoolShape {
     /// Whether any S1 or S2 hook reported [`Linearity::NonLinear`].
     has_nonlinear_hook: bool,
     input_stage_delay: InputStageDelay,
+    limiter: Option<PoolLimiter>,
+}
+
+/// The pool's side of the safety limiter: the shared link it writes each dispatch's ceiling into,
+/// and what the ceiling and the delay derive from.
+struct PoolLimiter {
+    link: Arc<LimiterLink>,
+    /// The modulator's input limit `L` in dBFS for a DSD target; `None` for a PCM target, whose
+    /// ceiling is full scale.
+    input_limit_dbfs: Option<f64>,
+    /// `D` in blocks (cascade-input samples).
+    delay_blocks: usize,
+}
+
+impl PoolLimiter {
+    /// Stores the ceiling for the next dispatch: `min(L, L - M + 0.01 dB)` with the DSD safety
+    /// margin `M`, or full scale for a PCM target.
+    ///
+    /// The coordinator calls it only while every worker is idle at the barrier; the dispatch that
+    /// follows orders it before the workers' reads ([`LimiterLink`]).
+    fn set_ceiling(&self, dsd_safety_margin_db: f64) {
+        let ceiling = self.input_limit_dbfs.map_or(PCM_LIMITER_CEILING, |limit| {
+            dsd_limiter_ceiling(limit, dsd_safety_margin_db)
+        });
+        self.link
+            .ceiling
+            .store(ceiling.to_bits(), Ordering::Relaxed);
+    }
 }
 
 /// Optional pieces of a [`ChannelWorkerPool`] / [`crate::TileProcessor`] configuration beyond the
@@ -1004,6 +1273,12 @@ pub struct TileProcessorExtras<'a> {
     pub eq_phase: FilterPhase,
     /// External DSP hook factory (S1 frame hook and S2 per-channel hooks).
     pub hooks: Option<&'a dyn HookFactory>,
+    /// The safety limiter at the cascade output, ahead of the modulator or the PCM output
+    /// ([`audigma_dsp::limiter`]): a look-ahead peak limiter, linked across channels, that keeps the
+    /// cascade output under the ceiling (DSD: [`InputTileControls::dsd_safety_margin_db`] sets it;
+    /// PCM: full scale). It delays the signal by [`PipelineLatency::limiter`] and is otherwise
+    /// bit-transparent while it does not engage. Off (`false`): no stage, no delay, no allocation.
+    pub limiter: bool,
 }
 
 impl Default for TileProcessorExtras<'_> {
@@ -1012,6 +1287,7 @@ impl Default for TileProcessorExtras<'_> {
             convolution: None,
             eq_phase: FilterPhase::Minimum,
             hooks: None,
+            limiter: false,
         }
     }
 }
@@ -1162,6 +1438,37 @@ fn build_channel_states(
         channel_hooks.push(stage);
     }
 
+    // The limiter's blocks are cascade-input samples; a dispatch pushes at most `output_frames` of
+    // them (input dispatches after SRC, and output-only dispatches of up to a tile).
+    let limiter = if extras.limiter {
+        if target_dsd.is_some() && !mult.is_multiple_of(8) {
+            return Err(EngineError::InvalidTopology {
+                message: format!(
+                    "the limiter needs a cascade multiplier divisible by 8 for a DSD target, got {mult}"
+                ),
+            });
+        }
+        let config = LimiterConfig::new(f64::from(cascade_input_rate.get()), mult, output_frames);
+        let input_limit_dbfs = target_dsd
+            .map(|dsd| max_stable_input_dbfs(dsd.modulator_order, dsd.bit_rate, dsd.modulator_ntf))
+            .transpose()?;
+        let link = Arc::new(LimiterLink {
+            histories: (0..channels).map(|_| LinkHistory::new(&config)).collect(),
+            ceiling: AtomicU64::new(PCM_LIMITER_CEILING.to_bits()),
+        });
+        let pool = PoolLimiter {
+            link,
+            input_limit_dbfs,
+            delay_blocks: config.latency_blocks(),
+        };
+        // Every dispatch sets its own: output-only ones carry no margin (the ceiling is `L`),
+        // input ones carry `M`.
+        pool.set_ceiling(0.0);
+        Some((config, pool))
+    } else {
+        None
+    };
+
     let mut states = Vec::with_capacity(channels);
     let mut input_decimators = Vec::new();
     for (ch, ch_hook) in channel_hooks.into_iter().enumerate() {
@@ -1178,6 +1485,7 @@ fn build_channel_states(
             pcm_out_buf: UnsafeCell::new(pcm_out_buf),
             dsd_out_buf: UnsafeCell::new(dsd_out_buf),
             overload_count: AtomicU64::new(0),
+            limiter_stats: SharedLimiterStats::new(),
         });
         let cascade = HalfBandCascade::new(phase, apodization, stages, subtile_frames);
         let modulator = if let Some(dsd_cfg) = target_dsd {
@@ -1223,6 +1531,9 @@ fn build_channel_states(
             input_controls: input_controls.clone(),
             mult,
             subtile_frames,
+            limiter: limiter.as_ref().map(|(config, pool)| {
+                LimiterStage::new(config, Arc::clone(&pool.link), ch, subtile_frames)
+            }),
         });
     }
 
@@ -1246,6 +1557,7 @@ fn build_channel_states(
             hook_latency_samples,
             has_nonlinear_hook,
             input_stage_delay,
+            limiter: limiter.map(|(_, pool)| pool),
         },
     ))
 }
@@ -1292,6 +1604,9 @@ pub struct ChannelWorkerPool {
     failed_worker: Option<usize>,
     current_generation: u32,
     last_frames: usize,
+    /// Whether the last dispatch wrote `pcm_out_buf`: not a modulating dispatch with the limiter,
+    /// whose modulator reads the limiter's delay line instead.
+    last_pcm_written: bool,
     tile_baseband_frames: usize,
     mult: usize,
     group_delay_output_samples: usize,
@@ -1323,6 +1638,8 @@ pub struct ChannelWorkerPool {
     coordinator_spin: bool,
     timings: Arc<PoolTimings>,
     waiter: Waiter,
+    /// The safety limiter's pool side, when built with one ([`TileProcessorExtras::limiter`]).
+    limiter: Option<PoolLimiter>,
 }
 
 impl ChannelWorkerPool {
@@ -1537,6 +1854,7 @@ impl ChannelWorkerPool {
             failed_worker: None,
             current_generation: 0,
             last_frames: 0,
+            last_pcm_written: true,
             tile_baseband_frames,
             mult: shape.mult,
             group_delay_output_samples: shape.group_delay_output_samples,
@@ -1546,6 +1864,7 @@ impl ChannelWorkerPool {
             eq_phase: extras.eq_phase,
             cascade_input_rate,
             input_stage_delay: shape.input_stage_delay,
+            limiter: shape.limiter,
             input_config,
             input_bounds: shape.input_bounds,
             input_controls: shape.input_controls,
@@ -1651,6 +1970,7 @@ impl ChannelWorkerPool {
         self.eq_phase = extras.eq_phase;
         self.cascade_input_rate = cascade_input_rate;
         self.input_stage_delay = shape.input_stage_delay;
+        self.limiter = shape.limiter;
         self.input_config = input_config;
         self.input_bounds = shape.input_bounds;
         self.input_controls = shape.input_controls;
@@ -1792,21 +2112,25 @@ impl ChannelWorkerPool {
         }
     }
 
-    /// The delay of the pre-cascade FIR stages (the EQ and the convolution, which delay by whole
-    /// blocks) in frames of the decimated input, the unit [`LifecycleController`](crate::LifecycleController)
-    /// counts its drain in. The lifecycle gain runs after decimation and ahead of the SRC, at
-    /// [`Self::input_baseband_rate`], so `s` cascade-input samples are
-    /// `ceil(s * baseband_rate / cascade_input_rate)` of them; `s` is the sum of both stages
-    /// ([`Self::eq_stage_delay`], [`Self::convolution_latency_samples`]), rounded once. A drain adds
-    /// this to its base so the faded tail clears every such stage before the pool is rebuilt.
+    /// The delay a planned stop drains, in frames of the decimated input, the unit
+    /// [`LifecycleController`](crate::LifecycleController) counts its drain in: the stages that delay
+    /// by whole blocks of cascade-input samples, the pre-cascade FIR stages (the EQ and the
+    /// convolution) and the S2 hooks ahead of the cascade, and the safety limiter after it. The
+    /// lifecycle gain runs after decimation and ahead of the SRC, at [`Self::input_baseband_rate`], so
+    /// `s` cascade-input samples are `ceil(s * baseband_rate / cascade_input_rate)` of them; `s` is the
+    /// sum of the stages ([`Self::eq_stage_delay`], [`Self::convolution_latency_samples`],
+    /// [`Self::hook_latency_samples`], [`PipelineLatency::limiter`]), rounded once. A drain adds this
+    /// to its base so the faded tail clears every such stage before the pool is rebuilt.
     ///
     /// Deliberately the stages' delay only, not their impulse response lengths: that is the time the
     /// faded signal needs to reach the output. The IR's own ringing after the fade (up to 2 s) is cut
     /// when the pool is rebuilt, because waiting that long on every stop or rate switch costs more than
-    /// cutting a tail that has been fading and decaying already. A stage added ahead of the cascade
-    /// that delays by whole blocks belongs in this sum.
-    pub fn pre_cascade_drain_frames(&self) -> usize {
-        let samples = (self.eq_stage_delay() + self.convolution_latency_samples) as u64;
+    /// cutting a tail that has been fading and decaying already. A stage that delays by whole blocks
+    /// belongs in this sum.
+    pub fn stage_drain_frames(&self) -> usize {
+        let samples = (self.eq_stage_delay()
+            + self.convolution_latency_samples
+            + self.limiter_delay_blocks()) as u64;
         let rate = u64::from(self.input_baseband_rate().get());
         let cascade = u64::from(self.cascade_input_rate.get());
         if self.hook_latency_samples == 0.0 {
@@ -1817,6 +2141,30 @@ impl ChannelWorkerPool {
         }
     }
 
+    /// The safety limiter's delay `D` in cascade-input samples; 0 without one.
+    fn limiter_delay_blocks(&self) -> usize {
+        self.limiter
+            .as_ref()
+            .map_or(0, |limiter| limiter.delay_blocks)
+    }
+
+    /// Whether the pool runs the safety limiter ([`TileProcessorExtras::limiter`]).
+    #[inline]
+    pub fn has_limiter(&self) -> bool {
+        self.limiter.is_some()
+    }
+
+    /// The safety limiter's figures for a channel, `None` without a limiter. Cumulative since the
+    /// pool was built or last reconfigured (resets keep them). The over counts (`over_blocks`,
+    /// `overs`) are the channel's own: where the signal crossed the ceiling. The applied reduction
+    /// (`engaged_blocks`, `engagements`, `min_gain`) is the same on every channel, since the
+    /// channels are linked. Blocks are cascade-input samples.
+    pub fn channel_limiter_stats(&self, channel: usize) -> Option<LimiterStats> {
+        self.limiter
+            .as_ref()
+            .map(|_| self.channel_buffers[channel].limiter_stats.load())
+    }
+
     /// Where the pool delays the signal, per stage group and in total (see [`PipelineLatency`]).
     ///
     /// With `E` the cascade input rate, `m` the cascade multiplier and `R = E * m` the output rate:
@@ -1825,7 +2173,9 @@ impl ChannelWorkerPool {
     /// and `(B + lead) * m`; the S2 hooks' delay is `h / E` and `h * m`; the cascade's group delay
     /// `g` output samples is `g / R`. The DC blocker and the loudness bank are IIR and count as
     /// zero, and so does a minimum-phase EQ; a linear-phase one delays by `D` samples
-    /// ([`Self::eq_stage_delay`]), `D / E` seconds and `D * m` output samples.
+    /// ([`Self::eq_stage_delay`]), `D / E` seconds and `D * m` output samples. The safety limiter
+    /// delays by its `K + A + 1` blocks (cascade-input samples), exactly `(K + A + 1) * m` output
+    /// samples.
     ///
     /// # Errors
     /// If `raw_dsd_input` is set and the pool does not decode raw DSD.
@@ -1853,17 +2203,20 @@ impl ChannelWorkerPool {
             seconds: self.group_delay_output_samples as f64 / (rate * mult),
             output_samples: self.group_delay_output_samples as f64,
         };
+        let limiter = at_cascade_input(self.limiter_delay_blocks() as f64);
         let total = StageDelay {
             seconds: input.seconds
                 + eq.seconds
                 + convolution.seconds
                 + hooks.seconds
-                + cascade.seconds,
+                + cascade.seconds
+                + limiter.seconds,
             output_samples: input.output_samples
                 + eq.output_samples
                 + convolution.output_samples
                 + hooks.output_samples
-                + cascade.output_samples,
+                + cascade.output_samples
+                + limiter.output_samples,
         };
         Ok(PipelineLatency {
             input,
@@ -1871,6 +2224,7 @@ impl ChannelWorkerPool {
             convolution,
             hooks,
             cascade,
+            limiter,
             total,
         })
     }
@@ -1940,6 +2294,11 @@ impl ChannelWorkerPool {
 
     fn dispatch_command(&mut self, cmd: u32, frames: usize) -> Result<(), EngineError> {
         self.ensure_ready()?;
+        self.last_pcm_written = !(self
+            .limiter
+            .as_ref()
+            .is_some_and(|limiter| limiter.input_limit_dbfs.is_some())
+            && matches!(cmd, CMD_DSD | CMD_INPUT_PCM | CMD_INPUT_DSD));
         let timed = matches!(
             cmd,
             CMD_PCM
@@ -2074,6 +2433,9 @@ impl ChannelWorkerPool {
             }
         }
 
+        if let Some(limiter) = &self.limiter {
+            limiter.set_ceiling(0.0);
+        }
         self.dispatch_command(CMD_PCM, frames)
     }
 
@@ -2111,6 +2473,9 @@ impl ChannelWorkerPool {
             }
         }
 
+        if let Some(limiter) = &self.limiter {
+            limiter.set_ceiling(0.0);
+        }
         self.dispatch_command(CMD_DSD, frames)
     }
 
@@ -2183,8 +2548,17 @@ impl ChannelWorkerPool {
                 )));
             }
         }
+        if !controls.dsd_safety_margin_db.is_finite() {
+            return Err(EngineError::Pipeline(format!(
+                "DSD safety margin {} dB is not finite",
+                controls.dsd_safety_margin_db
+            )));
+        }
         // The synchronous dispatch API guarantees the previous job is complete.
         unsafe { self.input_controls.as_ref().unwrap().publish(controls) };
+        if let Some(limiter) = &self.limiter {
+            limiter.set_ceiling(controls.dsd_safety_margin_db);
+        }
         Ok(())
     }
 
@@ -2426,10 +2800,18 @@ impl ChannelWorkerPool {
         )
     }
 
-    /// Returns the interpolated PCM output slice for a given channel from the last processed tile.
+    /// Returns the interpolated PCM output slice for a given channel from the last processed tile:
+    /// the cascade output, through the limiter when the pool has one (but never on an
+    /// `_interpolated` dispatch, which bypasses it). Empty after a modulating dispatch of a pool
+    /// with a limiter: its modulator reads the limiter's delay line, so the PCM buffer is not
+    /// written.
     #[inline]
     pub fn channel_pcm(&self, channel: usize) -> &[f64] {
-        let out_len = self.last_frames * self.mult;
+        let out_len = if self.last_pcm_written {
+            self.last_frames * self.mult
+        } else {
+            0
+        };
         unsafe {
             let buf = &*self.channel_buffers[channel].pcm_out_buf.get();
             &buf[..out_len]
@@ -2546,6 +2928,7 @@ mod tests {
                                 None,
                                 None,
                             ),
+                            None,
                             EqControls::none(),
                             None,
                             None,
@@ -2604,6 +2987,7 @@ mod tests {
                             None,
                             None,
                         ),
+                        None,
                         EqControls::none(),
                         None,
                         None,
@@ -3109,6 +3493,7 @@ mod tests {
             loudness: None,
             crossfeed: None,
             hook: HookControls::none(),
+            dsd_safety_margin_db: 0.0,
         };
         for _ in 0..8 {
             pool.process_input_pcm(&[&input, &input], controls).unwrap();

@@ -114,6 +114,7 @@ fn interpolated_dsd_input_tiles_are_timed() {
                     loudness: None,
                     crossfeed: None,
                     hook: audigma_engine::HookControls::none(),
+                    dsd_safety_margin_db: 0.0,
                 },
             )
             .unwrap();

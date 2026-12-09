@@ -548,6 +548,7 @@ fn run(a: &Args) {
                         loudness: None,
                         crossfeed: None,
                         hook: audigma_engine::HookControls::none(),
+                        dsd_safety_margin_db: 0.0,
                     },
                 )
                 .unwrap();
@@ -568,6 +569,7 @@ fn run(a: &Args) {
                         loudness: None,
                         crossfeed: None,
                         hook: audigma_engine::HookControls::none(),
+                        dsd_safety_margin_db: 0.0,
                     },
                 )
                 .unwrap();

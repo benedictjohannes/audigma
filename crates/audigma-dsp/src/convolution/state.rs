@@ -34,7 +34,8 @@ use realfft::num_complex::Complex;
 use realfft::{RealFftPlanner, RealToComplex};
 
 use super::ConvolutionFilter;
-use super::convolver::{mac, zeroed};
+use super::convolver::mac;
+use crate::mem::zeroed;
 
 const ZERO: Complex<f64> = Complex::new(0.0, 0.0);
 

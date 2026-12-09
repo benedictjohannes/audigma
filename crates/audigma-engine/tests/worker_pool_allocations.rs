@@ -51,8 +51,8 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[test]
 fn test_dsd_subtiles_allocate_nothing_in_steady_state() {
-    for order in [5, 7] {
-        let mut pool = ChannelWorkerPool::new(
+    for (order, limiter) in [(5, false), (7, false), (5, true)] {
+        let mut pool = ChannelWorkerPool::new_with_input(
             2,
             FilterPhase::Linear,
             AppliedApodization::Off,
@@ -68,6 +68,11 @@ fn test_dsd_subtiles_allocate_nothing_in_steady_state() {
                 seed_base: 424242,
             }),
             None,
+            None,
+            TileProcessorExtras {
+                limiter,
+                ..TileProcessorExtras::default()
+            },
         )
         .unwrap();
         let input = [0.1; 512];
@@ -83,11 +88,19 @@ fn test_dsd_subtiles_allocate_nothing_in_steady_state() {
             pool.process_tile_pcm(&[&input[..frames], &input[..frames]])
                 .unwrap();
         }
+        // With the limiter the hot tile is limited (and still in its delay line) instead.
         pool.process_tile_dsd(&[&overload, &overload]).unwrap();
+        let limited = pool
+            .channel_limiter_stats(0)
+            .is_some_and(|stats| stats.over_blocks > 0);
         pool.reset().unwrap();
         ENABLED.store(false, Ordering::Relaxed);
         assert_eq!(ALLOCATIONS.load(Ordering::Relaxed), 0);
-        assert!(pool.total_overload_count() > 0);
+        if limiter {
+            assert!(limited);
+        } else {
+            assert!(pool.total_overload_count() > 0);
+        }
     }
     check_input_dsp_allocations();
     check_linear_eq_allocations();
@@ -161,6 +174,7 @@ fn check_input_dsp_allocations() {
                     loudness: None,
                     crossfeed: None,
                     hook: audigma_engine::HookControls::none(),
+                    dsd_safety_margin_db: 0.0,
                 },
             )
             .unwrap();
@@ -179,6 +193,7 @@ fn check_input_dsp_allocations() {
                     loudness: None,
                     crossfeed: None,
                     hook: audigma_engine::HookControls::none(),
+                    dsd_safety_margin_db: 0.0,
                 },
             )
             .unwrap();
@@ -195,6 +210,7 @@ fn check_input_dsp_allocations() {
                     loudness: None,
                     crossfeed: None,
                     hook: audigma_engine::HookControls::none(),
+                    dsd_safety_margin_db: 0.0,
                 },
             )
             .unwrap();
@@ -226,6 +242,7 @@ fn check_input_dsp_allocations() {
                     loudness: None,
                     crossfeed: None,
                     hook: audigma_engine::HookControls::none(),
+                    dsd_safety_margin_db: 0.0,
                 },
             )
             .unwrap();
@@ -241,6 +258,7 @@ fn check_input_dsp_allocations() {
                 loudness: None,
                 crossfeed: None,
                 hook: audigma_engine::HookControls::none(),
+                dsd_safety_margin_db: 0.0,
             },
         )
         .unwrap();
@@ -275,6 +293,7 @@ fn check_linear_eq_allocations() {
             convolution: None,
             eq_phase: FilterPhase::Linear,
             hooks: None,
+            limiter: false,
         },
     )
     .unwrap();
@@ -306,6 +325,7 @@ fn check_linear_eq_allocations() {
                 loudness: None,
                 crossfeed: None,
                 hook: audigma_engine::HookControls::none(),
+                dsd_safety_margin_db: 0.0,
             },
         )
         .unwrap();

@@ -26,7 +26,10 @@ pub struct PipelineLatency {
     pub hooks: StageDelay,
     /// The half-band interpolation cascade ([`crate::ChannelWorkerPool::total_group_delay_output_samples`]).
     pub cascade: StageDelay,
-    /// `input + eq + convolution + hooks + cascade`.
+    /// The safety limiter at the cascade output ([`crate::TileProcessorExtras::limiter`]): its
+    /// look-ahead delay line, a whole number of cascade-input samples; zero when off.
+    pub limiter: StageDelay,
+    /// `input + eq + convolution + hooks + cascade + limiter`.
     pub total: StageDelay,
 }
 

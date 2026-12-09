@@ -72,6 +72,7 @@ fn build_processor(
             convolution,
             eq_phase: FilterPhase::Minimum,
             hooks,
+            limiter: false,
         },
     )
     .unwrap()
@@ -94,6 +95,7 @@ fn make_controls<'a>(
         loudness: None,
         crossfeed: None,
         hook,
+        dsd_safety_margin_db: 0.0,
     }
 }
 
@@ -388,11 +390,11 @@ fn latency_propagation_and_impulse_alignment() {
                 < 1e-9
         );
         assert_eq!(p.hook_latency_samples(), 17.0);
-        // pre_cascade_drain_frames includes S2 (17) but NOT S1 (13).
+        // stage_drain_frames includes S2 (17) but NOT S1 (13).
         let expected_drain = (17.0 * f64::from(p.input_baseband_rate().get())
             / f64::from(p.cascade_input_rate().get()))
         .ceil() as usize;
-        assert_eq!(p.pre_cascade_drain_frames(), expected_drain);
+        assert_eq!(p.stage_drain_frames(), expected_drain);
 
         // Impulse at sample 0 -> hook shifts the output peak by `expected_s1_out + expected_s2_out`
         // relative to the baseline (no-hook) processor.
@@ -809,6 +811,7 @@ fn try_build(factory: &dyn HookFactory) -> Result<TileProcessor, EngineError> {
             convolution: None,
             eq_phase: FilterPhase::Minimum,
             hooks: Some(factory),
+            limiter: false,
         },
     )
 }
@@ -903,6 +906,7 @@ fn contract_validation_rejects_invalid_hooks_with_invalid_topology() {
             convolution: None,
             eq_phase: FilterPhase::Minimum,
             hooks: Some(&cases[0]),
+            limiter: false,
         },
     );
     assert!(matches!(err, Err(EngineError::InvalidTopology { .. })));

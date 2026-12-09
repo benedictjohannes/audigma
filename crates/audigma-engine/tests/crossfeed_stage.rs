@@ -54,6 +54,7 @@ fn run(
             loudness: None,
             crossfeed,
             hook: audigma_engine::HookControls::none(),
+            dsd_safety_margin_db: 0.0,
         },
     )?;
     assert_eq!(produced, frames);

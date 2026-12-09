@@ -56,6 +56,12 @@ pub struct InputTileControls<'a> {
     /// Per-dispatch parameter snapshots for external DSP hooks (S1 on the calling thread, S2 on the
     /// workers).
     pub hook: HookControls<'a>,
+    /// The DSD safety margin `M` in dB (`gain.dsd_safety_margin_db`, `Design.md §4.4`) for this
+    /// block. It sets the safety limiter's ceiling for a DSD target, `min(L, L - M + 0.01 dB)`
+    /// ([`audigma_dsp::dsd_limiter_ceiling`]), so a live change takes effect with the next block.
+    /// Ignored for PCM targets (the ceiling is full scale) and by a pool without a limiter
+    /// ([`TileProcessorExtras::limiter`](super::TileProcessorExtras::limiter)).
+    pub dsd_safety_margin_db: f64,
 }
 
 /// The parametric EQ of one dispatch. The chain runs per channel at the cascade input rate, after the

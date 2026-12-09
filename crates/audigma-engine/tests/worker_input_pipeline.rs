@@ -331,6 +331,7 @@ fn pcm_input_workers_match_serial_decimation_gain_and_src() {
                             loudness: None,
                             crossfeed: None,
                             hook: audigma_engine::HookControls::none(),
+                            dsd_safety_margin_db: 0.0,
                         };
                         let frames = pool
                             .process_input_pcm(
@@ -437,6 +438,7 @@ fn dsd64_to_dsd512_workers_match_serial_pipeline_bit_exactly() {
                             loudness: None,
                             crossfeed: None,
                             hook: audigma_engine::HookControls::none(),
+                            dsd_safety_margin_db: 0.0,
                         };
                         let frames = pool
                             .process_input_dsd(&[&left[..bytes], &right[..bytes]], controls)
@@ -531,6 +533,7 @@ fn raw_dsd_pcm_downsampling_and_synthetic_drains_preserve_both_residues() {
             loudness: None,
             crossfeed: None,
             hook: audigma_engine::HookControls::none(),
+            dsd_safety_margin_db: 0.0,
         };
         let frames = pool
             .process_input_dsd(&[&input[..bytes], &input[..bytes]], controls)
@@ -555,6 +558,7 @@ fn raw_dsd_pcm_downsampling_and_synthetic_drains_preserve_both_residues() {
             loudness: None,
             crossfeed: None,
             hook: audigma_engine::HookControls::none(),
+            dsd_safety_margin_db: 0.0,
         };
         let frames = pool.process_input_pcm(&[&zeros, &zeros], controls).unwrap();
         for (ch, channel) in serial.iter_mut().enumerate() {
@@ -598,6 +602,7 @@ fn input_job_validation_does_not_consume_residue_or_change_phase() {
         loudness: None,
         crossfeed: None,
         hook: audigma_engine::HookControls::none(),
+        dsd_safety_margin_db: 0.0,
     };
     assert!(pool.process_input_dsd(&[&[0x69]], controls).is_err());
     assert!(pool.process_input_dsd(&[&[0x69], &[]], controls).is_err());
@@ -759,6 +764,7 @@ fn modulation_errors_still_account_for_consumed_input_residue() {
                 loudness: None,
                 crossfeed: None,
                 hook: audigma_engine::HookControls::none(),
+                dsd_safety_margin_db: 0.0,
             },
         ),
         Err(audigma_engine::EngineError::Modulator(_))
@@ -779,6 +785,7 @@ fn modulation_errors_still_account_for_consumed_input_residue() {
                 loudness: None,
                 crossfeed: None,
                 hook: audigma_engine::HookControls::none(),
+                dsd_safety_margin_db: 0.0,
             },
         ),
         Err(audigma_engine::EngineError::Modulator(_))
@@ -836,6 +843,7 @@ fn early_dispatch_reuses_exactly_one_thread_per_channel() {
             loudness: None,
             crossfeed: None,
             hook: audigma_engine::HookControls::none(),
+            dsd_safety_margin_db: 0.0,
         },
     )
     .unwrap();
@@ -883,6 +891,7 @@ fn worker_termination_completes_surviving_jobs_and_rejects_reuse() {
         loudness: None,
         crossfeed: None,
         hook: audigma_engine::HookControls::none(),
+        dsd_safety_margin_db: 0.0,
     };
     assert!(matches!(
         pool.process_input_pcm(&[&input, &input], controls),
@@ -950,6 +959,7 @@ fn input_dsp_timing_counts_one_job_and_uses_pre_src_duration() {
                 loudness: None,
                 crossfeed: None,
                 hook: audigma_engine::HookControls::none(),
+                dsd_safety_margin_db: 0.0,
             },
         )
         .unwrap();
@@ -988,6 +998,7 @@ fn eq_controls<'a>(gains: &'a [FrameGain], chain: Option<&'a CompiledEq>) -> Inp
         loudness: None,
         crossfeed: None,
         hook: audigma_engine::HookControls::none(),
+        dsd_safety_margin_db: 0.0,
     }
 }
 

@@ -58,13 +58,16 @@ pub(crate) struct InputFeeder<'e> {
     loudness: Option<LoudnessControls>,
     crossfeed: Option<CrossfeedControls>,
     hook: HookControls<'e>,
+    /// The DSD safety margin `M` every block carries (the limiter's ceiling).
+    dsd_safety_margin_db: f64,
 }
 
 impl<'e> InputFeeder<'e> {
     /// `raw_dsd`: read raw DSD bytes (`read_dsd_bytes`) instead of decoded PCM. The
     /// processor must have been built with a matching `InputDspConfig::dsd`. `eq` runs in
     /// every block, including the silence flush, and so does the static `loudness`, `crossfeed`,
-    /// and external hook stage.
+    /// and external hook stage; every block carries `dsd_safety_margin_db`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         processor: &TileProcessor,
         raw_dsd: bool,
@@ -72,6 +75,7 @@ impl<'e> InputFeeder<'e> {
         loudness: Option<LoudnessControls>,
         crossfeed: Option<CrossfeedControls>,
         hook: HookControls<'e>,
+        dsd_safety_margin_db: f64,
     ) -> Self {
         let capacity = processor.input_frame_capacity();
         let dsd_capacity = if raw_dsd {
@@ -93,6 +97,7 @@ impl<'e> InputFeeder<'e> {
             loudness,
             crossfeed,
             hook,
+            dsd_safety_margin_db,
         }
     }
 
@@ -191,6 +196,7 @@ impl<'e> InputFeeder<'e> {
             loudness: self.loudness,
             crossfeed: self.crossfeed,
             hook: self.hook,
+            dsd_safety_margin_db: self.dsd_safety_margin_db,
         }
     }
 }

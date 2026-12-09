@@ -141,6 +141,8 @@ impl<W: Write + Seek> PcmWavWriter<W> {
             }
             SampleFormat::F32 => {
                 for (&l, &r) in left.iter().zip(right.iter()) {
+                    let l = self.quantizer.pass_float(0, l);
+                    let r = self.quantizer.pass_float(1, r);
                     self.writer.write_sample(l as f32).map_err(map_hound_err)?;
                     self.writer.write_sample(r as f32).map_err(map_hound_err)?;
                 }
@@ -150,6 +152,11 @@ impl<W: Write + Seek> PcmWavWriter<W> {
 
         self.frames_written += left.len() as u64;
         Ok(())
+    }
+
+    /// Samples above full scale written so far, per channel ([`PcmQuantizer::over_counts`]).
+    pub fn over_counts(&self) -> &[u64] {
+        self.quantizer.over_counts()
     }
 
     /// Flushes samples and updates RIFF chunk sizes in the WAV header,
