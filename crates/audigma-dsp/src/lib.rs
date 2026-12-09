@@ -11,6 +11,7 @@ pub mod defaults;
 pub mod eq;
 pub mod fir;
 pub mod ftz;
+pub mod limiter;
 pub mod loudness;
 pub mod modulator;
 pub mod quantizer;
@@ -39,7 +40,7 @@ pub use crossfeed::{
 pub use dc_blocker::{DC_BLOCKER_CORNER_HZ, DcBlocker};
 pub use defaults::{
     DEFAULT_MODULATOR_ORDER, DEFAULT_SAFETY_MARGIN_DB, DSD_IDLE_BYTE, DSD_IDLE_U32_BE,
-    FILTER_REJECTION_TARGET_DB,
+    FILTER_REJECTION_TARGET_DB, TWO_PASS_TOLERANCE_DB,
 };
 pub use eq::{
     Biquad, CompiledEq, EQ_CROSSFADE_SECONDS, EQ_DEFAULT_Q, EQ_FC_CLAMP_FRACTION, EQ_FREQ_MAX_HZ,
@@ -58,6 +59,10 @@ pub use fir::{
     src_taps_for_scale, unpack_dsd_bytes_to_floats,
 };
 pub use ftz::ScopedFtzDaz;
+pub use limiter::{
+    LIMITER_ATTACK_S, LIMITER_RELEASE_S, Limiter, LimiterConfig, LimiterStats, LinkHistory,
+    PCM_LIMITER_CEILING, dsd_limiter_ceiling,
+};
 pub use modulator::{
     CrfbCore, CrfbCore5, CrfbCore7, CrfbModulator, CrfbModulator5, CrfbModulator7,
     GenericCrfbModulator, Modulator, ModulatorError, STABILITY_THRESHOLD, TpdfDither,

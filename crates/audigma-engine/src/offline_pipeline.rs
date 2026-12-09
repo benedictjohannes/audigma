@@ -849,7 +849,7 @@ impl OfflinePipeline {
                 }
                 PeakAnalysisMode::TwoPass => {
                     const MAX_VERIFY_PASSES: usize = 3;
-                    const TOL_DB: f64 = 0.01;
+                    const TOL_DB: f64 = audigma_dsp::TWO_PASS_TOLERANCE_DB;
                     let ceiling_db = self.plan.dsp_config.max_safe_gain_db(0.0);
                     let g_cfg = self.plan.dsp_config.total_configured_gain_db();
                     let p1 = measure_true_peak_pass1(

@@ -21,6 +21,10 @@ pub const DEFAULT_MODULATOR_ORDER: u8 = 5;
 /// see `modulator::max_stable_input_dbfs` and `DspConfiguration::apply_modulator_limits`.
 pub const DEFAULT_SAFETY_MARGIN_DB: f64 = 0.25;
 
+/// How far above `L - M` the two-pass gain may leave the verified peak (`Design.md §3.4`): a pass
+/// within it converges. The DSD limiter ceiling sits at the same bound.
+pub const TWO_PASS_TOLERANCE_DB: f64 = 0.01;
+
 /// Image rejection every interpolation/decimation filter is designed for (`Design.md §4.2`).
 pub const FILTER_REJECTION_TARGET_DB: f64 = 140.0;
 
