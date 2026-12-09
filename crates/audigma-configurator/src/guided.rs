@@ -1012,6 +1012,7 @@ mod tests {
             filter: "f".into(),
             input_rate_hz: 44100,
             target_format: "Pcm".into(),
+            limiter: false,
             worker_throughput_x: if pass { 5.0 } else { 1.2 },
             sequential_throughput_x: 1.0,
             speedup_factor: 1.0,

@@ -516,6 +516,9 @@
           "format": "uint32",
           "minimum": 0
         },
+        "limiter": {
+          "type": "boolean"
+        },
         "p50_block_micros": {
           "type": "number",
           "format": "double"
@@ -559,6 +562,7 @@
         "filter",
         "input_rate_hz",
         "target_format",
+        "limiter",
         "worker_throughput_x",
         "sequential_throughput_x",
         "speedup_factor",

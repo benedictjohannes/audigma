@@ -203,8 +203,10 @@ export function Review(p: {
               </p>
               <p className="text-xs text-muted">
                 {v.result.target_format}, input {v.result.input_rate_hz} Hz, filter{" "}
-                {v.result.filter}, end to end {v.result.end_to_end_throughput_x.toFixed(1)}x,
-                sequential {v.result.sequential_throughput_x.toFixed(1)}x.
+                {v.result.filter}
+                {v.result.limiter ? ", limiter on" : ""}, end to end{" "}
+                {v.result.end_to_end_throughput_x.toFixed(1)}x, sequential{" "}
+                {v.result.sequential_throughput_x.toFixed(1)}x.
               </p>
             </div>
           )}

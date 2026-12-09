@@ -837,9 +837,11 @@ struct WorkerBuffers {
 
 unsafe impl Sync for WorkerBuffers {}
 
-/// A [`LimiterStats`] a worker publishes after every limited dispatch and any thread reads, like
-/// the overload count: each field is current, the set may straddle a dispatch.
-struct SharedLimiterStats {
+/// A [`LimiterStats`] a writer publishes and any thread reads, like the overload count: each field
+/// is current, the set may straddle an update. The workers publish after every limited dispatch;
+/// the live loop copies them out for `status`.
+#[derive(Debug)]
+pub(crate) struct SharedLimiterStats {
     over_blocks: AtomicU64,
     overs: AtomicU64,
     engaged_blocks: AtomicU64,
@@ -849,7 +851,7 @@ struct SharedLimiterStats {
 }
 
 impl SharedLimiterStats {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             over_blocks: AtomicU64::new(0),
             overs: AtomicU64::new(0),
@@ -859,7 +861,7 @@ impl SharedLimiterStats {
         }
     }
 
-    fn store(&self, stats: LimiterStats) {
+    pub(crate) fn store(&self, stats: LimiterStats) {
         self.over_blocks.store(stats.over_blocks, Ordering::Relaxed);
         self.overs.store(stats.overs, Ordering::Relaxed);
         self.engaged_blocks
@@ -869,7 +871,7 @@ impl SharedLimiterStats {
             .store(stats.min_gain.to_bits(), Ordering::Relaxed);
     }
 
-    fn load(&self) -> LimiterStats {
+    pub(crate) fn load(&self) -> LimiterStats {
         LimiterStats {
             over_blocks: self.over_blocks.load(Ordering::Relaxed),
             overs: self.overs.load(Ordering::Relaxed),

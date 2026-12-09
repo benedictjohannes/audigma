@@ -83,6 +83,7 @@ type: EqFilterType
 }
 export interface GainConfig {
 dsd_safety_margin_db?: number
+limiter?: ("off" | "on")
 overload_policy?: ("mute-recover" | "error")
 peak_analysis?: ("single-pass" | "two-pass")
 preamp_db?: number
@@ -537,6 +538,7 @@ end_to_end_throughput_x: number
 filter: string
 gates: Gates
 input_rate_hz: number
+limiter: boolean
 p50_block_micros: number
 p999_block_micros: number
 p999_budget_percent: number

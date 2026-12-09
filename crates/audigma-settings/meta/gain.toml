@@ -3,8 +3,8 @@
 
 [section]
 title = "Gain"
-summary = "Level before processing, headroom and overload handling."
-description = "A fixed preamp, the extra margin kept below the stable input limit of the 1-bit modulator, true-peak analysis for conversions, and what happens if the modulator overloads."
+summary = "Level before processing, headroom, the safety limiter and overload handling."
+description = "A fixed preamp, the extra margin kept below the stable input limit of the 1-bit modulator, true-peak analysis for conversions, an optional safety limiter, and what happens if the modulator overloads."
 
 [[field]]
 key = "preamp_db"
@@ -96,3 +96,28 @@ key = "error"
 label = "Stop with error"
 summary = "Treat overload as fatal; no repaired glitches in the output."
 description = "Treats an overload as a fatal error and stops. Use it when a conversion must never contain a repaired glitch."
+
+[[field]]
+key = "limiter"
+apply = "rebuild"
+summary = "Catch peaks that would overload the modulator or clip PCM output."
+description = """
+A look-ahead peak limiter on the upsampled signal, just before the 1-bit modulator (DSD targets) or the final quantizer (PCM targets). Its ceiling is derived, not set: for DSD targets the modulator's stable input limit less `dsd_safety_margin_db`, plus 0.01 dB (never above the limit itself); for PCM targets full scale. All channels share one gain, so the stereo image never shifts.
+
+It is a safety net, not a loudness tool. It has no makeup gain, and while no peak reaches the ceiling it leaves the signal untouched, only delayed. Every engagement is counted in `audigma status` and in the `convert` summary.
+
+It adds a short delay: the look-ahead (about 1 ms) plus one processing tile, about 2 ms at 352.8 kHz and 7 ms at 44.1 kHz. Conversions keep their length and alignment.
+"""
+default = "off"
+
+[[field.options]]
+key = "off"
+label = "Off"
+summary = "No limiter and no added delay."
+description = "The overload handling above (DSD) or clipping (PCM) is the only protection against peaks the headroom plan did not foresee."
+
+[[field.options]]
+key = "on"
+label = "On"
+summary = "Limit peaks to the derived ceiling; adds a few milliseconds of delay."
+description = "Lowers the gain smoothly ahead of a peak that would pass the ceiling and releases it over about 100 ms. The overload handling stays as a backstop."

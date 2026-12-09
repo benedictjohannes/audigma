@@ -513,6 +513,7 @@ fn gain(o: &GainConfig, n: &GainConfig, w: &mut Walk) {
         peak_analysis: _,
         overload_policy: _,
         dsd_safety_margin_db: _,
+        limiter: _,
     } = o;
     w.key("gain.preamp_db", Live, o.preamp_db, n.preamp_db);
     // `convert` only.
@@ -531,6 +532,8 @@ fn gain(o: &GainConfig, n: &GainConfig, w: &mut Walk) {
         o.dsd_safety_margin_db,
         n.dsd_safety_margin_db,
     );
+    // A build option of the pool: the look-ahead delay changes the latency.
+    w.key("gain.limiter", Rebuild, o.limiter, n.limiter);
 }
 
 /// Every `[loudness]` key is published to the running pipeline, which slews to the new settings.

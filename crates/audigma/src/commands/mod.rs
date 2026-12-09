@@ -9,6 +9,7 @@ pub mod convolution;
 pub mod crossfeed;
 pub mod docs;
 pub mod eq;
+pub mod limiter;
 pub mod loudness;
 pub mod play;
 pub mod probe;

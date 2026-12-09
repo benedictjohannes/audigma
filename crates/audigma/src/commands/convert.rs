@@ -180,6 +180,7 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
     let emit_json = args.json || write_report;
 
     if emit_json {
+        let (limiter, pcm_overs) = super::limiter::report_json(&report);
         let json_val = json!({
             "input_rate_hz": report.input_rate.get(),
             "target_format": format!("{:?}", report.target_format),
@@ -189,6 +190,8 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
             "measured_peak_dbfs": report.measured_peak_dbfs,
             "applied_gain_db": report.applied_gain_db,
             "overload_count": report.overload_count,
+            "limiter": limiter,
+            "pcm_overs": pcm_overs,
             "elapsed_ms": report.elapsed_ms,
             "eq": eq.as_ref().map(eq_json),
             "loudness": super::loudness::convert_json(loudness_enabled),
@@ -220,6 +223,8 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
             for line in convolution.lines() {
                 eprintln!("  {line}");
             }
+        }
+        if convolution.is_some() || report.limiter.is_some() {
             eprintln!("  {}", latency_line(&latency));
         }
         if loudness_enabled {
@@ -230,6 +235,9 @@ pub fn run_convert(args: ConvertArgs) -> Result<(), CliError> {
         }
         eprintln!("  Applied Gain: {:.2} dB", report.applied_gain_db);
         eprintln!("  Overloads: {}", report.overload_count);
+        for line in super::limiter::report_lines(&report) {
+            eprintln!("  {line}");
+        }
         eprintln!("  Elapsed: {} ms", report.elapsed_ms);
     }
 

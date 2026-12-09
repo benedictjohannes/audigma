@@ -309,6 +309,19 @@ pub enum PeakAnalysisMode {
     TwoPass,
 }
 
+/// `[gain] limiter`: the safety limiter at the cascade output (`Design.md §4.4`,
+/// `docs/processing/Limiter.md`).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LimiterMode {
+    /// No limiter: no delay, and the overload guard (DSD) or the PCM clamp is the only backstop.
+    #[default]
+    Off,
+    /// Limit the cascade output to the derived ceiling, at the cost of its look-ahead delay.
+    On,
+}
+
 /// `[resampler] drift_correction` options (`Design.md §1.5`, `§6`).
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -703,6 +716,9 @@ pub struct GainConfig {
     /// Modulator safety margin `M` in dB: 0, 0.25 or 0.5. Applies to DSD targets only; PCM targets use `M = 0` (`Design.md §4.4`).
     #[serde(default = "default_dsd_safety_margin_db")]
     pub dsd_safety_margin_db: f64,
+    /// Safety limiter at the cascade output; changing it rebuilds the pipeline.
+    #[serde(default)]
+    pub limiter: LimiterMode,
 }
 
 const fn default_dsd_safety_margin_db() -> f64 {
@@ -716,6 +732,7 @@ impl Default for GainConfig {
             peak_analysis: PeakAnalysisMode::SinglePass,
             overload_policy: OverloadPolicy::MuteRecover,
             dsd_safety_margin_db: default_dsd_safety_margin_db(),
+            limiter: LimiterMode::Off,
         }
     }
 }
@@ -1505,6 +1522,7 @@ impl Settings {
                     peak_analysis: PeakAnalysisMode::TwoPass,
                     overload_policy: OverloadPolicy::Error,
                     dsd_safety_margin_db: 0.25,
+                    limiter: LimiterMode::Off,
                 }),
                 resampler: Some(ResamplerConfig {
                     phase: FilterPhase::Linear,
@@ -1570,6 +1588,7 @@ impl Settings {
                     peak_analysis: PeakAnalysisMode::SinglePass,
                     overload_policy: OverloadPolicy::Error,
                     dsd_safety_margin_db: 0.25,
+                    limiter: LimiterMode::Off,
                 }),
                 resampler: Some(ResamplerConfig {
                     phase: FilterPhase::Linear,
@@ -1635,6 +1654,7 @@ impl Settings {
                     peak_analysis: PeakAnalysisMode::SinglePass,
                     overload_policy: OverloadPolicy::Error,
                     dsd_safety_margin_db: 0.25,
+                    limiter: LimiterMode::Off,
                 }),
                 resampler: Some(ResamplerConfig {
                     phase: FilterPhase::Linear,
@@ -1700,6 +1720,7 @@ impl Settings {
                     peak_analysis: PeakAnalysisMode::SinglePass,
                     overload_policy: OverloadPolicy::Error,
                     dsd_safety_margin_db: 0.25,
+                    limiter: LimiterMode::Off,
                 }),
                 resampler: Some(ResamplerConfig {
                     phase: FilterPhase::Linear,
@@ -2020,6 +2041,13 @@ impl Settings {
             .as_ref()
             .filter(|c| c.enabled)
             .map(CrossfeedConfig::params)
+    }
+
+    /// Whether `[gain] limiter` is on (off when the section is absent).
+    pub fn limiter(&self) -> bool {
+        self.gain
+            .as_ref()
+            .is_some_and(|g| g.limiter == LimiterMode::On)
     }
 
     /// Returns the configured maximum intermediate PCM rate for DSD decimation, if set.

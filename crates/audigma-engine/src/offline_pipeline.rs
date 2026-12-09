@@ -605,6 +605,7 @@ impl OfflinePipeline {
 
         let target_dsd = topology.target_dsd_config(&plan.dsp_config);
         let eq_phase = settings.eq_config().phase();
+        let limiter = settings.limiter();
 
         let processor = TileProcessor::new_with_input(
             2,
@@ -620,7 +621,7 @@ impl OfflinePipeline {
                 convolution: None,
                 eq_phase,
                 hooks: None,
-                limiter: false,
+                limiter,
             },
         )?;
         let mult = processor.rate_multiplier();
@@ -641,7 +642,7 @@ impl OfflinePipeline {
             convolution: None,
             hooks: None,
             hook_controls: OfflineHookControls::default(),
-            limiter: false,
+            limiter,
         })
     }
 
@@ -784,9 +785,10 @@ impl OfflinePipeline {
         Ok(self)
     }
 
-    /// Runs the safety limiter at the cascade output ([`TileProcessorExtras::limiter`]), with the
-    /// ceiling of the plan's safety margin, preserving any configured convolution and hooks.
-    /// Rebuilds the processor's per-rate state on the calling thread, keeping the worker threads.
+    /// Switches the safety limiter at the cascade output ([`TileProcessorExtras::limiter`]), with the
+    /// ceiling of the plan's safety margin, preserving any configured convolution and hooks. The
+    /// pipeline starts with `[gain] limiter`; this overrides it. Rebuilds the processor's per-rate
+    /// state on the calling thread, keeping the worker threads.
     ///
     /// Its delay is discarded at the start and flushed at the end like every other stage's, so the
     /// output keeps its length and alignment. Two-pass peak analysis measures ahead of it.

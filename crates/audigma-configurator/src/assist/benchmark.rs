@@ -21,7 +21,8 @@ use audigma_dsp::modulator::Modulator;
 use audigma_dsp::rates::PcmRateHz;
 use audigma_engine::traits::{AudioInput, DecoderInput};
 use audigma_engine::{
-    ChannelWorkerPool, MockAudioInput, OfflinePipeline, TargetDsdConfig, WorkerSetup,
+    ChannelWorkerPool, MockAudioInput, OfflinePipeline, TargetDsdConfig, TileProcessorExtras,
+    WorkerSetup,
 };
 use audigma_format::AudioStreamInfo;
 use audigma_format::decoder::AudioDecoder;
@@ -158,6 +159,9 @@ pub struct BenchmarkResult {
     pub input_rate_hz: u32,
     /// `Pcm` or `Dsd`, as the engine reports it.
     pub target_format: String,
+    /// Whether `[gain] limiter` was on: the end-to-end and worker-pool stages then run the safety
+    /// limiter (idle on the -6 dBFS stimulus), the sequential baseline does not.
+    pub limiter: bool,
     pub worker_throughput_x: f64,
     pub sequential_throughput_x: f64,
     pub speedup_factor: f64,
@@ -396,7 +400,8 @@ pub fn run(
         overload_policy: OverloadPolicy::MuteRecover,
         seed_base: 12345,
     });
-    let mut worker_pool = ChannelWorkerPool::new(
+    let limiter = settings.limiter();
+    let mut worker_pool = ChannelWorkerPool::new_with_input(
         2,
         plan.dsp_config.phase,
         apodization,
@@ -405,11 +410,16 @@ pub fn run(
         input_rate,
         BLOCK_FRAMES,
         target_dsd,
+        None,
         // Unpinned, but with the platform waiter: the pool must block the way production does.
         Some(WorkerSetup {
             waiter: audigma_io::wait::waiter(),
             ..Default::default()
         }),
+        TileProcessorExtras {
+            limiter,
+            ..Default::default()
+        },
     )
     .map_err(fail)?;
     let mut pool_block = || -> Result<(), BenchmarkError> {
@@ -461,6 +471,7 @@ pub fn run(
         filter: plan.dsp_config.filter_description(stage0_rate),
         input_rate_hz: input_rate.get(),
         target_format: format!("{:?}", report.target_format),
+        limiter,
         worker_throughput_x,
         sequential_throughput_x: seq_throughput_x,
         speedup_factor,

@@ -80,11 +80,11 @@ format = "pcm"
 ## proportionally more CPU, and must be supported by the DAC.
 pcm_rate_hz = 192000
 
-## Level before processing, headroom and overload handling.
+## Level before processing, headroom, the safety limiter and overload handling.
 ##
 ## A fixed preamp, the extra margin kept below the stable input limit of the
-## 1-bit modulator, true-peak analysis for conversions, and what happens if the
-## modulator overloads.
+## 1-bit modulator, true-peak analysis for conversions, an optional safety
+## limiter, and what happens if the modulator overloads.
 [gain]
 ## Fixed gain applied before all processing (dB).
 ##

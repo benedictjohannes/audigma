@@ -60,6 +60,7 @@ pub fn run_benchmark(args: BenchmarkArgs) -> Result<(), CliError> {
             "filter": r.filter,
             "input_rate_hz": r.input_rate_hz,
             "target_format": r.target_format,
+            "limiter": r.limiter,
             "dsp_worker_throughput_x_realtime": r.worker_throughput_x,
             "dsp_sequential_throughput_x_realtime": r.sequential_throughput_x,
             "dsp_speedup_factor": r.speedup_factor,
@@ -86,6 +87,11 @@ pub fn run_benchmark(args: BenchmarkArgs) -> Result<(), CliError> {
         println!("=======================================================");
         println!("  Input Rate:            {} Hz", r.input_rate_hz);
         println!("  Target Format:         {}", r.target_format);
+        if r.limiter {
+            println!(
+                "  Limiter:               on (worker pool and end to end, not the sequential baseline)"
+            );
+        }
         println!(
             "  Worker Pool Rate:      {:.2}x real-time ({})",
             r.worker_throughput_x, realtime_status

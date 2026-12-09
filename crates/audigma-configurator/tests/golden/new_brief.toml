@@ -21,7 +21,7 @@ format = "pcm"
 ## PCM output sample rate.
 pcm_rate_hz = 192000
 
-## Level before processing, headroom and overload handling.
+## Level before processing, headroom, the safety limiter and overload handling.
 [gain]
 ## Fixed gain applied before all processing (dB). Default: 0.0. Range: -120 to
 ## 12.

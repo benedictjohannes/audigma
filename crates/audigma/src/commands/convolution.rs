@@ -222,6 +222,7 @@ pub fn latency_json(latency: &PipelineLatency) -> Value {
         "eq_ms": latency.eq.seconds * 1e3,
         "convolution_ms": latency.convolution.seconds * 1e3,
         "cascade_ms": latency.cascade.seconds * 1e3,
+        "limiter_ms": latency.limiter.seconds * 1e3,
         "total_ms": latency.total.seconds * 1e3,
         "total_output_samples": latency.total.output_samples,
     })
@@ -230,12 +231,13 @@ pub fn latency_json(latency: &PipelineLatency) -> Value {
 /// The text line of the latency breakdown.
 pub fn latency_line(latency: &PipelineLatency) -> String {
     format!(
-        "Latency:       {:.2} ms (input {:.2}, eq {:.2}, convolution {:.2}, cascade {:.2})",
+        "Latency:       {:.2} ms (input {:.2}, eq {:.2}, convolution {:.2}, cascade {:.2}, limiter {:.2})",
         latency.total.seconds * 1e3,
         latency.input.seconds * 1e3,
         latency.eq.seconds * 1e3,
         latency.convolution.seconds * 1e3,
-        latency.cascade.seconds * 1e3
+        latency.cascade.seconds * 1e3,
+        latency.limiter.seconds * 1e3
     )
 }
 

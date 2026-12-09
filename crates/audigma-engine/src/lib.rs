@@ -60,8 +60,9 @@ pub use lifecycle::{
 pub use live_pipeline::{
     ConfigState, ConfigStatus, ConvolutionSelection, ConvolutionTelemetry, CrossfeedStatus,
     CrossfeedTelemetry, DaemonControlHandle, DaemonOutputFormat, DaemonState, DaemonTelemetry,
-    DaemonVolumeMode, DspSession, EqSelection, EqStatus, LatencyTelemetry, LivePipeline,
-    LoudnessStatus, PauseReason, ReportedLatencyTelemetry, StreamExitReason,
+    DaemonVolumeMode, DspSession, EqSelection, EqStatus, LatencyTelemetry, LimiterChannelTelemetry,
+    LimiterTelemetry, LivePipeline, LoudnessStatus, PauseReason, ReportedLatencyTelemetry,
+    StreamExitReason,
 };
 pub use loudness_slew::{
     LoudnessBank, LoudnessControls, LoudnessSettings, LoudnessSlew, LoudnessTarget,

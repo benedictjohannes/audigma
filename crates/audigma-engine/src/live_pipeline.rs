@@ -34,8 +34,10 @@ use crate::traits::{AudioInput, AudioOutput, EngineError};
 use crate::transport::{pack_and_write_stereo_dsd, write_output_all};
 use crate::worker::TileProcessorExtras;
 use crate::worker::{
-    InputDspConfig, InputResampling, InputTileControls, TargetDsdConfig, WorkerSetup,
+    InputDspConfig, InputResampling, InputTileControls, SharedLimiterStats, TargetDsdConfig,
+    WorkerSetup,
 };
+use audigma_dsp::LimiterStats;
 use audigma_dsp::VolumeLevel;
 use audigma_dsp::config::{SampleFormat, TargetRateSpec};
 use audigma_dsp::crossfeed::{CrossfeedParams, CrossfeedProblem, CrossfeedVariant};
@@ -396,6 +398,14 @@ pub struct DaemonTelemetry {
     #[serde(default)]
     pub drift_estimate_ppm: Option<f64>,
     pub overload_count: u64,
+    /// The safety limiter of the running pipeline; `None` while no stream runs or the limiter is
+    /// off (`[gain] limiter`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limiter: Option<LimiterTelemetry>,
+    /// PCM samples above full scale per channel in this run, before dither: clipped for integer
+    /// formats, passed on verbatim for float ones. `None` while no stream runs or for DSD targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcm_overs: Option<Vec<u64>>,
     pub xrun_count: u64,
     pub generation: u64,
     /// Configuration file of the daemon; `None` until the daemon sets it.
@@ -846,6 +856,8 @@ pub struct LatencyTelemetry {
     /// Zero without a convolution.
     pub convolution_ms: f64,
     pub cascade_ms: f64,
+    /// The safety limiter's look-ahead; zero with the limiter off.
+    pub limiter_ms: f64,
     pub total_ms: f64,
 }
 
@@ -857,7 +869,54 @@ impl LatencyTelemetry {
             eq_ms: latency.eq.seconds * 1e3,
             convolution_ms: latency.convolution.seconds * 1e3,
             cascade_ms: latency.cascade.seconds * 1e3,
+            limiter_ms: latency.limiter.seconds * 1e3,
             total_ms: latency.total.seconds * 1e3,
+        }
+    }
+}
+
+/// `status` view of the safety limiter ([`DaemonTelemetry::limiter`], `docs/Telemetry.md`):
+/// cumulative over the run. Frames are at the cascade input rate (one limiter block each).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LimiterTelemetry {
+    /// Runs of frames with the gain below 1.0. The gain is linked, so this is the same on every
+    /// channel.
+    pub engagements: u64,
+    /// Frames the gain reduced.
+    pub engaged_frames: u64,
+    /// Largest gain reduction applied, dB (0 if never engaged).
+    pub max_reduction_db: f64,
+    /// What each channel triggered, in channel order.
+    pub channels: Vec<LimiterChannelTelemetry>,
+}
+
+/// One channel's part of [`LimiterTelemetry`]: the peaks of this channel that crossed the ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LimiterChannelTelemetry {
+    /// Runs of frames whose peak was above the ceiling.
+    pub overs: u64,
+    /// Frames whose peak was above the ceiling.
+    pub over_frames: u64,
+}
+
+impl LimiterTelemetry {
+    /// The view of a pool's per-channel figures
+    /// ([`ChannelWorkerPool::channel_limiter_stats`](crate::ChannelWorkerPool::channel_limiter_stats)).
+    /// The applied reduction is linked, so it comes from the first channel.
+    pub fn of(stats: &[LimiterStats]) -> Self {
+        let applied = stats.first().copied().unwrap_or_default();
+        Self {
+            engagements: applied.engagements,
+            engaged_frames: applied.engaged_blocks,
+            // `+ 0.0`: an unengaged limiter's `-0.0` reads as 0.
+            max_reduction_db: applied.max_reduction_db() + 0.0,
+            channels: stats
+                .iter()
+                .map(|s| LimiterChannelTelemetry {
+                    overs: s.overs,
+                    over_frames: s.over_blocks,
+                })
+                .collect(),
         }
     }
 }
@@ -906,6 +965,60 @@ struct StreamInfo {
     latency: PipelineLatency,
     /// The end-to-end delay published to the input's sources; `None` while the input reports none.
     reported: Option<LatencyReport>,
+    /// The run's safety counters, which the streaming loop keeps current.
+    counters: Arc<SafetyCounters>,
+}
+
+/// A run's per-channel safety counters (`docs/Telemetry.md`): the streaming loop stores them with
+/// every telemetry sync and `get_telemetry` reads them. Atomics, so the loop never locks for them.
+#[derive(Debug)]
+struct SafetyCounters {
+    /// The limiter's figures per channel; empty without a limiter.
+    limiter: Box<[SharedLimiterStats]>,
+    /// Samples above full scale per channel ([`PcmQuantizer::over_counts`]); empty for DSD targets.
+    pcm_overs: Box<[AtomicU64]>,
+}
+
+impl SafetyCounters {
+    fn new(channels: usize, limiter: bool, pcm: bool) -> Self {
+        let per_channel = |on: bool| if on { channels } else { 0 };
+        Self {
+            limiter: (0..per_channel(limiter))
+                .map(|_| SharedLimiterStats::new())
+                .collect(),
+            pcm_overs: (0..per_channel(pcm)).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// Copies the pool's limiter figures and the quantizer's over counts.
+    fn store(&self, processor: &TileProcessor, quantizer: Option<&PcmQuantizer>) {
+        for (channel, shared) in self.limiter.iter().enumerate() {
+            if let Some(stats) = processor.channel_limiter_stats(channel) {
+                shared.store(stats);
+            }
+        }
+        if let Some(quantizer) = quantizer {
+            for (shared, &count) in self.pcm_overs.iter().zip(quantizer.over_counts()) {
+                shared.store(count, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn limiter(&self) -> Option<LimiterTelemetry> {
+        (!self.limiter.is_empty()).then(|| {
+            let stats: Vec<LimiterStats> = self.limiter.iter().map(|s| s.load()).collect();
+            LimiterTelemetry::of(&stats)
+        })
+    }
+
+    fn pcm_overs(&self) -> Option<Vec<u64>> {
+        (!self.pcm_overs.is_empty()).then(|| {
+            self.pcm_overs
+                .iter()
+                .map(|c| c.load(Ordering::Relaxed))
+                .collect()
+        })
+    }
 }
 
 /// The run's [`StreamInfo`]. Written by the streaming loop at run start, when the latency report
@@ -1536,6 +1649,8 @@ impl DaemonControlHandle {
             drift_estimate_ppm: Some(load_f64(&self.telemetry.drift_estimate_ppm))
                 .filter(|v| !v.is_nan()),
             overload_count: self.telemetry.overload_count.load(Ordering::Relaxed),
+            limiter: stream.as_ref().and_then(|s| s.counters.limiter()),
+            pcm_overs: stream.as_ref().and_then(|s| s.counters.pcm_overs()),
             xrun_count: self.telemetry.xrun_count.load(Ordering::Relaxed),
             generation: self.generation.load(Ordering::Relaxed),
             daemon_uptime_secs: self.daemon_start.elapsed().as_secs(),
@@ -2020,7 +2135,7 @@ impl LivePipeline {
                 convolution: self.convolution.as_deref(),
                 eq_phase: self.settings.eq_config().phase(),
                 hooks: None,
-                limiter: false,
+                limiter: self.settings.limiter(),
             },
         )?;
         pool.latency(raw_dsd)
@@ -2123,7 +2238,7 @@ impl LivePipeline {
                 convolution: self.convolution.as_deref(),
                 eq_phase: self.settings.eq_config().phase(),
                 hooks: None,
-                limiter: false,
+                limiter: self.settings.limiter(),
             },
             self.worker_setup.clone(),
         )?;
@@ -2134,7 +2249,13 @@ impl LivePipeline {
         // The crossfeed status describes this run only: `_crossfeed_run` clears it on every exit.
         let _crossfeed_run = CrossfeedRun(&control.crossfeed);
         let pipeline_latency = processor.latency(raw_dsd_input.is_some())?;
-        // The convolution and latency status describe this run only: `stream_run` clears them.
+        // The convolution, latency and safety-counter status describe this run only: `stream_run`
+        // clears them.
+        let safety_counters = Arc::new(SafetyCounters::new(
+            num_channels,
+            processor.has_limiter(),
+            !is_dsd,
+        ));
         let stream_run = StreamRun::start(
             &control.stream,
             StreamInfo {
@@ -2153,6 +2274,7 @@ impl LivePipeline {
                     }),
                 latency: pipeline_latency,
                 reported: None,
+                counters: Arc::clone(&safety_counters),
             },
         );
         let dsp_latency_ns = (pipeline_latency.total.seconds * 1e9).round() as u64;
@@ -2366,6 +2488,7 @@ impl LivePipeline {
                         start_time.elapsed().as_secs(),
                     );
                     control.set_output_graph_rate(output.graph_rate_hz());
+                    safety_counters.store(&processor, pcm_quantizer.as_ref());
                     publish_latency!();
                 }
             };

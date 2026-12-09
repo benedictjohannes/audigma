@@ -8,6 +8,7 @@ use audigma_dsp::{EqSlot, VolumeLevel};
 
 use super::InstanceArgs;
 use super::crossfeed::{CrossfeedChoice, variant_label};
+use super::limiter::{limiter_line, per_channel};
 use super::loudness::reference_given;
 use crate::error::CliError;
 use crate::ipc::{
@@ -249,6 +250,12 @@ fn print_telemetry(telem: &audigma_engine::DaemonTelemetry) {
         telem.max_dsp_tile_us, telem.late_dsp_tiles
     );
     println!("  Overload Events:     {}", telem.overload_count);
+    if let Some(limiter) = &telem.limiter {
+        println!("  Limiter:             {}", limiter_line(limiter));
+    }
+    if let Some(overs) = &telem.pcm_overs {
+        println!("  PCM Overs:           {}", per_channel(overs));
+    }
     println!("  Output XRuns:        {}", telem.xrun_count);
     if telem.rate_switch_count > 0 {
         println!("  Rate Switches:       {}", telem.rate_switch_count);
@@ -325,8 +332,8 @@ fn convolution_line(c: &audigma_engine::ConvolutionTelemetry) -> String {
 /// The `status` line of the latency: the total and where it comes from.
 fn latency_line(l: &audigma_engine::LatencyTelemetry) -> String {
     format!(
-        "{:.1} ms (input {:.1}, eq {:.1}, convolution {:.1}, cascade {:.1})",
-        l.total_ms, l.input_ms, l.eq_ms, l.convolution_ms, l.cascade_ms
+        "{:.1} ms (input {:.1}, eq {:.1}, convolution {:.1}, cascade {:.1}, limiter {:.1})",
+        l.total_ms, l.input_ms, l.eq_ms, l.convolution_ms, l.cascade_ms, l.limiter_ms
     )
 }
 
@@ -816,11 +823,12 @@ mod tests {
             eq_ms: 14.2,
             convolution_ms: 5.3,
             cascade_ms: 0.06,
-            total_ms: 20.5,
+            limiter_ms: 1.7,
+            total_ms: 22.2,
         };
         assert_eq!(
             latency_line(&l),
-            "20.5 ms (input 0.9, eq 14.2, convolution 5.3, cascade 0.1)"
+            "22.2 ms (input 0.9, eq 14.2, convolution 5.3, cascade 0.1, limiter 1.7)"
         );
     }
 

@@ -199,6 +199,8 @@ pub fn run_play(args: PlayArgs) -> Result<(), CliError> {
     let (pipeline, convolution) = attach_offline(pipeline, active.as_ref())?;
     if let Some(convolution) = &convolution {
         stage_lines.extend(convolution.lines());
+    }
+    if convolution.is_some() || pipeline.processor().has_limiter() {
         let latency = pipeline
             .processor()
             .latency(input.dsd_decode_config().is_some())?;
@@ -409,6 +411,7 @@ fn play_alsa(
     let xruns = alsa_output.xrun_count();
 
     if args.json {
+        let (limiter, pcm_overs) = super::limiter::report_json(&report);
         let json_val = json!({
             "device": alsa_output.device(),
             "alsa_format": alsa_output.alsa_format(),
@@ -419,6 +422,8 @@ fn play_alsa(
             "xrun_count": xruns,
             "applied_gain_db": report.applied_gain_db,
             "overload_count": report.overload_count,
+            "limiter": limiter,
+            "pcm_overs": pcm_overs,
             "elapsed_ms": report.elapsed_ms,
         });
         println!("{}", serde_json::to_string_pretty(&json_val).unwrap());
@@ -435,6 +440,9 @@ fn play_alsa(
             alsa_output.bytes_written()
         );
         eprintln!("  XRuns / Glitches: {}", xruns);
+        for line in super::limiter::report_lines(&report) {
+            eprintln!("  {line}");
+        }
         eprintln!("  Elapsed Time:    {} ms", report.elapsed_ms);
     }
 
@@ -514,6 +522,7 @@ fn play_pipewire(
     let xruns = pw_out.xrun_count();
 
     if args.json {
+        let (limiter, pcm_overs) = super::limiter::report_json(&report);
         let json_val = json!({
             "node": target_node,
             "format": "f32",
@@ -524,6 +533,8 @@ fn play_pipewire(
             "xrun_count": xruns,
             "applied_gain_db": report.applied_gain_db,
             "overload_count": report.overload_count,
+            "limiter": limiter,
+            "pcm_overs": pcm_overs,
             "elapsed_ms": report.elapsed_ms,
         });
         println!("{}", serde_json::to_string_pretty(&json_val).unwrap());
@@ -539,6 +550,9 @@ fn play_pipewire(
             report.total_output_frames, report.total_bytes_written
         );
         eprintln!("  XRuns / Glitches: {}", xruns);
+        for line in super::limiter::report_lines(&report) {
+            eprintln!("  {line}");
+        }
         eprintln!("  Elapsed Time:    {} ms", report.elapsed_ms);
     }
     Ok(())
