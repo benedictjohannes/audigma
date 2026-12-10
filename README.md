@@ -31,8 +31,8 @@ Playing audiophile streams on a Linux desktop usually forces compromises:
 ## Key Features
 
 - **Live Streaming Daemon (`audigma run`):** Background real-time audio service bridging PipeWire virtual sinks to high-rate PCM or exclusive ALSA DSD (Native `DSD_U32` or DoP v1.1 up to DSD512).
-- **Offline File Converter (`audigma convert`):** High-throughput offline batch converter (WAV, FLAC, DSF $\to$ DSF, high-rate PCM, or raw DoP) with two-pass true-peak headroom analysis and album-continuous gapless processing.
-- **Direct Playback (`audigma play`):** Plays audio files through the configured DSP pipeline, straight to an exclusive ALSA device or back into the PipeWire graph.
+- **Offline File Converter (`audigma convert`):** High-throughput offline batch converter (WAV, FLAC, DSF, DFF $\to$ DSF, high-rate PCM, or raw DoP) with two-pass true-peak headroom analysis and album-continuous gapless processing.
+- **Direct Playback (`audigma play`):** Plays audio files (WAV, FLAC, DSF, DFF) through the configured DSP pipeline, straight to an exclusive ALSA device or back into the PipeWire graph.
 - **Interactive Configurator (`audigma configure`):** Guided configuration editor available as both a terminal TUI (`audigma configure tui`) and a localhost Web UI (`audigma configure web`).
 - **Real-Time Telemetry & Health (`audigma status`):** Live monitoring of buffer fills, clock drift compensation (ASRC $\delta_{\text{ppm}}$), modulator operating envelopes, and per-worker real-time execution budgets.
 - **System Tray Integration (Linux):** Optional desktop StatusNotifierItem for volume control, muting, and daemon state inspection.

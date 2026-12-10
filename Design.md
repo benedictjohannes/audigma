@@ -97,7 +97,7 @@ This file describes audio behavior, formulas and configuration. Backend-specific
    - Desktop applications (browsers, YouTube Music) and dedicated players (MPD) play through the same pipeline without `Device or resource busy` lockouts.
 
 2. **Offline File / Stream Converter (`audigma convert`):**
-   - Reads a file (`WAV`/`FLAC`/`DSF`) or `stdin` (`raw`), runs the DSP without hardware clock tracking, and writes `.dsf`, high-rate `.wav`/`.flac`, or raw DoP/PCM to `stdout`.
+   - Reads a file (`WAV`/`FLAC`/`DSF`/`DFF`) or `stdin` (`raw`), runs the DSP without hardware clock tracking, and writes `.dsf`, high-rate `.wav`/`.flac`, or raw DoP/PCM to `stdout`. `audigma play` reads the same file formats. A `.dsf` or `.dff` input (chosen by extension, case-insensitive) must be stereo.
    - Supports deterministic seeding, two-pass true-peak headroom analysis, and exact sample-count duration trimming.
 
 ### 3.2 Clock Family Policies (`[target] rate_family`) & Rate Switching

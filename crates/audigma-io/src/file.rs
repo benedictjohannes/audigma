@@ -7,16 +7,45 @@ use audigma_dsp::fir::HalfBandDecimationCascade;
 use audigma_engine::traits::{AudioInput, AudioOutput, DecoderInput, DsdDecodeConfig, EngineError};
 use audigma_format::AudioStreamInfo;
 use audigma_format::decoder::AudioDecoder;
-use audigma_format::dsf_reader::DsfReader;
+use audigma_format::{AudioMetadata, DffReader, DsfReader, FormatError};
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
+/// A raw DSD container reader: Sony DSF or DSDIFF, both delivering MSB-first per-channel bytes.
+enum DsdFileReader {
+    Dsf(DsfReader<File>),
+    Dff(DffReader<File>),
+}
+
+impl DsdFileReader {
+    fn read_dsd_bytes(&mut self, channels: &mut [&mut [u8]]) -> Result<usize, FormatError> {
+        match self {
+            Self::Dsf(r) => r.read_dsd_bytes(channels),
+            Self::Dff(r) => r.read_dsd_bytes(channels),
+        }
+    }
+
+    fn rewind(&mut self) -> Result<(), FormatError> {
+        match self {
+            Self::Dsf(r) => r.rewind(),
+            Self::Dff(r) => r.rewind(),
+        }
+    }
+
+    fn metadata(&self) -> Option<&AudioMetadata> {
+        match self {
+            Self::Dsf(r) => r.metadata(),
+            Self::Dff(r) => r.metadata(),
+        }
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 enum FileInputSource {
     Pcm(DecoderInput),
-    Dsf {
-        reader: DsfReader<File>,
+    Dsd {
+        reader: DsdFileReader,
         info: AudioStreamInfo,
         decimator_l: HalfBandDecimationCascade,
         decimator_r: HalfBandDecimationCascade,
@@ -28,7 +57,7 @@ enum FileInputSource {
     },
 }
 
-/// File-backed streaming audio input that decodes WAV, FLAC, or Sony DSF files.
+/// File-backed streaming audio input that decodes WAV, FLAC, Sony DSF or DSDIFF files.
 pub struct FileAudioInput {
     source: FileInputSource,
 }
@@ -66,52 +95,72 @@ impl FileAudioInput {
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase());
 
-        if ext.as_deref() == Some("dsf") {
-            let reader = DsfReader::try_new(file)?;
-            let bit_rate = reader.header().bit_rate;
-            let channels = reader.header().channels as u8;
-            let sample_count = reader.total_samples_per_channel();
-
-            let intermediate_rate = audigma_dsp::rates::select_dsd_intermediate_rate(
-                bit_rate,
-                None,
-                max_intermediate_rate_hz,
-            );
-            let stages = bit_rate
-                .power_of_two_decimation_stages_to(intermediate_rate)
-                .unwrap_or(4) as usize;
-            let info = AudioStreamInfo::new_dsd_with_intermediate(
-                bit_rate,
-                channels,
-                Some(sample_count),
-                intermediate_rate,
-            );
-            let divider = 1 << stages;
-            let max_frames = 65536;
-
-            Ok(Self {
-                source: FileInputSource::Dsf {
-                    reader,
-                    info,
-                    decimator_l: HalfBandDecimationCascade::new(stages, max_frames)
-                        .with_gain_db(dsd_gain_db),
-                    decimator_r: HalfBandDecimationCascade::new(stages, max_frames)
-                        .with_gain_db(dsd_gain_db),
-                    dsd_scratch_l: vec![0; max_frames / 8],
-                    dsd_scratch_r: vec![0; max_frames / 8],
-                    divider,
-                    decode: DsdDecodeConfig {
-                        decimation_stages: stages,
-                        gain_db: dsd_gain_db,
-                    },
-                },
-            })
-        } else {
-            let decoder = AudioDecoder::try_new(file, ext.as_deref())?;
-            Ok(Self {
-                source: FileInputSource::Pcm(DecoderInput::new(decoder)),
-            })
+        let reader = match ext.as_deref() {
+            Some("dsf") => DsdFileReader::Dsf(DsfReader::try_new(file)?),
+            Some("dff") => DsdFileReader::Dff(DffReader::try_new(file)?),
+            _ => {
+                let decoder = AudioDecoder::try_new(file, ext.as_deref())?;
+                return Ok(Self {
+                    source: FileInputSource::Pcm(DecoderInput::new(decoder)),
+                });
+            }
+        };
+        let (bit_rate, channels, sample_count) = match &reader {
+            DsdFileReader::Dsf(r) => (
+                r.header().bit_rate,
+                r.header().channels as usize,
+                r.total_samples_per_channel(),
+            ),
+            DsdFileReader::Dff(r) => (
+                r.header().bit_rate,
+                r.header().channels(),
+                r.total_samples_per_channel(),
+            ),
+        };
+        // The raw DSD path (worker-side decoding and the decimators below) is stereo only.
+        if channels != 2 {
+            return Err(EngineError::InvalidTopology {
+                message: format!(
+                    "DSD file input must be stereo; '{}' has {channels} channels",
+                    path_ref.display()
+                ),
+            });
         }
+
+        let intermediate_rate = audigma_dsp::rates::select_dsd_intermediate_rate(
+            bit_rate,
+            None,
+            max_intermediate_rate_hz,
+        );
+        let stages = bit_rate
+            .power_of_two_decimation_stages_to(intermediate_rate)
+            .unwrap_or(4) as usize;
+        let info = AudioStreamInfo::new_dsd_with_intermediate(
+            bit_rate,
+            2,
+            Some(sample_count),
+            intermediate_rate,
+        );
+        let divider = 1 << stages;
+        let max_frames = 65536;
+
+        Ok(Self {
+            source: FileInputSource::Dsd {
+                reader,
+                info,
+                decimator_l: HalfBandDecimationCascade::new(stages, max_frames)
+                    .with_gain_db(dsd_gain_db),
+                decimator_r: HalfBandDecimationCascade::new(stages, max_frames)
+                    .with_gain_db(dsd_gain_db),
+                dsd_scratch_l: vec![0; max_frames / 8],
+                dsd_scratch_r: vec![0; max_frames / 8],
+                divider,
+                decode: DsdDecodeConfig {
+                    decimation_stages: stages,
+                    gain_db: dsd_gain_db,
+                },
+            },
+        })
     }
 }
 
@@ -120,14 +169,14 @@ impl AudioInput for FileAudioInput {
     fn info(&self) -> &AudioStreamInfo {
         match &self.source {
             FileInputSource::Pcm(dec) => dec.info(),
-            FileInputSource::Dsf { info, .. } => info,
+            FileInputSource::Dsd { info, .. } => info,
         }
     }
 
     fn read_stereo(&mut self, left: &mut [f64], right: &mut [f64]) -> Result<usize, EngineError> {
         match &mut self.source {
             FileInputSource::Pcm(dec) => dec.read_stereo(left, right),
-            FileInputSource::Dsf {
+            FileInputSource::Dsd {
                 reader,
                 decimator_l,
                 decimator_r,
@@ -175,15 +224,15 @@ impl AudioInput for FileAudioInput {
     fn dsd_decode_config(&self) -> Option<DsdDecodeConfig> {
         match &self.source {
             FileInputSource::Pcm(_) => None,
-            FileInputSource::Dsf { decode, .. } => Some(*decode),
+            FileInputSource::Dsd { decode, .. } => Some(*decode),
         }
     }
 
     fn decode_delay_frames(&self) -> f64 {
         match &self.source {
             FileInputSource::Pcm(_) => 0.0,
-            // The DSF decoder's half-band cascade, in DSD bits, over its divider: decoded frames.
-            FileInputSource::Dsf {
+            // The DSD decoder's half-band cascade, in DSD bits, over its divider: decoded frames.
+            FileInputSource::Dsd {
                 decimator_l,
                 divider,
                 ..
@@ -196,14 +245,14 @@ impl AudioInput for FileAudioInput {
             FileInputSource::Pcm(_) => Err(EngineError::InvalidTopology {
                 message: "PCM file input does not provide raw DSD bytes".into(),
             }),
-            FileInputSource::Dsf { reader, .. } => Ok(reader.read_dsd_bytes(channels)?),
+            FileInputSource::Dsd { reader, .. } => Ok(reader.read_dsd_bytes(channels)?),
         }
     }
 
-    fn metadata(&self) -> Option<&audigma_format::AudioMetadata> {
+    fn metadata(&self) -> Option<&AudioMetadata> {
         match &self.source {
             FileInputSource::Pcm(dec) => dec.metadata(),
-            FileInputSource::Dsf { reader, .. } => reader.metadata(),
+            FileInputSource::Dsd { reader, .. } => reader.metadata(),
         }
     }
 
@@ -211,7 +260,7 @@ impl AudioInput for FileAudioInput {
     fn can_rewind(&self) -> bool {
         match &self.source {
             FileInputSource::Pcm(dec) => dec.can_rewind(),
-            FileInputSource::Dsf { .. } => true,
+            FileInputSource::Dsd { .. } => true,
         }
     }
 
@@ -219,7 +268,7 @@ impl AudioInput for FileAudioInput {
     fn rewind(&mut self) -> Result<(), EngineError> {
         match &mut self.source {
             FileInputSource::Pcm(dec) => dec.rewind(),
-            FileInputSource::Dsf {
+            FileInputSource::Dsd {
                 reader,
                 decimator_l,
                 decimator_r,
