@@ -7,7 +7,7 @@ repository.workspace = true
 rust-version.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Audio container formats (DSF/WAV) and exact hardware bit-packers (DSD_U32_BE, DoP s32le/s24le/s24_3le) for audigma"
+description = "Audio container formats (DSF/DSDIFF/WAV/FLAC) and exact hardware bit-packers (DSD_U32_BE, DoP s32le/s24le/s24_3le) for audigma"
 
 [dependencies]
 audigma-dsp.workspace = true

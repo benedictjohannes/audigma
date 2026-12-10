@@ -1,9 +1,11 @@
-//! `audigma-format`: Container formats (`DSF`, `WAV`, `FLAC`) and exact hardware bit-packers
+//! `audigma-format`: Container formats (`DSF`, `DSDIFF` read-only, `WAV`, `FLAC`) and exact hardware bit-packers
 //! (`DSD_U32_BE`, `DoP` across `s32le`, `s24le`, `s24_3le`) (`Design.md §5.2–§5.3`).
 //!
 //! Zero OS audio library dependencies.
 
 pub mod decoder;
+pub mod dff;
+pub mod dff_reader;
 pub mod dop;
 pub mod dsd_u32;
 pub mod dsf;
@@ -15,6 +17,8 @@ pub mod topology;
 pub mod wav_writer;
 
 pub use decoder::{AudioDecoder, AudioStreamInfo};
+pub use dff::{DffChannelId, DffHeader, DffStartTime};
+pub use dff_reader::DffReader;
 pub use dop::{
     DOP_DETECTION_THRESHOLD_FRAMES, DOP_MARKER_EVEN, DOP_MARKER_ODD, DSD_BYTES_PER_DOP_FRAME,
     DopContainerFormat, DopDetector, DopPacker, detect_dop_format_in_pcm_buffer,
@@ -66,6 +70,12 @@ pub enum FormatError {
 
     #[error("invalid Sony DSF v1.01 header: {0}")]
     InvalidDsfHeader(&'static str),
+
+    #[error("invalid DSDIFF v1.5 file: {0}")]
+    InvalidDffHeader(&'static str),
+
+    #[error("DST-compressed DSDIFF is not supported")]
+    DffDstCompressed,
 
     #[error("decoder error: {0}")]
     DecoderError(String),
