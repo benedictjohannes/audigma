@@ -90,6 +90,40 @@ pub fn channel_position_to_spa(pos: &str) -> u32 {
     }
 }
 
+/// An integer rate as a SPA `Enum` choice: `default_rate` (or the first allowed rate when
+/// `default_rate` is not allowed) is the default, and the alternatives list **every** allowed rate,
+/// the default included. That is how SPA nodes publish an enum (the ALSA nodes repeat the default
+/// too). PipeWire 1.0.x, as shipped by Ubuntu 24.04, cannot select a default that is missing from
+/// the alternatives: a 44.1 kHz stream is negotiated up to 48 kHz and a DSD64 stream
+/// (352 800 B/s) fails to link at all.
+fn enum_rate_value(default_rate: u32, allowed: &[u32]) -> libspa::pod::Value {
+    let Some(&first) = allowed.first() else {
+        return libspa::pod::Value::Int(default_rate as i32);
+    };
+    let default = if allowed.contains(&default_rate) {
+        default_rate
+    } else {
+        first
+    };
+    // Repeated allowed rates are one choice, not a one-element enum with duplicates.
+    let mut rates: Vec<i32> = Vec::with_capacity(allowed.len());
+    for &rate in allowed {
+        if !rates.contains(&(rate as i32)) {
+            rates.push(rate as i32);
+        }
+    }
+    if rates.len() == 1 {
+        return libspa::pod::Value::Int(default as i32);
+    }
+    libspa::pod::Value::Choice(libspa::pod::ChoiceValue::Int(libspa::utils::Choice(
+        libspa::utils::ChoiceFlags::empty(),
+        libspa::utils::ChoiceEnum::Enum {
+            default: default as i32,
+            alternatives: rates,
+        },
+    )))
+}
+
 /// Helper function to build dynamic SPA EnumFormat POD choice objects for multi-rate and multi-channel audio.
 pub fn build_format_pod(
     rate_hz: u32,
@@ -106,35 +140,8 @@ pub fn build_format_pod(
         position_ids.push(libspa::utils::Id(libspa::sys::SPA_AUDIO_CHANNEL_UNKNOWN));
     }
 
-    let rate_value = if rate_mode == RateMode::Dynamic && !allowed_rates.is_empty() {
-        let (def, alternatives): (i32, Vec<i32>) = if allowed_rates.contains(&rate_hz) {
-            (
-                rate_hz as i32,
-                allowed_rates
-                    .iter()
-                    .copied()
-                    .filter(|&r| r != rate_hz)
-                    .map(|r| r as i32)
-                    .collect(),
-            )
-        } else {
-            (
-                allowed_rates[0] as i32,
-                allowed_rates[1..].iter().map(|&r| r as i32).collect(),
-            )
-        };
-
-        if alternatives.is_empty() {
-            libspa::pod::Value::Int(def)
-        } else {
-            libspa::pod::Value::Choice(libspa::pod::ChoiceValue::Int(libspa::utils::Choice(
-                libspa::utils::ChoiceFlags::empty(),
-                libspa::utils::ChoiceEnum::Enum {
-                    default: def,
-                    alternatives,
-                },
-            )))
-        }
+    let rate_value = if rate_mode == RateMode::Dynamic {
+        enum_rate_value(rate_hz, allowed_rates)
     } else {
         libspa::pod::Value::Int(rate_hz as i32)
     };
@@ -202,42 +209,7 @@ pub fn build_dsd_format_pod(
         position_ids.push(libspa::utils::Id(libspa::sys::SPA_AUDIO_CHANNEL_UNKNOWN));
     }
 
-    let rate_value = if !allowed_dsd_byte_rates.is_empty() {
-        let (def, alternatives): (i32, Vec<i32>) =
-            if allowed_dsd_byte_rates.contains(&default_dsd_byte_rate) {
-                (
-                    default_dsd_byte_rate as i32,
-                    allowed_dsd_byte_rates
-                        .iter()
-                        .copied()
-                        .filter(|&r| r != default_dsd_byte_rate)
-                        .map(|r| r as i32)
-                        .collect(),
-                )
-            } else {
-                (
-                    allowed_dsd_byte_rates[0] as i32,
-                    allowed_dsd_byte_rates[1..]
-                        .iter()
-                        .map(|&r| r as i32)
-                        .collect(),
-                )
-            };
-
-        if alternatives.is_empty() {
-            libspa::pod::Value::Int(def)
-        } else {
-            libspa::pod::Value::Choice(libspa::pod::ChoiceValue::Int(libspa::utils::Choice(
-                libspa::utils::ChoiceFlags::empty(),
-                libspa::utils::ChoiceEnum::Enum {
-                    default: def,
-                    alternatives,
-                },
-            )))
-        }
-    } else {
-        libspa::pod::Value::Int(default_dsd_byte_rate as i32)
-    };
+    let rate_value = enum_rate_value(default_dsd_byte_rate, allowed_dsd_byte_rates);
 
     let bitorder_value =
         libspa::pod::Value::Choice(libspa::pod::ChoiceValue::Id(libspa::utils::Choice(

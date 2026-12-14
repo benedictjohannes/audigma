@@ -247,6 +247,85 @@ fn test_build_and_parse_dsd_format_pod() {
     assert_eq!(parsed.channels, 2);
 }
 
+/// The rate property of a serialized format pod.
+#[cfg(feature = "pipewire")]
+fn rate_prop(pod: &[u8]) -> libspa::pod::Value {
+    let (_, value) = PodDeserializer::deserialize_any_from(pod).unwrap();
+    let libspa::pod::Value::Object(obj) = value else {
+        panic!("format pod is not an object");
+    };
+    obj.properties
+        .iter()
+        .find(|p| p.key == libspa::sys::SPA_FORMAT_AUDIO_rate)
+        .expect("rate property")
+        .value
+        .clone()
+}
+
+/// The `(default, alternatives)` of the rate property, which must be an `Enum` choice.
+#[cfg(feature = "pipewire")]
+fn rate_enum(pod: &[u8]) -> (i32, Vec<i32>) {
+    match rate_prop(pod) {
+        libspa::pod::Value::Choice(libspa::pod::ChoiceValue::Int(libspa::utils::Choice(
+            _,
+            libspa::utils::ChoiceEnum::Enum {
+                default,
+                alternatives,
+            },
+        ))) => (default, alternatives),
+        other => panic!("rate is not an Enum choice: {other:?}"),
+    }
+}
+
+/// PipeWire 1.0.x (Ubuntu 24.04) only selects values listed in an `Enum` choice's alternatives, so
+/// the default must be repeated there or a 44.1 kHz stream is bumped to 48 kHz and DSD64 cannot
+/// link.
+#[test]
+#[cfg(feature = "pipewire")]
+fn test_advertised_rate_enums_list_every_allowed_rate_including_default() {
+    let positions = vec!["FL".to_string(), "FR".to_string()];
+
+    let pcm_allowed = [44100, 48000, 96000];
+    let all_pcm: Vec<i32> = pcm_allowed.iter().map(|&r| r as i32).collect();
+    // Default is an allowed rate, and a default that is not allowed falls back to the first one.
+    for (requested, expected_default) in [(48000, 48000), (192000, 44100)] {
+        let pod =
+            build_format_pod(requested, 2, &positions, RateMode::Dynamic, &pcm_allowed).unwrap();
+        let (default, alternatives) = rate_enum(&pod);
+        assert_eq!(default, expected_default, "pcm default for {requested}");
+        assert_eq!(alternatives, all_pcm, "pcm alternatives for {requested}");
+    }
+
+    let dsd_allowed = [352_800, 705_600, 1_411_200, 2_822_400];
+    let all_dsd: Vec<i32> = dsd_allowed.iter().map(|&r| r as i32).collect();
+    let pod =
+        audigma_io::pipewire::build_dsd_format_pod(2, &positions, 352_800, &dsd_allowed).unwrap();
+    let (default, alternatives) = rate_enum(&pod);
+    assert_eq!(default, 352_800);
+    assert_eq!(alternatives, all_dsd);
+}
+
+/// Repeated allowed rates collapse: one distinct rate stays a plain value, and an enum never
+/// lists the same rate twice.
+#[test]
+#[cfg(feature = "pipewire")]
+fn test_advertised_rate_enums_collapse_duplicate_allowed_rates() {
+    let positions = vec!["FL".to_string(), "FR".to_string()];
+
+    let pod = build_format_pod(48000, 2, &positions, RateMode::Dynamic, &[48000, 48000]).unwrap();
+    assert!(matches!(rate_prop(&pod), libspa::pod::Value::Int(48000)));
+
+    let pod = build_format_pod(
+        48000,
+        2,
+        &positions,
+        RateMode::Dynamic,
+        &[44100, 48000, 44100],
+    )
+    .unwrap();
+    assert_eq!(rate_enum(&pod), (48000, vec![44100, 48000]));
+}
+
 #[test]
 #[cfg(feature = "pipewire")]
 fn test_pipewire_virtual_sink_initial_volume_state() {
