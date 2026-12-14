@@ -36,7 +36,7 @@ This file describes audio behavior, formulas and configuration. Backend-specific
    - **Rails & recovery:** a fill below 10 ms or above max(250 ms, 2 × setpoint) is acted on only after a 50 ms debounce (an end-of-stream drain does not move the correction); a confirmed rail counts a starvation/overrun fault, applies the full correction in the restoring direction and clears the estimator window. Rails are not checked during the 2 s warm-up. Each stream (and each rate switch) starts a fresh controller; on idle entry the warm-up restarts and the window, trim, setpoint and rails reset while the estimate is kept.
 
 6. **DSD Ingestion & Bounded Decimation Remodulation:**
-   - A DSD input (SPA `audio/dsd`, Sony `.dsf` file, or auto-detected DoP) is always remodulated, also when its bit rate equals the target DSD rate:
+   - A DSD input (SPA `audio/dsd`, Sony `.dsf`, or DSDIFF `.dff` file) is always remodulated, also when its bit rate equals the target DSD rate:
      $$\text{DSD}_{\text{in}} \xrightarrow{\text{decimate}} \text{PCM}_{\text{intermediate}} \xrightarrow{\text{gain / ASRC / EQ}} \text{PCM}_{\text{intermediate}} \xrightarrow{2^K \text{ FIR cascade}} \text{DSM} \xrightarrow{} \text{DSD}_{\text{out}}$$
    - There is no bit-exact passthrough. A copied stream could not carry the profile headroom $L - M$ (§4.4) or `[input.dsd] gain_db`, so it would play at a different level from the remodulated path, with a step wherever the two meet (e.g. reaching $0\text{ dB}$ volume).
    - **Intermediate Rate Formula:**
@@ -329,7 +329,7 @@ The engine state machine runs through:
 
 1. **Native `DSD_U32_BE` / `DSD_U32_LE`:**
    - Packs 32 consecutive 1-bit DSD samples per channel into each 32-bit container word (`f_frame = f_bit / 32`), MSB-first bit ordering (`bitrev=0` unless device quirks specify LSB-first).
-2. **DoP (DSD over PCM v1.1) — Three Container Alignments & Auto-Detection:**
+2. **DoP (DSD over PCM v1.1) — Three Container Alignments:**
    - Carries 16 DSD bits (2 bytes: `HI`, `LO`, oldest bit in MSB) per channel per PCM frame, with an 8-bit marker alternating `0x05` and `0xFA` on consecutive frames (synchronized across stereo channels).
    - DACs expose different 24/32-bit integer formats, so all three alignments are supported. `output.dop_sample_format` picks one or `auto` (the default); each places the marker in the DAC's top 24 bits:
      - **`s32le` (32-bit container, MSB-justified):** 24-bit DoP word shifted left by 8 (`0xMM_HI_LO_00`, written little-endian as `[0x00, LO, HI, MM]`).
@@ -337,7 +337,6 @@ The engine state machine runs through:
      - **`s24_3le` (packed 24-bit container, 3 bytes/sample):** written little-endian as `[LO, HI, MM]`.
    - **`output.dop_sample_format` values:** `auto` (default), `s32le`, `s24le`, `s24_3le`. DoP needs a 24-bit word, so any other sample format (`s16le`, float, native DSD words) is rejected when the settings are parsed. With a device, `auto` negotiates the word when the device opens ([ALSA.md](docs/backends/ALSA.md)); a pinned word is used alone and fails the open if refused.
    - **One DoP word per stream:** the packed bytes are always in the word the device was opened with, re-negotiated on every device reopen. Outputs with no device (files, pipes) use the configured word, and `auto` writes `s32le`. `-o -` needs a pinned word (§5.3).
-   - **DoP Ingestion via Auto-Detection (128 Alternating Frames):** incoming DoP inside a PCM carrier is identified by 128 consecutive alternating `0x05`/`0xFA` marker frames across all active channels ($\approx 0.72\text{ ms}$ at DoP64). This gives zero false positives on natural PCM, requires no manual transport declaration, and unpacks the 16-bit DSD payload per channel.
 3. **Sony DSF Container (`.dsf`):**
    - Little-endian `DSD `, `fmt `, and `data` chunks; interleaves channels in fixed **4096-byte blocks per channel** (`L[4096], R[4096]`), with declared bit ordering (`1` = LSB-first per Sony DSF v1.01, `8` = MSB-first) and exact per-channel `sample_count` in bits.
    - **Final Block Padding (`dsf_pad_mode`):** Sony DSF v1.01 §4 specifies `0x00` fill for unused trailing bytes in the final 4096-byte block. However, naive players that ignore `sample_count` play those trailing `0x00` bytes as full-negative DC (~11.6 ms pop at DSD64). `audigma` supports:

@@ -20,8 +20,7 @@ pub use decoder::{AudioDecoder, AudioStreamInfo};
 pub use dff::{DffChannelId, DffHeader, DffStartTime};
 pub use dff_reader::DffReader;
 pub use dop::{
-    DOP_DETECTION_THRESHOLD_FRAMES, DOP_MARKER_EVEN, DOP_MARKER_ODD, DSD_BYTES_PER_DOP_FRAME,
-    DopContainerFormat, DopDetector, DopPacker, detect_dop_format_in_pcm_buffer,
+    DOP_MARKER_EVEN, DOP_MARKER_ODD, DSD_BYTES_PER_DOP_FRAME, DopContainerFormat, DopPacker,
     unpack_stereo_dop_frames,
 };
 pub use dsd_u32::{
