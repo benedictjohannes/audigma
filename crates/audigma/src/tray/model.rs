@@ -366,6 +366,14 @@ pub struct TrayModel {
 /// convention, used by KDE). Hosts that report smaller units accumulate until a notch.
 pub const SCROLL_NOTCH: i32 = 120;
 
+/// A delta of exactly this size is a whole notch counted by the host, not a fraction of a Qt
+/// notch. GNOME's AppIndicator extension sends `floor(dy)` of Clutter's smooth-scroll delta,
+/// which is ±1 for a wheel notch, and Qt wheels never report 1. Larger deltas are ambiguous: a
+/// GNOME touchpad flick (`floor(dy)` of 2 or more) cannot be told from a small Qt touchpad
+/// delta, so they are taken as Qt units and accumulate. Clutter's sign is the opposite of Qt's:
+/// `+1` is a notch **down**.
+const SCROLL_HOST_COUNTED_NOTCH: u32 = 1;
+
 /// Volume change per scroll notch, in percent.
 pub const SCROLL_STEP_PERCENT: f64 = 2.0;
 
@@ -378,8 +386,15 @@ pub struct ScrollAccumulator {
 
 impl ScrollAccumulator {
     /// Adds `delta` and returns the whole notches reached: positive for scroll up (volume
-    /// up). A direction change discards the remainder of the previous direction.
+    /// up). A direction change discards the remainder of the previous direction. A delta of
+    /// ±[`SCROLL_HOST_COUNTED_NOTCH`] is one notch immediately, in Clutter's sign (positive is
+    /// down, so it is negated), and also discards the remainder (the host counts notches
+    /// itself); other deltas accumulate per [`SCROLL_NOTCH`] in Qt's sign.
     pub fn push(&mut self, delta: i32) -> i32 {
+        if delta.unsigned_abs() == SCROLL_HOST_COUNTED_NOTCH {
+            self.remainder = 0;
+            return -delta;
+        }
         if delta != 0 && self.remainder != 0 && (delta < 0) != (self.remainder < 0) {
             self.remainder = 0;
         }
@@ -1328,6 +1343,29 @@ file = "ir/hp.wav"
         assert_eq!(m.icon_name(), "audio-card");
         m.state = DaemonState::Paused;
         assert_eq!(m.icon_name(), "media-playback-pause");
+    }
+
+    #[test]
+    fn scroll_host_counted_notch_follows_clutter_sign() {
+        // GNOME's AppIndicator extension sends +1 per wheel notch down and -1 per notch up,
+        // the opposite of Qt's angle delta.
+        let mut a = ScrollAccumulator::default();
+        assert_eq!(a.push(1), -1);
+        assert_eq!(a.push(1), -1);
+        assert_eq!(a.push(-1), 1);
+        // A pending Qt-style remainder is dropped rather than completed by a counted notch.
+        assert_eq!(a.push(100), 0);
+        assert_eq!(a.push(-1), 1);
+        assert_eq!(a, ScrollAccumulator::default());
+    }
+
+    #[test]
+    fn scroll_extreme_deltas_saturate_instead_of_overflowing() {
+        // The delta comes straight from D-Bus, so any i32 can arrive.
+        let mut a = ScrollAccumulator::default();
+        assert_eq!(a.push(i32::MIN), i32::MIN / SCROLL_NOTCH);
+        let mut a = ScrollAccumulator::default();
+        assert_eq!(a.push(i32::MAX), i32::MAX / SCROLL_NOTCH);
     }
 
     #[test]
