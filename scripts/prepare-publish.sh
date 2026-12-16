@@ -2,7 +2,7 @@
 # Package or publish the workspace to crates.io, with the generated inputs the tarballs need.
 #
 #   scripts/prepare-publish.sh package [cargo args]   # build every .crate, verify it compiles
-#   scripts/prepare-publish.sh publish [cargo args]   # upload crate by crate (needs a token)
+#   scripts/prepare-publish.sh publish [cargo args]   # verify every .crate, then upload crate by crate (needs a token)
 #
 # What it does, in order:
 #   1. Refuses to run on a dirty tree, so the uploaded sources are exactly a commit.
@@ -15,11 +15,15 @@
 #   5. `package`: `cargo package --workspace` (excluding `audigma-measurements`: `publish = false`
 #      but `package` still checks it) with `--allow-dirty` (the generated files are untracked, which
 #      cargo counts as dirty; step 1 already proved nothing else is).
-#      `publish`: the crates one at a time in dependency order, skipping those already on
-#      crates.io and waiting out crates.io rate limits (HTTP 429) up to
-#      `AUDIGMA_PUBLISH_BUDGET_SECS` (default 1500). If the budget runs out it exits 75; run it
-#      again later and it resumes. `cargo publish` itself waits for each crate to appear in the
-#      index before the next one starts.
+#      `publish`: first the same `cargo package --workspace` as `package`, so every crate is
+#      verified before the first upload (a crate failing verification mid-way would otherwise
+#      leave a half-published release; published versions are permanent); `--no-verify` skips
+#      it, for a tree already verified by `package` (CI). Then the crates one at a time in
+#      dependency order with `--no-verify`, skipping those already on crates.io and waiting out
+#      crates.io rate limits (HTTP 429) up to `AUDIGMA_PUBLISH_BUDGET_SECS` (default 1500). If
+#      the budget runs out it exits 75; run it again later and it resumes. `cargo publish` itself
+#      waits for each crate to appear in the index before the next one starts. Extra cargo args
+#      go to `cargo publish` only.
 #
 # Generated files are listed in `.gitignore` files under a `# release:remove` marker.
 set -euo pipefail
@@ -98,10 +102,14 @@ on_registry() {
     [ "$(curl -s -o /dev/null -w '%{http_code}' -A "audigma-release ($repo)" "https://crates.io/api/v1/crates/$1/$2")" = 200 ]
 }
 
-if [ "$mode" = package ]; then
+publish_args=("$@")
+if [ "$mode" = package ] || ! [[ " $* " == *" --no-verify "* ]]; then
     echo "==> cargo package"
-    AUDIGMA_REQUIRE_UI=1 cargo package --workspace --exclude audigma-measurements --allow-dirty "$@"
-    exit 0
+    package_args=()
+    [ "$mode" = package ] && package_args=("$@")
+    AUDIGMA_REQUIRE_UI=1 cargo package --workspace --exclude audigma-measurements --allow-dirty "${package_args[@]}"
+    [ "$mode" = package ] && exit 0
+    publish_args+=(--no-verify) # just verified above
 fi
 
 # Publish one crate at a time. `cargo publish --workspace` is not resumable (it fails on the first
@@ -119,7 +127,7 @@ for crate in $(publishable); do
     while :; do
         echo "==> cargo publish -p $crate"
         log="$backup/publish.log"
-        if AUDIGMA_REQUIRE_UI=1 cargo publish -p "$crate" --allow-dirty "$@" 2>&1 | tee "$log"; then
+        if cargo publish -p "$crate" --allow-dirty "${publish_args[@]}" 2>&1 | tee "$log"; then
             break
         fi
         on_registry "$crate" "$version" && break # uploaded, but the follow-up wait failed
