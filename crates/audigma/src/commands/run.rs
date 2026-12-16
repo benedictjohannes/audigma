@@ -894,7 +894,7 @@ fn run_session(
 
                                 let wait_start = Instant::now();
                                 let mut sink_dropped = false;
-                                let mut last_log_secs = 0u64;
+                                let mut wait_tick_backoff = WaitTickBackoff::new();
 
                                 while control.is_active() {
                                     // An applied rebuild needs no device: re-prepare now, so
@@ -909,9 +909,8 @@ fn run_session(
                                     let elapsed_secs = elapsed_ms / 1000;
                                     control.set_disconnect_info(Some(target_device.clone()), Some(elapsed_ms));
 
-                                    // Periodic waiting heartbeat every 5 seconds
-                                    if elapsed_secs >= last_log_secs + 5 {
-                                        last_log_secs = elapsed_secs;
+                                    // Periodic waiting heartbeat with backoff (1s doubling to 1024s, then 30 min, then hourly)
+                                    if wait_tick_backoff.should_log(elapsed_secs) {
                                         tracing::info!(
                                             target: "audigma::daemon",
                                             event = audigma_log::DEVICE_WAIT_TICK,
@@ -1266,6 +1265,49 @@ fn run_session(
     loop_result
 }
 
+const DEVICE_WAIT_TICK_INITIAL_SECS: u64 = 1;
+/// Doubling stops here; the schedule then steps to 30 minutes and finally hourly.
+const DEVICE_WAIT_TICK_DOUBLING_MAX_SECS: u64 = 1024;
+const DEVICE_WAIT_TICK_HALF_HOUR_SECS: u64 = 1800;
+const DEVICE_WAIT_TICK_MAX_SECS: u64 = 3600;
+
+/// Backoff for `device_wait_tick` logs: the gap between ticks is 1s, 2s, 4s, ..., 1024s,
+/// then 1800s, then 3600s (hourly) for as long as the wait lasts.
+struct WaitTickBackoff {
+    next_log_secs: u64,
+    interval_secs: u64,
+}
+
+impl WaitTickBackoff {
+    fn new() -> Self {
+        Self {
+            next_log_secs: DEVICE_WAIT_TICK_INITIAL_SECS,
+            interval_secs: DEVICE_WAIT_TICK_INITIAL_SECS,
+        }
+    }
+
+    fn next_interval(interval_secs: u64) -> u64 {
+        if interval_secs < DEVICE_WAIT_TICK_DOUBLING_MAX_SECS {
+            (interval_secs * 2).min(DEVICE_WAIT_TICK_DOUBLING_MAX_SECS)
+        } else if interval_secs < DEVICE_WAIT_TICK_HALF_HOUR_SECS {
+            DEVICE_WAIT_TICK_HALF_HOUR_SECS
+        } else {
+            DEVICE_WAIT_TICK_MAX_SECS
+        }
+    }
+
+    /// Returns `true` when `elapsed_secs` has reached the next scheduled tick,
+    /// then schedules the following one with the next (longer) gap.
+    fn should_log(&mut self, elapsed_secs: u64) -> bool {
+        if elapsed_secs < self.next_log_secs {
+            return false;
+        }
+        self.interval_secs = Self::next_interval(self.interval_secs);
+        self.next_log_secs = elapsed_secs.saturating_add(self.interval_secs);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1309,6 +1351,24 @@ dsd_rate = "dsd256"
         assert!(
             !sink_reusable(&held, &settings(1024, 20, 0)),
             "session input key"
+        );
+    }
+
+    #[test]
+    fn wait_tick_backoff_doubles_to_1024s_then_half_hour_then_hourly() {
+        let mut backoff = WaitTickBackoff::new();
+        let mut logged_at = Vec::new();
+        for sec in 0..=15_000 {
+            if backoff.should_log(sec) {
+                logged_at.push(sec);
+            }
+        }
+        // Gaps: 1, 2, 4, ..., 512, 1024, 1800, 3600, 3600
+        assert_eq!(
+            logged_at,
+            vec![
+                1, 3, 7, 15, 31, 63, 127, 255, 511, 1023, 2047, 3847, 7447, 11047, 14647
+            ]
         );
     }
 }
