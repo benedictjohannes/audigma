@@ -1,9 +1,9 @@
  audigma configure  existing file · use case: not set · mode: all
 ┌ Settings ──────────────────────────┐┌ Help ──────────────────────────────────┐
-│ dither_tpdf_seed    12345          ││Name of the preset in the overlay slot, │
-│▾ Gain                              ││applied on top of the primary.          │
-│ preamp_db           0.0            ││                                        │
-│ peak_analysis       single-pass    ││The name of one of the presets defined  │
+│▾ Gain                              ││Name of the preset in the overlay slot, │
+│ preamp_db           0.0            ││applied on top of the primary.          │
+│ peak_analysis       single-pass    ││                                        │
+│ limiter             off            ││The name of one of the presets defined  │
 │▾ Loudness                          ││in this section, or off. A missing key  │
 │ enabled             false          ││also means off.                         │
 │ refere┌ Replace preset ──────────────────────────────────────────────┐       │
