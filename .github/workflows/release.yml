@@ -1,0 +1,164 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  APT_PACKAGES: >-
+    build-essential pkg-config clang libclang-dev libpipewire-0.3-dev libasound2-dev ffmpeg
+
+jobs:
+  check-tag:
+    name: Validate tag
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check tag format and branch provenance
+        run: |
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::tag '$GITHUB_REF_NAME' must match vX.Y.Z or vX.Y.Z-prerelease"
+            exit 1
+          fi
+          git fetch origin master
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+            echo "::error::tag must point to a commit on master"
+            exit 1
+          fi
+
+  ci:
+    name: CI gate
+    needs: check-tag
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Publish to crates.io
+    needs: ci
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify tag matches workspace version
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          echo "tag=$tag_version cargo=$cargo_version"
+          [ "$tag_version" = "$cargo_version" ]
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: crates/audigma-configurator/web/package.json
+      - name: Verify all crate tarballs
+        run: scripts/prepare-publish.sh package
+      - name: Authenticate with crates.io
+        id: crates-io
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish workspace crates
+        run: scripts/prepare-publish.sh publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
+          # Fail fast on crates.io 429 instead of waiting; re-running the workflow resumes
+          # (already-published crates are skipped); only new crates hit the strict rate limit.
+          AUDIGMA_PUBLISH_BUDGET_SECS: "0"
+
+  build-binaries:
+    name: Build binary (${{ matrix.target }})
+    needs: ci
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    env:
+      MAX_GLIBC: "2.39"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: crates/audigma-configurator/web/package.json
+      - name: Build web configurator
+        working-directory: crates/audigma-configurator/web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Build release binary
+        run: cargo build --release --locked -p audigma
+        env:
+          AUDIGMA_REQUIRE_UI: "1"
+      - name: Check dynamic libraries and glibc symbol versions
+        run: |
+          ldd target/release/audigma
+          newest="$(objdump -T target/release/audigma | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n1)"
+          echo "newest glibc symbol: $newest (limit $MAX_GLIBC)"
+          [ "$(printf '%s\n%s\n' "$newest" "$MAX_GLIBC" | sort -V | tail -n1)" = "$MAX_GLIBC" ]
+      - name: Package release archive
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          pkg="audigma-${version}-${{ matrix.target }}"
+          stage="dist/${pkg}"
+          mkdir -p "$stage/man" "$stage/completions"
+          cp target/release/audigma LICENSE-MIT LICENSE-APACHE README.md "$stage/"
+          ./target/release/audigma man --out "$stage/man"
+          ./target/release/audigma completions bash >"$stage/completions/audigma.bash"
+          ./target/release/audigma completions zsh >"$stage/completions/_audigma"
+          ./target/release/audigma completions fish >"$stage/completions/audigma.fish"
+          tar -C dist -czf "dist/${pkg}.tar.gz" "$pkg"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  github-release:
+    name: Create GitHub Release
+    needs: [publish, build-binaries]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Compute checksums
+        working-directory: dist
+        run: sha256sum audigma-*.tar.gz > SHA256SUMS
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          prerelease_flag=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            prerelease_flag=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --verify-tag \
+            "${prerelease_flag[@]}" \
+            --notes "Prebuilt Linux binaries require **PipeWire 0.3.50+** and **ALSA** (\`libpipewire-0.3\`, \`libasound2\`), built on Ubuntu 24.04 (glibc 2.39)." \
+            --generate-notes \
+            dist/audigma-*.tar.gz dist/SHA256SUMS
