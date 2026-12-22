@@ -61,6 +61,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --locked
 
+  # Without $APT_PACKAGES on purpose: the audio backends must stay optional.
+  no-backends:
+    name: check without audio backends (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-gnu, aarch64-linux-android]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo check --locked -p audigma --no-default-features --target ${{ matrix.target }}
+
   web:
     name: web (typecheck, lint, test)
     runs-on: ubuntu-24.04
