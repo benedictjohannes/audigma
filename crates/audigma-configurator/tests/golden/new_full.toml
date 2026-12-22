@@ -169,10 +169,11 @@ apodization = 18000
 [runtime]
 ## How many threads run the DSP.
 ##
-## Channels are spread over the worker threads; a worker handles its channels
-## one after the other. One worker, or `inline`, needs about twice the time of a
-## stereo pair of workers. On the reference machine that is enough up to about
-## DSD256. Use it on small CPUs or for light targets only.
+## Channels are spread over the worker threads; the output is the same for any
+## number of threads. For stereo, one worker or `inline` needs about 1.5 times
+## the time of two workers for a DSD target, and twice for PCM. On the reference
+## machine that is enough up to about DSD256. Use it on small CPUs or for light
+## targets only.
 ##
 ## Offline commands (`convert`, `play`, `benchmark`) use the same setting, with
 ## two channels.
@@ -180,8 +181,8 @@ apodization = 18000
 ## - `auto`: Uses `min(channels, max(1, usable physical cores - 1))` threads,
 ##   which is one thread per channel for stereo on a machine with 4 or more
 ##   cores. It never picks `inline` or a single thread.
-## - `inline`: All channels are processed one after the other on the audio loop
-##   thread. The output is bit-identical.
+## - `inline`: All channels are processed on the audio loop thread. The output
+##   is bit-identical.
 ## - A whole number from 1 to 256: That many worker threads, at most one per
 ##   channel. Use a whole number of at least 1.
 ##

@@ -15,7 +15,7 @@ key = "dsp_threads"
 apply = "restart"
 summary = "How many threads run the DSP."
 description = """
-Channels are spread over the worker threads; a worker handles its channels one after the other. One worker, or `inline`, needs about twice the time of a stereo pair of workers. On the reference machine that is enough up to about DSD256. Use it on small CPUs or for light targets only.
+Channels are spread over the worker threads; the output is the same for any number of threads. For stereo, one worker or `inline` needs about 1.5 times the time of two workers for a DSD target, and twice for PCM. On the reference machine that is enough up to about DSD256. Use it on small CPUs or for light targets only.
 
 Offline commands (`convert`, `play`, `benchmark`) use the same setting, with two channels.
 """
@@ -33,7 +33,7 @@ description = "Uses `min(channels, max(1, usable physical cores - 1))` threads, 
 key = "inline"
 label = "Inline"
 summary = "No worker threads."
-description = "All channels are processed one after the other on the audio loop thread. The output is bit-identical."
+description = "All channels are processed on the audio loop thread. The output is bit-identical."
 
 [[field]]
 key = "realtime"
