@@ -7,7 +7,7 @@
 //! over rate tiers, owned by the caller.
 //!
 //! The numbers are **estimates**. This is the offline DSP gate: the cascade and modulator run
-//! on the worker pool with no I/O. Live playback adds dispatch cost, so passing here is
+//! on the worker pool the `[runtime]` settings ask for (count and cores), with no I/O. Live playback adds dispatch cost, so passing here is
 //! necessary but not sufficient for `audigma run`.
 //!
 //! Cancel is checked between stages and every [`PROGRESS_EVERY`] blocks inside the two timing
@@ -22,7 +22,6 @@ use audigma_dsp::rates::PcmRateHz;
 use audigma_engine::traits::{AudioInput, DecoderInput};
 use audigma_engine::{
     ChannelWorkerPool, MockAudioInput, OfflinePipeline, TargetDsdConfig, TileProcessorExtras,
-    WorkerSetup,
 };
 use audigma_format::AudioStreamInfo;
 use audigma_format::decoder::AudioDecoder;
@@ -162,9 +161,13 @@ pub struct BenchmarkResult {
     /// Whether `[gain] limiter` was on: the end-to-end and worker-pool stages then run the safety
     /// limiter (idle on the -6 dBFS stimulus), the sequential baseline does not.
     pub limiter: bool,
+    /// DSP worker threads of the end-to-end and worker-pool stages (`[runtime] dsp_threads`); 0 is
+    /// `inline`, the calling thread.
+    pub workers: usize,
     pub worker_throughput_x: f64,
     pub sequential_throughput_x: f64,
     pub speedup_factor: f64,
+    /// `speedup_factor` per DSP thread.
     pub parallel_efficiency_percent: f64,
     pub tier: Tier,
     pub end_to_end_throughput_x: f64,
@@ -268,16 +271,14 @@ pub fn run(
     };
 
     // Stage 1: end to end through the offline pipeline into memory.
-    let pipeline = {
-        let placement = audigma_io::runtime::resolve(settings, 2, true).map_err(fail)?;
-        audigma_io::runtime::apply_housekeeping(&placement);
-        OfflinePipeline::prepare_with_workers(
-            settings.clone(),
-            input_rate,
-            Some(audigma_io::runtime::worker_setup(&placement)),
-        )
-        .map_err(fail)?
-    };
+    let placement = audigma_io::runtime::resolve(settings, 2, true).map_err(fail)?;
+    audigma_io::runtime::apply_housekeeping(&placement);
+    let pipeline = OfflinePipeline::prepare_with_workers(
+        settings.clone(),
+        input_rate,
+        Some(audigma_io::runtime::worker_setup(&placement)),
+    )
+    .map_err(fail)?;
     let plan = pipeline.plan().clone();
 
     on_event(BenchmarkEvent::Progress {
@@ -395,7 +396,7 @@ pub fn run(
         fraction: 1.0,
     });
 
-    // Stage 3: the worker pool, one dedicated thread per channel.
+    // Stage 3: the worker pool, with the workers of the end-to-end stage.
     let target_dsd = dsd_rate.map(|bit_rate| TargetDsdConfig {
         bit_rate,
         modulator_order: plan.dsp_config.modulator_order,
@@ -415,11 +416,7 @@ pub fn run(
         BLOCK_FRAMES,
         target_dsd,
         None,
-        // Unpinned, but with the platform waiter: the pool must block the way production does.
-        Some(WorkerSetup {
-            waiter: audigma_io::wait::waiter(),
-            ..Default::default()
-        }),
+        Some(audigma_io::runtime::worker_setup(&placement)),
         TileProcessorExtras {
             limiter,
             ..Default::default()
@@ -465,6 +462,7 @@ pub fn run(
     let dsp_audio_duration_sec = blocks as f64 * (BLOCK_FRAMES as f64 / input_rate.get() as f64);
     let worker_throughput_x = dsp_audio_duration_sec / worker_total_elapsed.as_secs_f64();
     let seq_throughput_x = dsp_audio_duration_sec / seq_total_elapsed.as_secs_f64();
+    let workers = worker_pool.worker_count();
     let speedup_factor = seq_total_elapsed.as_secs_f64() / worker_total_elapsed.as_secs_f64();
     let block_budget_micros = (BLOCK_FRAMES as f64 / input_rate.get() as f64) * 1_000_000.0;
     let p999_micros = percentile(&block_times_ns, 999) as f64 / 1000.0;
@@ -476,10 +474,11 @@ pub fn run(
         input_rate_hz: input_rate.get(),
         target_format: format!("{:?}", report.target_format),
         limiter,
+        workers,
         worker_throughput_x,
         sequential_throughput_x: seq_throughput_x,
         speedup_factor,
-        parallel_efficiency_percent: speedup_factor / 2.0 * 100.0,
+        parallel_efficiency_percent: speedup_factor / workers.max(1) as f64 * 100.0,
         tier: tier_for(worker_throughput_x),
         end_to_end_throughput_x: e2e_throughput_x,
         audio_duration_sec,
@@ -640,6 +639,17 @@ mod tests {
             Gates::evaluate(r.worker_throughput_x, r.p999_budget_percent)
         );
         assert_eq!(r.tier, tier_for(r.worker_throughput_x));
+    }
+
+    #[test]
+    fn the_pool_follows_dsp_threads() {
+        for (threads, workers) in [("\"inline\"", 0), ("1", 1), ("2", 2)] {
+            let settings = format!("{PCM}[runtime]\ndsp_threads = {threads}\n");
+            let r = run(&small(&settings), &AtomicBool::new(false), &mut |_| {}).unwrap();
+            assert_eq!(r.workers, workers);
+            let per_thread = r.speedup_factor / workers.max(1) as f64 * 100.0;
+            assert!((r.parallel_efficiency_percent - per_thread).abs() < 1e-9);
+        }
     }
 
     #[test]

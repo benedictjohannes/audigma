@@ -556,6 +556,11 @@
         "worker_throughput_x": {
           "type": "number",
           "format": "double"
+        },
+        "workers": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
         }
       },
       "required": [
@@ -563,6 +568,7 @@
         "input_rate_hz",
         "target_format",
         "limiter",
+        "workers",
         "worker_throughput_x",
         "sequential_throughput_x",
         "speedup_factor",

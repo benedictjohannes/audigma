@@ -61,6 +61,7 @@ pub fn run_benchmark(args: BenchmarkArgs) -> Result<(), CliError> {
             "input_rate_hz": r.input_rate_hz,
             "target_format": r.target_format,
             "limiter": r.limiter,
+            "dsp_workers": r.workers,
             "dsp_worker_throughput_x_realtime": r.worker_throughput_x,
             "dsp_sequential_throughput_x_realtime": r.sequential_throughput_x,
             "dsp_speedup_factor": r.speedup_factor,
@@ -93,6 +94,13 @@ pub fn run_benchmark(args: BenchmarkArgs) -> Result<(), CliError> {
             );
         }
         println!(
+            "  DSP Workers:           {}",
+            match r.workers {
+                0 => "inline".to_string(),
+                n => n.to_string(),
+            }
+        );
+        println!(
             "  Worker Pool Rate:      {:.2}x real-time ({})",
             r.worker_throughput_x, realtime_status
         );
@@ -101,7 +109,7 @@ pub fn run_benchmark(args: BenchmarkArgs) -> Result<(), CliError> {
             r.sequential_throughput_x
         );
         println!(
-            "  Parallel Scaling:      {:.2}x speedup across 2 channels ({:.1}% efficiency)",
+            "  Parallel Scaling:      {:.2}x over the sequential baseline ({:.1}% efficiency per thread)",
             r.speedup_factor, r.parallel_efficiency_percent
         );
         println!(

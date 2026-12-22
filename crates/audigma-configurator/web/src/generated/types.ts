@@ -549,6 +549,7 @@ speedup_factor: number
 target_format: string
 tier: Tier
 worker_throughput_x: number
+workers: number
 }
 export interface Gates {
 p999: boolean
