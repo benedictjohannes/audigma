@@ -330,7 +330,8 @@ pub fn run(
         bb_r[i] = amp * (2.0 * PI * 2000.0 * t).sin();
     }
 
-    // Stage 2: single-threaded sequential baseline (L and R on one thread).
+    // Stage 2: single-threaded baseline: L and R on one thread, modulated as a pair, as one worker
+    // does.
     let new_cascade =
         || HalfBandCascade::new(plan.dsp_config.phase, apodization, stages, BLOCK_FRAMES);
     let mut seq_cascade_l = new_cascade();
@@ -364,10 +365,13 @@ pub fn run(
             .process_tile(&bb_r, &mut exp_r)
             .map_err(fail)?;
         if let Some((ml, mr)) = &mut seq_mods {
-            ml.process_tile_bytes(&exp_l, &mut dsd_bytes_l)
-                .map_err(fail)?;
-            mr.process_tile_bytes(&exp_r, &mut dsd_bytes_r)
-                .map_err(fail)?;
+            for result in Modulator::process_pair_bytes(
+                [ml, mr],
+                [&exp_l, &exp_r],
+                [&mut dsd_bytes_l, &mut dsd_bytes_r],
+            ) {
+                result.map_err(fail)?;
+            }
         }
         Ok(())
     };
