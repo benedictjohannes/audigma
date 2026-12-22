@@ -1,10 +1,10 @@
-//! Thread scheduling and affinity (Linux).
+//! Thread scheduling and affinity (Linux and Android).
 //!
 //! `apply` is the single entry point for putting the calling thread into its
 //! [`ThreadPlacement`]. Real-time elevation uses raw `sched_setattr` with
 //! `SCHED_FLAG_RESET_ON_FORK`, so threads spawned by an RT thread (including
 //! those created inside libpipewire) start at `SCHED_OTHER`. If the direct
-//! attempt is refused, RealtimeKit is tried (requires the `dbus` feature).
+//! attempt is refused, RealtimeKit is tried (Linux with the `dbus` feature).
 
 use audigma_engine::ThreadPlacement;
 use thiserror::Error;
@@ -43,25 +43,16 @@ pub struct AppliedPlacement {
 
 /// Applies `placement` to the calling thread: affinity first, then scheduling class.
 pub fn apply(placement: &ThreadPlacement) -> Result<AppliedPlacement, SchedError> {
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(cpus) = &placement.cpus {
-            set_affinity(cpus)?;
-        }
-        let mut applied = AppliedPlacement::default();
-        if let Some(prio) = placement.rt_priority {
-            applied.realtime = Some(make_realtime(prio)?);
-        }
-        Ok(applied)
+    if let Some(cpus) = &placement.cpus {
+        set_affinity(cpus)?;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = placement;
-        Ok(AppliedPlacement::default())
+    let mut applied = AppliedPlacement::default();
+    if let Some(prio) = placement.rt_priority {
+        applied.realtime = Some(make_realtime(prio)?);
     }
+    Ok(applied)
 }
 
-#[cfg(target_os = "linux")]
 fn set_affinity(cpus: &[usize]) -> Result<(), SchedError> {
     if cpus.is_empty() {
         return Ok(());
@@ -81,7 +72,6 @@ fn set_affinity(cpus: &[usize]) -> Result<(), SchedError> {
 }
 
 /// Kernel `struct sched_attr` (VER0 layout, 48 bytes).
-#[cfg(target_os = "linux")]
 #[repr(C)]
 struct SchedAttr {
     size: u32,
@@ -94,10 +84,8 @@ struct SchedAttr {
     sched_period: u64,
 }
 
-#[cfg(target_os = "linux")]
 const SCHED_FLAG_RESET_ON_FORK: u64 = 0x01;
 
-#[cfg(target_os = "linux")]
 fn make_realtime(priority: u8) -> Result<RealtimePriorityAcquisition, SchedError> {
     let force_rtkit = std::env::var_os("AUDIGMA_FORCE_RTKIT").is_some_and(|v| v == "1");
     let mut direct_err = None;
@@ -121,7 +109,7 @@ fn make_realtime(priority: u8) -> Result<RealtimePriorityAcquisition, SchedError
         direct_err = Some(std::io::Error::last_os_error());
     }
 
-    #[cfg(feature = "dbus")]
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
     {
         prepare_rttime_limit();
         crate::dbus::rtkit_make_realtime(priority as u32)
@@ -131,11 +119,11 @@ fn make_realtime(priority: u8) -> Result<RealtimePriorityAcquisition, SchedError
                 None => SchedError::Realtime(format!("RealtimeKit: {e}")),
             })
     }
-    #[cfg(not(feature = "dbus"))]
+    #[cfg(not(all(target_os = "linux", feature = "dbus")))]
     {
         Err(SchedError::Realtime(match direct_err {
             Some(e) => format!("sched_setattr: {e}"),
-            None => "AUDIGMA_FORCE_RTKIT=1 but dbus feature is disabled".to_string(),
+            None => "AUDIGMA_FORCE_RTKIT=1 but this build has no RealtimeKit support".to_string(),
         }))
     }
 }
@@ -183,7 +171,7 @@ fn desired_rttime_limit(cur: libc::rlimit) -> libc::rlimit {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -192,7 +180,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<SchedAttr>(), 48);
     }
 
-    #[cfg(feature = "dbus")]
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
     #[test]
     fn rttime_limit_becomes_finite_and_never_raises() {
         let inf = libc::RLIM_INFINITY;

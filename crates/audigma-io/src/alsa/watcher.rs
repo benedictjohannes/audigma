@@ -106,7 +106,7 @@ impl Drop for AlsaDeviceWatcher {
     fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         if self.watch_wd >= 0 {
-            unsafe { libc::inotify_rm_watch(self.inotify_fd, self.watch_wd) };
+            unsafe { libc::inotify_rm_watch(self.inotify_fd, self.watch_wd as _) };
         }
         if self.inotify_fd >= 0 {
             unsafe { libc::close(self.inotify_fd) };

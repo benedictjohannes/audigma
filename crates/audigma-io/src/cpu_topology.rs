@@ -47,7 +47,7 @@ pub fn parse_cpu_list(s: &str) -> Result<Vec<usize>, TopologyError> {
 }
 
 /// Reads the topology from the real system.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn read_cpu_topology() -> Result<CpuTopology, TopologyError> {
     read_cpu_topology_from(
         std::path::Path::new("/sys/devices/system/cpu"),
@@ -55,13 +55,13 @@ pub fn read_cpu_topology() -> Result<CpuTopology, TopologyError> {
     )
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub fn read_cpu_topology() -> Result<CpuTopology, TopologyError> {
     Err(TopologyError::Unsupported)
 }
 
 /// The calling thread's current affinity mask (call on the supervisor before narrowing it).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn current_affinity() -> Result<Vec<usize>, TopologyError> {
     unsafe {
         let mut set: libc::cpu_set_t = core::mem::zeroed();
@@ -74,7 +74,7 @@ pub fn current_affinity() -> Result<Vec<usize>, TopologyError> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub fn current_affinity() -> Result<Vec<usize>, TopologyError> {
     Err(TopologyError::Unsupported)
 }
@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(topo.cpus[0].core_cpus, vec![0]);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn real_system_affinity_is_non_empty() {
         assert!(!current_affinity().unwrap().is_empty());

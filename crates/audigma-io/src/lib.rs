@@ -11,7 +11,7 @@ pub mod pipewire_report;
 #[cfg(feature = "pipewire")]
 pub mod pipewire_watch;
 pub mod runtime;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod sched;
 pub mod stdio;
 pub mod wait;
@@ -36,7 +36,7 @@ pub use file::{FileAudioInput, FileAudioOutput};
 pub use pipewire_report::{PipeWireProbeReport, PipeWireSinkInfo};
 pub use stdio::{StdioAudioInput, StdioAudioOutput};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use sched::{AppliedPlacement, RealtimePriorityAcquisition, SchedError, apply};
 
 pub use cpu_topology::{

@@ -9,17 +9,17 @@ use audigma_engine::Waiter;
 
 /// The waiter for this platform.
 pub fn waiter() -> Waiter {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         Waiter::new(futex::wait, futex::wake_one)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         Waiter::PORTABLE
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod futex {
     use std::sync::atomic::AtomicU32;
     use std::time::Duration;
@@ -52,7 +52,7 @@ mod futex {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
     use super::futex;
     use std::sync::Arc;
