@@ -1,8 +1,9 @@
 //! `benchmark-pipeline` mode of `measure_harness`: the production worker input stage
 //! (`TileProcessor::process_input_*`) timed per tile for one input/output combination.
 //!
-//! One channel, executed inline on the calling thread (`WorkerSetup { workers: Some(0) }`): no
-//! worker hand-off, one core. Per tile this covers what the live loop runs in its workers:
+//! `--channels 1|2` (default 1), executed inline on the calling thread (`WorkerSetup { workers:
+//! Some(0) }`): no worker hand-off, one core. Two channels get different tones and run as one worker
+//! runs them, with their modulators paired. Per tile this covers what the live loop runs in its workers:
 //! raw-DSD unpack and decimation, the pre-modulator gain, rational SRC, the half-band cascade
 //! and, for DSD targets, the modulator. Reading the input and writing the output (DoP packing,
 //! sample-format conversion, transport) is outside the timed region.
@@ -26,7 +27,7 @@
 //! its intermediate rate first.
 //!
 //! The topology, input stage and tile size are the ones `OfflinePipeline` / `LivePipeline` build;
-//! only the stimulus is synthetic (1 kHz-class tone at -6 dBFS, periodic over a short loop).
+//! only the stimulus is synthetic (one tone per channel at -6 dBFS, periodic over a short loop).
 
 use std::f64::consts::TAU;
 use std::fs::File;
@@ -69,27 +70,31 @@ const WARMUP_TILES: usize = 200;
 /// Tiles added to a fade's lead plus length before the next `fade-start` publish.
 const FADE_PERIOD_MARGIN_TILES: u64 = 4;
 const TONE_AMPLITUDE: f64 = 0.5;
-const TONE_HZ: f64 = 1000.0;
+/// Tone of each channel.
+const TONES_HZ: [f64; 2] = [1000.0, 1700.0];
 
 /// The `--convolution <seconds>` load: a deterministic pseudo-random IR (splitmix64 noise, decaying to
 /// -60 dB at the last tap) of that length at `rate`, compiled with an `Auto` preamp, off the timed
-/// path. The same IR serves every channel.
-fn load_compiled(rate: PcmRateHz, seconds: f64) -> CompiledConvolution {
+/// path. Every channel gets a different IR, so none share a prepared filter.
+fn load_compiled(rate: PcmRateHz, seconds: f64, channels: usize) -> CompiledConvolution {
     let len = ((seconds * f64::from(rate.get())).round() as usize).max(1);
     let decay = 10f64.ln() * 3.0 / len as f64;
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
-    let ir: Vec<f64> = (0..len)
-        .map(|n| {
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            let noise = (z >> 11) as f64 / (1u64 << 52) as f64 - 1.0;
-            noise * (-decay * n as f64).exp()
-        })
-        .collect();
-    CompiledConvolution::compile(rate.get(), &[ir], 0, PreampMode::Auto)
+    let mut ir = || -> Vec<f64> {
+        (0..len)
+            .map(|n| {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                let noise = (z >> 11) as f64 / (1u64 << 52) as f64 - 1.0;
+                noise * (-decay * n as f64).exp()
+            })
+            .collect()
+    };
+    let irs: Vec<Vec<f64>> = (0..channels).map(|_| ir()).collect();
+    CompiledConvolution::compile(rate.get(), &irs, 0, PreampMode::Auto)
         .unwrap_or_else(|e| panic!("Cannot compile a {seconds} s IR at {rate} Hz: {e}"))
 }
 
@@ -106,6 +111,7 @@ fn parse_convolution_seconds(value: &str) -> f64 {
 struct Args {
     input: String,
     output: String,
+    channels: usize,
     order: u8,
     phase: FilterPhase,
     apodization: Apodization,
@@ -191,7 +197,7 @@ impl EqLoad {
 
 /// A full chain (32 primary + 32 overlay peaking sections, none flat) at `rate`. `shift` moves the
 /// gains so two chains differ.
-fn full_chain(rate: PcmRateHz, shift: f64, phase: FilterPhase) -> CompiledEq {
+fn full_chain(rate: PcmRateHz, shift: f64, phase: FilterPhase, channels: usize) -> CompiledEq {
     let filters = |gain: f64, offset: f64| -> Vec<EqFilter> {
         (0..EQ_MAX_FILTERS_PER_PRESET)
             .map(|k| {
@@ -206,7 +212,7 @@ fn full_chain(rate: PcmRateHz, shift: f64, phase: FilterPhase) -> CompiledEq {
     let chain = CompiledEq::compile(
         &filters(2.0 + shift, 0.0),
         Some(&filters(1.5 + shift, 0.5)),
-        &["FL"],
+        &["FL", "FR"][..channels],
         rate,
         PreampMode::Auto,
         phase,
@@ -223,6 +229,7 @@ fn parse(args: &[String]) -> Args {
     let mut a = Args {
         input: "pcm44".to_string(),
         output: "dsd256".to_string(),
+        channels: 1,
         order: 5,
         phase: FilterPhase::Linear,
         apodization: Apodization::Off,
@@ -245,6 +252,14 @@ fn parse(args: &[String]) -> Args {
             "--output" => {
                 i += 1;
                 a.output = args[i].clone();
+            }
+            "--channels" => {
+                i += 1;
+                a.channels = args[i].parse().expect("Invalid channels");
+                assert!(
+                    (1..=TONES_HZ.len()).contains(&a.channels),
+                    "--channels must be 1 or 2"
+                );
             }
             "--order" => {
                 i += 1;
@@ -330,20 +345,20 @@ pub fn dispatch(args: &[String]) -> bool {
     true
 }
 
-/// Looped, tile-aligned stimulus in the input's native form.
+/// Looped, tile-aligned stimulus of every channel in the input's native form.
 enum Stimulus {
-    Pcm(Vec<f64>),
+    Pcm(Vec<Vec<f64>>),
     /// MSB-first packed DSD bytes.
     Dsd {
-        bytes: Vec<u8>,
+        bytes: Vec<Vec<u8>>,
         tile_bytes: usize,
     },
 }
 
-fn pcm_stimulus(rate: PcmRateHz) -> Vec<f64> {
+fn pcm_stimulus(rate: PcmRateHz, tone_hz: f64) -> Vec<f64> {
     let frames = LOOP_TILES * TILE_BASEBAND_FRAMES;
     // Whole number of cycles over the loop, so the wrap is seamless.
-    let cycles = (TONE_HZ * frames as f64 / rate.get() as f64).round();
+    let cycles = (tone_hz * frames as f64 / rate.get() as f64).round();
     (0..frames)
         .map(|n| TONE_AMPLITUDE * (TAU * cycles * n as f64 / frames as f64).sin())
         .collect()
@@ -351,9 +366,9 @@ fn pcm_stimulus(rate: PcmRateHz) -> Vec<f64> {
 
 /// First-order delta-sigma encoding of the tone. Only the decode cost matters here, not the
 /// encoder's noise shaping.
-fn dsd_stimulus(bit_rate: DsdBitRateHz, tile_bytes: usize) -> Vec<u8> {
+fn dsd_stimulus(bit_rate: DsdBitRateHz, tile_bytes: usize, tone_hz: f64) -> Vec<u8> {
     let bits = LOOP_TILES * tile_bytes * 8;
-    let cycles = (TONE_HZ * bits as f64 / bit_rate.get() as f64).round();
+    let cycles = (tone_hz * bits as f64 / bit_rate.get() as f64).round();
     let mut bytes = vec![0u8; bits / 8];
     let mut integrator = 0.0f64;
     for n in 0..bits {
@@ -365,6 +380,11 @@ fn dsd_stimulus(bit_rate: DsdBitRateHz, tile_bytes: usize) -> Vec<u8> {
         }
     }
     bytes
+}
+
+/// Tile `tile` of every channel; the last channel fills the unused entries.
+fn tile_of_each<T>(channels: &[Vec<T>], tile: usize, len: usize) -> [&[T]; TONES_HZ.len()] {
+    std::array::from_fn(|ch| &channels[ch.min(channels.len() - 1)][tile * len..][..len])
 }
 
 fn run(a: &Args) {
@@ -435,16 +455,19 @@ fn run(a: &Args) {
         }),
         TargetRateSpec::Pcm { .. } => None,
     };
-    // The IR is built at the cascade input rate, where the stage runs; one channel, like the pool.
+    // The IR is built at the cascade input rate, where the stage runs.
     let bank = (a.convolution > 0.0).then(|| {
         let rate = topology.intermediate_rate;
         let mut bank = ConvolutionBank::new();
-        bank.insert(rate.get(), Arc::new(load_compiled(rate, a.convolution)))
-            .expect("one compiled entry for the running rate");
+        bank.insert(
+            rate.get(),
+            Arc::new(load_compiled(rate, a.convolution, a.channels)),
+        )
+        .expect("one compiled entry for the running rate");
         bank
     });
     let mut processor = TileProcessor::new_with_input(
-        1,
+        a.channels,
         a.phase,
         a.apodization,
         topology,
@@ -471,12 +494,21 @@ fn run(a: &Args) {
     let convolution_latency_samples = processor.convolution_latency_samples();
 
     assert_eq!(processor.input_frame_capacity(), TILE_BASEBAND_FRAMES);
+    let tones = &TONES_HZ[..a.channels];
     let stimulus = match dsd_input {
-        None => Stimulus::Pcm(pcm_stimulus(input_rate)),
+        None => Stimulus::Pcm(
+            tones
+                .iter()
+                .map(|&hz| pcm_stimulus(input_rate, hz))
+                .collect(),
+        ),
         Some(bit_rate) => {
             let tile_bytes = processor.input_dsd_byte_capacity();
             Stimulus::Dsd {
-                bytes: dsd_stimulus(bit_rate, tile_bytes),
+                bytes: tones
+                    .iter()
+                    .map(|&hz| dsd_stimulus(bit_rate, tile_bytes, hz))
+                    .collect(),
                 tile_bytes,
             }
         }
@@ -485,10 +517,10 @@ fn run(a: &Args) {
     let eq_rate = processor.cascade_input_rate();
     let (eq_a, eq_b) = match a.eq {
         EqLoad::None | EqLoad::FadeStart => (None, None),
-        EqLoad::Static => (Some(full_chain(eq_rate, 0.0, a.eq_phase)), None),
+        EqLoad::Static => (Some(full_chain(eq_rate, 0.0, a.eq_phase, a.channels)), None),
         EqLoad::Fade => (
-            Some(full_chain(eq_rate, 0.0, a.eq_phase)),
-            Some(full_chain(eq_rate, 0.5, a.eq_phase)),
+            Some(full_chain(eq_rate, 0.0, a.eq_phase, a.channels)),
+            Some(full_chain(eq_rate, 0.5, a.eq_phase, a.channels)),
         ),
     };
     // `fade-start`: the production `EqResolver` schedules the fades. A new chain is published every
@@ -500,7 +532,7 @@ fn run(a: &Args) {
     let fade_start = a.eq == EqLoad::FadeStart;
     let fade_chains: Vec<Arc<CompiledEq>> = if fade_start {
         (0..3)
-            .map(|k| Arc::new(full_chain(eq_rate, 0.5 * k as f64, a.eq_phase)))
+            .map(|k| Arc::new(full_chain(eq_rate, 0.5 * k as f64, a.eq_phase, a.channels)))
             .collect()
     } else {
         Vec::new()
@@ -568,8 +600,8 @@ fn run(a: &Args) {
         };
         let eq_samples = match &stimulus {
             Stimulus::Pcm(samples) => {
-                let block = &samples[tile * TILE_BASEBAND_FRAMES..][..TILE_BASEBAND_FRAMES];
-                let baseband = processor.pcm_baseband_frames(block.len()).unwrap();
+                let blocks = tile_of_each(samples, tile, TILE_BASEBAND_FRAMES);
+                let baseband = processor.pcm_baseband_frames(TILE_BASEBAND_FRAMES).unwrap();
                 let controls = InputTileControls {
                     frame_gains: &gains[..baseband],
                     gain: GainRamp::constant(1.0),
@@ -581,12 +613,12 @@ fn run(a: &Args) {
                     dsd_safety_margin_db: 0.0,
                 };
                 processor
-                    .process_input_pcm(&[black_box(block)], controls)
+                    .process_input_pcm(black_box(&blocks[..a.channels]), controls)
                     .unwrap()
             }
             Stimulus::Dsd { bytes, tile_bytes } => {
-                let block = &bytes[tile * tile_bytes..][..*tile_bytes];
-                let baseband = processor.dsd_baseband_frames(block.len()).unwrap();
+                let blocks = tile_of_each(bytes, tile, *tile_bytes);
+                let baseband = processor.dsd_baseband_frames(*tile_bytes).unwrap();
                 let controls = InputTileControls {
                     frame_gains: &gains[..baseband],
                     gain: GainRamp::constant(1.0),
@@ -598,17 +630,19 @@ fn run(a: &Args) {
                     dsd_safety_margin_db: 0.0,
                 };
                 processor
-                    .process_input_dsd(&[black_box(block)], controls)
+                    .process_input_dsd(black_box(&blocks[..a.channels]), controls)
                     .unwrap()
             }
         };
         if fade_start {
             resolver.advance(eq_samples, &mut eq_returns_tx);
         }
-        if is_dsd_output {
-            black_box(processor.channel_dsd(0));
-        } else {
-            black_box(processor.channel_pcm(0));
+        for ch in 0..a.channels {
+            if is_dsd_output {
+                black_box(processor.channel_dsd(ch));
+            } else {
+                black_box(processor.channel_pcm(ch));
+            }
         }
         eq_tile += 1;
     };
@@ -663,6 +697,7 @@ fn run(a: &Args) {
   "mode": "benchmark-pipeline",
   "input": "{}",
   "output": "{}",
+  "channels": {},
   "order": {},
   "phase": "{}",
   "apodization": "{}",
@@ -697,6 +732,7 @@ fn run(a: &Args) {
 }}"#,
             a.input,
             a.output,
+            a.channels,
             a.order,
             if a.phase == FilterPhase::Minimum {
                 "minimum"
@@ -877,13 +913,13 @@ fn run_decimation(a: &DecimationArgs) {
     let (pcm_in, dsd_in) = match dsd_bit_rate {
         None => {
             let frames = LOOP_TILES * pcm_frames;
-            let cycles = (TONE_HZ * frames as f64 / input_rate.get() as f64).round();
+            let cycles = (TONES_HZ[0] * frames as f64 / input_rate.get() as f64).round();
             let tone: Vec<f64> = (0..frames)
                 .map(|n| TONE_AMPLITUDE * (TAU * cycles * n as f64 / frames as f64).sin())
                 .collect();
             (tone, Vec::new())
         }
-        Some(bit_rate) => (Vec::new(), dsd_stimulus(bit_rate, dsd_bytes)),
+        Some(bit_rate) => (Vec::new(), dsd_stimulus(bit_rate, dsd_bytes, TONES_HZ[0])),
     };
     let baseband_rate = PcmRateHz::new(input_rate.get() >> pcm_stages).expect("baseband rate");
     let mut crossfeed_slew = CrossfeedSlew::new(baseband_rate);
@@ -894,7 +930,7 @@ fn run_decimation(a: &DecimationArgs) {
     // benchmark, so that is the cascade input rate).
     let mut convolver = (a.convolution > 0.0).then(|| {
         Convolver::new(Arc::clone(
-            &load_compiled(baseband_rate, a.convolution).filters[0],
+            &load_compiled(baseband_rate, a.convolution, 1).filters[0],
         ))
     });
     // Returns the nanoseconds the crossfeed controller and stage, and the convolution, took (0 each

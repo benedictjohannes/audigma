@@ -5,9 +5,10 @@
 # ///
 """CPU throughput and real-time deadline budget benchmarking harness (Design.md §8.5).
 
-Two sections, both single channel on one pinned core:
-  - Modulator: half-band cascade + CRFB modulator across DSD rates and apodization filters.
-  - Full pipeline: the production worker input stage (DSD decode, SRC, cascade, modulator) for
+Two sections, on one pinned core:
+  - Modulator: half-band cascade + CRFB modulator of one channel across DSD rates and apodization
+    filters. It tracks the speed of the kernels and has no goal.
+  - Full pipeline: stereo on one core, held to the goal. The production worker input stage (DSD decode, SRC, cascade, modulator) for
     PCM44.1 / PCM96 / DSD64 input to PCM384 / DSD256 / DSD512 output, for the lightest and the
     heaviest filter + modulator configuration.
 
@@ -39,11 +40,9 @@ BENCHMARKS_DIR = REPO_ROOT / "docs" / "benchmarks"
 BENCH_APODS = ["off", "20000"]
 
 # Goal for stereo on one core: 2x real-time headroom with p99.9 <= 70% of the deadline budget.
-# Stereo costs twice the mono time, so the mono measurements must reach 4x and 35%.
-STEREO_GOAL_X_RT = 2.0
-STEREO_GOAL_P999_PCT = 70.0
-GOAL_X_RT = 2 * STEREO_GOAL_X_RT
-GOAL_P999_PCT = STEREO_GOAL_P999_PCT / 2
+GOAL_X_RT = 2.0
+GOAL_P999_PCT = 70.0
+PIPELINE_CHANNELS = 2
 
 # (harness name, label)
 PIPELINE_INPUTS = [("pcm44", "PCM 44.1 kHz"), ("pcm96", "PCM 96 kHz"), ("dsd64", "DSD64")]
@@ -83,6 +82,11 @@ def _filter_label(b):
 
 def _passes_goal(b):
     return b["throughput_x_realtime"] >= GOAL_X_RT and b["p999_percent_of_budget"] <= GOAL_P999_PCT
+
+
+def _is_stereo_pipeline(rows):
+    """False for results from before the pipeline section measured stereo."""
+    return all(r.get("channels", 1) == PIPELINE_CHANNELS for r in rows)
 
 
 def resolve_bench_path(tag_or_path: str) -> Path:
@@ -168,7 +172,7 @@ def run_modulator(harness_bin, pin, blocks):
 
 def run_pipeline(harness_bin, pin, blocks):
     rows = []
-    print("\n=== Full Pipeline Benchmark (single channel) ===")
+    print("\n=== Full Pipeline Benchmark (stereo on one core) ===")
     extra = (["--pin"] if pin else []) + (["--blocks", str(blocks)] if blocks else [])
     for cfg in PIPELINE_CONFIGS:
         print(f"\n>> {cfg['title']}:")
@@ -180,6 +184,8 @@ def run_pipeline(harness_bin, pin, blocks):
                     [
                         "--mode",
                         "benchmark-pipeline",
+                        "--channels",
+                        str(PIPELINE_CHANNELS),
                         "--input",
                         in_key,
                         "--output",
@@ -281,7 +287,7 @@ def render_markdown(
 - CPU throughput and real-time deadline budget.
 - Pinned like a runtime DSP worker (`{placement}`, normal scheduling class).
 - Each configuration runs {bench_blocks:,} timed blocks; p99.9 is the {bench_blocks // 1000}th-worst block.
-- Every measurement is a single channel on a single core.
+- Every measurement runs on a single core: the full pipeline in stereo, the modulator benchmark on one channel.
 
 The benchmark excludes processing outside the DSP audio pipeline, such as:
 - Worker hand-off between threads.
@@ -290,21 +296,17 @@ The benchmark excludes processing outside the DSP audio pipeline, such as:
 
 ## The Target Headroom: Stereo on One Core
 
-Most listening is stereo, and stereo on a single core takes twice the mono time. The target is defined for stereo on one core:
+Most listening is stereo, so the target is defined for stereo on one core, which the [full pipeline benchmarks](#full-pipeline-benchmarks) measure directly:
 
-> **at least 2x real-time headroom** with a **p99.9 block time of at most 70% of the deadline budget**.
+> **at least {GOAL_X_RT:.0f}x real-time headroom** with a **p99.9 block time of at most {GOAL_P999_PCT:.0f}% of the deadline budget**.
 
-For mono measurements, the thresholds below determine the PASS/FAIL verdicts and marks:
-- **Throughput:** at least **{GOAL_X_RT:.0f}x** real-time
-- **p99.9 Budget Used:** at most **{GOAL_P999_PCT:.0f}%** of the block deadline
-
-In runtime, audigma can utilize multiple DSP workers, where channels run in parallel on separate cores. As such, the single-core measurement shown below represents the conservative worst case.
+In runtime, audigma can utilize multiple DSP workers, where channels run in parallel on separate cores. As such, the single-core measurement represents the conservative worst case for stereo.
 
 ---
 
 ## Modulator Benchmarks
 
-This section shows the modulator-only benchmark: the half-band cascade (`HalfBandCascade`, driven directly), followed by the CRFB delta-sigma modulator, measured on one channel with a synthetic tone.
+This section shows the modulator-only benchmark: the half-band cascade (`HalfBandCascade`, driven directly), followed by the CRFB delta-sigma modulator, measured on one channel with a synthetic tone. It tracks the speed of the kernels between versions and has no goal of its own: stereo on one core costs less than twice these times, because a worker modulates two channels as a pair.
 
 The modulator applies only to DSD output and constitutes the heaviest stage of the DSP chain; it excludes DSD input decimation and rational sample rate conversion.
 
@@ -319,39 +321,38 @@ The modulator applies only to DSD output and constitutes the heaviest stage of t
         if has_comparison:
             report += (
                 f"| Target Rate | Filter | Audio Block Time (us) | Avg Latency (us) | p99.9 Latency (us) | "
-                f"p99.9 Budget Used | Throughput (x Real-Time) | vs {compare_tag} | Goal (>= {GOAL_X_RT:.0f}x, <= {GOAL_P999_PCT:.0f}%) |\n"
-                f"|---|---|---:|---:|---:|---:|---:|---:|:---:|\n"
+                f"p99.9 Budget Used | Throughput (x Real-Time) | vs {compare_tag} |\n"
+                f"|---|---|---:|---:|---:|---:|---:|---:|\n"
             )
         else:
             report += (
-                f"| Target Rate | Filter | Audio Block Time (us) | Avg Latency (us) | p99.9 Latency (us) | "
-                f"p99.9 Budget Used | Throughput (x Real-Time) | Goal (>= {GOAL_X_RT:.0f}x, <= {GOAL_P999_PCT:.0f}%) |\n"
-                f"|---|---|---:|---:|---:|---:|---:|:---:|\n"
+                "| Target Rate | Filter | Audio Block Time (us) | Avg Latency (us) | p99.9 Latency (us) | "
+                "p99.9 Budget Used | Throughput (x Real-Time) |\n"
+                "|---|---|---:|---:|---:|---:|---:|\n"
             )
 
         for b in modulator[order]:
-            verdict = "**PASS**" if _passes_goal(b) else "**FAIL**"
             row = (
                 f"| `{b['rate'].upper()}` | {_filter_label(b)} | {b['audio_block_duration_micros']:.1f} | "
                 f"{b['avg_micros']:.1f} | {b['p999_micros']:.1f} | **{b['p999_percent_of_budget']:.1f}%** | "
-                f"**{b['throughput_x_realtime']:.2f}x** | "
+                f"**{b['throughput_x_realtime']:.2f}x** |"
             )
             if has_comparison:
                 key = (order, b["rate"].lower(), str(b.get("apodization", b.get("preset", ""))))
                 ref_row = mod_lookup.get(key)
                 if ref_row and ref_row.get("throughput_x_realtime", 0) > 0:
                     ref_tp = ref_row["throughput_x_realtime"]
-                    row += f"**{b['throughput_x_realtime'] / ref_tp:.2f}x** ({ref_tp:.2f}x) | "
+                    row += f" **{b['throughput_x_realtime'] / ref_tp:.2f}x** ({ref_tp:.2f}x) |"
                 else:
-                    row += "— | "
-            report += row + f"{verdict} |\n"
+                    row += " — |"
+            report += row + "\n"
 
     report += f"""
 ---
 
 ## Full Pipeline Benchmarks
 
-This section shows the production worker benchmark as executed by `audigma run` on a single calling thread (one channel, no worker hand-off), using blocks of {pipeline[0]["baseband_block_frames"] if pipeline else 256} baseband frames matching the live loop.
+This section shows the production worker benchmark as executed by `audigma run` on a single calling thread (stereo, no worker hand-off), with a different tone on each channel, using blocks of {pipeline[0]["baseband_block_frames"] if pipeline else 256} baseband frames matching the live loop.
 
 Per audio block, the pipeline executes the following stages:
 - **DSD Unpack & Decimation:** Raw DSD decoded to its intermediate PCM rate (176.4 kHz for DSD64). *Decimation is not applied for PCM input.*
@@ -361,7 +362,7 @@ Per audio block, the pipeline executes the following stages:
 
 The two tables below evaluate the lightest and heaviest combinations of the pipeline:
 - Each cell shows **p99.9 budget used / throughput (x real-time)**.
-- A trailing **✗** marks a cell that misses the mono goal (>= {GOAL_X_RT:.0f}x, <= {GOAL_P999_PCT:.0f}%).
+- A trailing **✗** marks a cell that misses the goal (>= {GOAL_X_RT:.0f}x, <= {GOAL_P999_PCT:.0f}%).
 """
 
     out_labels = {k: v for k, v in PIPELINE_OUTPUTS}
@@ -436,6 +437,12 @@ def main():
         except Exception as e:
             sys.exit(f"Error loading source benchmark {source_path}: {e}")
 
+        if not _is_stereo_pipeline(pipeline):
+            sys.exit(
+                f"Error: '{args.source}' measured the pipeline on one channel (an older version of this benchmark). "
+                "Run the benchmark again."
+            )
+
         # Infer tag from source if not provided
         if args.tag:
             tag = args.tag
@@ -472,6 +479,11 @@ def main():
             try:
                 compare_modulator, compare_pipeline, compare_stats, compare_env = load_benchmark(compare_path)
                 print(f"Loaded comparison baseline '{compare_tag}' from {compare_path}")
+                if not _is_stereo_pipeline(compare_pipeline):
+                    print(
+                        f"Notice: '{compare_tag}' measured the pipeline on one channel; comparing the modulator only."
+                    )
+                    compare_pipeline = None
             except Exception as e:
                 sys.exit(f"Error loading comparison baseline {compare_path}: {e}")
         else:
