@@ -9,9 +9,12 @@
 //! - Zero heap allocation and zero lock contention during steady-state processing.
 //! - Isolated per-channel FIR cascade and CRFB modulator states.
 //! - Bounded internal DSD subtiles without additional worker synchronization.
+//! - Two DSD channels of one worker advance in step, their modulators in one vector kernel
+//!   (`dsd_tile`), with the same output as one worker per channel.
 //! - Optional input decimation on the caller's thread, then worker-local gain and SRC in the same
 //!   dispatch.
 
+mod dsd_tile;
 mod input;
 mod loudness;
 mod waiter;
@@ -48,6 +51,7 @@ use audigma_dsp::limiter::{
 use audigma_dsp::modulator::{Modulator, max_stable_input_dbfs};
 use audigma_dsp::rates::{DsdBitRateHz, PcmRateHz};
 use audigma_dsp::{CompiledEq, DcBlocker, EQ_MAX_SECTIONS_PER_CHANNEL, SvfState};
+use dsd_tile::DsdTile;
 use input::{InputBounds, InputProcessor};
 use loudness::LoudnessStage;
 use std::any::Any;
@@ -391,6 +395,25 @@ struct PreCascadeHook<'a> {
     controls: Option<&'a (dyn Any + Send + Sync)>,
 }
 
+/// What a dispatch hands the stages ahead of the cascade.
+#[derive(Clone, Copy)]
+struct TileControls<'a> {
+    eq: EqControls<'a>,
+    loudness: Option<LoudnessControls>,
+    hook: Option<PreCascadeHook<'a>>,
+}
+
+impl TileControls<'_> {
+    /// Output-only dispatches carry none.
+    fn none() -> Self {
+        Self {
+            eq: EqControls::none(),
+            loudness: None,
+            hook: None,
+        }
+    }
+}
+
 /// The PCM site ahead of the interpolation cascade, present for every target.
 ///
 /// It runs per subtile, after the input stage and the slewed software gain, and hands the cascade
@@ -479,13 +502,11 @@ impl PreCascade {
     fn process<'a>(
         &'a mut self,
         tile: &'a [f64],
-        eq: EqControls<'_>,
-        loudness: Option<&LoudnessControls>,
-        hook: Option<PreCascadeHook<'_>>,
+        controls: &TileControls<'_>,
         offset: usize,
         total: usize,
     ) -> &'a [f64] {
-        let input = self.eq.process(tile, eq, offset);
+        let input = self.eq.process(tile, controls.eq, offset);
         let input = match &mut self.conv {
             Some(stage) => {
                 let out = &mut stage.scratch[..input.len()];
@@ -494,7 +515,7 @@ impl PreCascade {
             }
             None => input,
         };
-        let input = match (&mut self.hook, hook) {
+        let input = match (&mut self.hook, controls.hook) {
             (Some(stage), Some(h)) => {
                 let buf = &mut stage.scratch[..input.len()];
                 buf.copy_from_slice(input);
@@ -516,7 +537,9 @@ impl PreCascade {
             }
             _ => input,
         };
-        let input = self.loudness.process(input, loudness, offset, total);
+        let input = self
+            .loudness
+            .process(input, controls.loudness.as_ref(), offset, total);
         match &mut self.dc {
             Some(blocker) => {
                 let out = &mut self.scratch[..input.len()];
@@ -656,14 +679,11 @@ fn cascade_into(
 
 /// The cascade per subtile into `output`: directly, or through the limiter's delay line when there
 /// is one (then `output` holds the delayed, limited cascade output).
-#[allow(clippy::too_many_arguments)]
 fn process_pcm_tile(
     cascade: &mut HalfBandCascade,
     pre: &mut PreCascade,
     limiter: Option<&mut LimiterStage>,
-    eq: EqControls<'_>,
-    loudness: Option<&LoudnessControls>,
-    hook: Option<PreCascadeHook<'_>>,
+    controls: TileControls<'_>,
     input: &[f64],
     output: &mut [f64],
     subtile_frames: usize,
@@ -680,7 +700,7 @@ fn process_pcm_tile(
         .enumerate()
     {
         let offset = index * subtile_frames;
-        let tile = pre.process(tile, eq, loudness, hook, offset, total);
+        let tile = pre.process(tile, &controls, offset, total);
         match &mut limiter {
             None => {
                 cascade.process_tile(tile, out)?;
@@ -702,91 +722,6 @@ fn process_pcm_tile(
         }
     }
     Ok(())
-}
-
-/// The cascade and the modulator per subtile. Without a limiter the cascade writes into `pcm` and
-/// the modulator reads it back while it is hot; with one, the cascade writes into the limiter's
-/// delay line, the modulator reads the delayed blocks from it, and `pcm` is left untouched.
-#[allow(clippy::too_many_arguments)]
-fn process_dsd_tile(
-    cascade: &mut HalfBandCascade,
-    modulator: &mut Modulator,
-    pre: &mut PreCascade,
-    limiter: Option<&mut LimiterStage>,
-    eq: EqControls<'_>,
-    loudness: Option<&LoudnessControls>,
-    hook: Option<PreCascadeHook<'_>>,
-    input: &[f64],
-    pcm: &mut [f64],
-    dsd: &mut [u8],
-    subtile_frames: usize,
-) -> Result<(), EngineError> {
-    // Preserve the original validation/error ordering: the FIR advances through
-    // the entire tile even if the modulator rejects an unaligned input length.
-    // Never taken with a limiter: it requires a multiplier divisible by 8.
-    if !pcm.len().is_multiple_of(8) {
-        process_pcm_tile(
-            cascade,
-            pre,
-            limiter,
-            eq,
-            loudness,
-            hook,
-            input,
-            pcm,
-            subtile_frames,
-        )?;
-        return Ok(modulator.process_tile_bytes(pcm, dsd)?);
-    }
-    if input.is_empty() {
-        return Ok(());
-    }
-
-    let total = input.len();
-    let subtile_samples = subtile_frames * cascade.rate_multiplier();
-    let mut limiter = limiter.map(|stage| {
-        let ceiling = stage.begin(total);
-        (stage, ceiling)
-    });
-    // On OverloadPolicy::Error, finish the FIR (and the limiter) but stop advancing the
-    // modulator. Both states and the PCM view then match whole-tile execution.
-    let mut result = Ok(());
-    for (index, ((tile, out_pcm), out_dsd)) in input
-        .chunks(subtile_frames)
-        .zip(pcm.chunks_mut(subtile_samples))
-        .zip(dsd.chunks_mut(subtile_samples / 8))
-        .enumerate()
-    {
-        let offset = index * subtile_frames;
-        let tile = pre.process(tile, eq, loudness, hook, offset, total);
-        match &mut limiter {
-            None => {
-                cascade.process_tile(tile, out_pcm)?;
-                if result.is_ok() {
-                    result = modulator.process_tile_bytes(out_pcm, out_dsd);
-                }
-            }
-            Some((stage, ceiling)) => {
-                let ((), filled) = stage.process(
-                    offset,
-                    tile.len(),
-                    *ceiling,
-                    |a, b| {
-                        // Each slot is whole blocks of `m >= 8` samples: whole DSD bytes.
-                        let (dsd_a, dsd_b) = out_dsd.split_at_mut(a.len() / 8);
-                        for (pcm, bytes) in [(a, dsd_a), (b, dsd_b)] {
-                            if result.is_ok() && !pcm.is_empty() {
-                                result = modulator.process_tile_bytes(pcm, bytes);
-                            }
-                        }
-                    },
-                    |a, b| cascade_into(cascade, tile, a, b),
-                );
-                filled?;
-            }
-        }
-    }
-    Ok(result?)
 }
 
 /// Target DSD configuration for channel workers.
@@ -936,8 +871,8 @@ impl InputControlBuffer {
     ///   whole call, so the caller's borrows outlive the call;
     /// - that call returns only after `dispatch_command` observed every worker's completed
     ///   generation (or its thread ended), and workers derive the references in
-    ///   [`controls`](Self::controls) inside one `ChannelState::run` and drop them before they
-    ///   publish completion, so no worker reads them after the call returns;
+    ///   [`controls`](Self::controls) inside one `ChannelState::run` or `run_pair` and drop them
+    ///   before they publish completion, so no worker reads them after the call returns;
     /// - the coordinator [`retire`](Self::retire)s the pointers right after the dispatch (or on
     ///   drop if decimation/S1 aborts), so no later command can see them; every command that reads
     ///   them publishes first;
@@ -1019,12 +954,82 @@ struct ChannelState {
     limiter: Option<LimiterStage>,
 }
 
+/// The cascade input of a dispatch and what the stages ahead of the cascade need with it: the
+/// tile itself for output-only commands, else the input stage's output (gains and SRC).
+fn cascade_input<'a>(
+    processor: Option<&'a mut InputProcessor>,
+    controls: Option<&'a InputControlBuffer>,
+    buffers: &'a WorkerBuffers,
+    cmd: u32,
+    input_len: usize,
+) -> Result<(&'a [f64], TileControls<'a>), EngineError> {
+    if matches!(cmd, CMD_PCM | CMD_DSD) {
+        // SAFETY: the worker owns its channels' buffers between its acquire/release barriers.
+        let in_buf = unsafe { &*buffers.in_buf.get() };
+        return Ok((&in_buf[..input_len], TileControls::none()));
+    }
+    let (Some(processor), Some(controls)) = (processor, controls) else {
+        return Err(EngineError::InvalidTopology {
+            message: "channel worker has no input DSP configuration".into(),
+        });
+    };
+    // SAFETY: called by the worker between its acquire/release barriers.
+    let controls = unsafe { controls.controls() };
+    let tile_controls = TileControls {
+        eq: controls.eq,
+        loudness: controls.loudness,
+        hook: Some(PreCascadeHook {
+            gain: controls.gain,
+            gain_frames: controls.frame_gains.len(),
+            controls: controls.hook.s2,
+        }),
+    };
+    // The caller decimated into `in_buf`; the gains and SRC run in place.
+    // SAFETY: as above.
+    let in_buf = unsafe { &mut *buffers.in_buf.get() };
+    let prepared = processor.finish(&mut in_buf[..input_len], controls)?;
+    Ok((prepared, tile_controls))
+}
+
 impl ChannelState {
+    /// Whether `cmd` runs this channel's modulator.
+    fn modulates(&self, cmd: u32) -> bool {
+        self.modulator.is_some() && matches!(cmd, CMD_DSD | CMD_INPUT_PCM | CMD_INPUT_DSD)
+    }
+
+    /// Runs the input stage of a [`modulates`](Self::modulates) command and returns the rest of it.
+    fn dsd_tile(&mut self, cmd: u32, input_len: usize) -> Result<DsdTile<'_>, EngineError> {
+        let (input, controls) = cascade_input(
+            self.input_processor.as_mut(),
+            self.input_controls.as_deref(),
+            &self.buffers,
+            cmd,
+            input_len,
+        )?;
+        let samples = input.len() * self.mult;
+        // SAFETY: the worker owns its channels' buffers between its acquire/release barriers.
+        let (pcm, dsd) = unsafe {
+            (
+                &mut *self.buffers.pcm_out_buf.get(),
+                &mut *self.buffers.dsd_out_buf.get(),
+            )
+        };
+        Ok(DsdTile::new(
+            &mut self.cascade,
+            self.modulator.as_mut().expect("a modulating command"),
+            &mut self.pre,
+            self.limiter.as_mut(),
+            controls,
+            input,
+            &mut pcm[..samples],
+            &mut dsd[..samples / 8],
+            self.subtile_frames,
+        ))
+    }
+
     /// Executes one dispatched command; returns the result and produced frame count.
     fn run(&mut self, cmd: u32, input_len: usize) -> (Result<(), EngineError>, usize) {
         let mut output_frames = 0;
-        let mult = self.mult;
-        let subtile_frames = self.subtile_frames;
         let result = match cmd {
             CMD_RESET | CMD_RESET_OUTPUT => {
                 self.cascade.reset();
@@ -1042,119 +1047,73 @@ impl ChannelState {
                 }
                 Ok(())
             }
-            CMD_PCM | CMD_DSD => {
-                let in_len = input_len;
-                output_frames = in_len;
-                let in_buf = unsafe { &*self.buffers.in_buf.get() };
-                let in_slice = &in_buf[..in_len];
-                let pcm_buf = unsafe { &mut *self.buffers.pcm_out_buf.get() };
-                let pcm_out = &mut pcm_buf[..in_len * mult];
-                if let Some(m) = self.modulator.as_mut().filter(|_| cmd == CMD_DSD) {
-                    let req_bytes = pcm_out.len() / 8;
-                    let dsd_buf = unsafe { &mut *self.buffers.dsd_out_buf.get() };
-                    let dsd_out = &mut dsd_buf[..req_bytes];
-                    let result = process_dsd_tile(
-                        &mut self.cascade,
-                        m,
-                        &mut self.pre,
-                        self.limiter.as_mut(),
-                        EqControls::none(),
-                        None,
-                        None,
-                        in_slice,
-                        pcm_out,
-                        dsd_out,
-                        subtile_frames,
-                    );
-                    self.buffers
-                        .overload_count
-                        .store(m.overload_count(), Ordering::Relaxed);
-                    result
-                } else {
-                    process_pcm_tile(
-                        &mut self.cascade,
-                        &mut self.pre,
-                        self.limiter.as_mut(),
-                        EqControls::none(),
-                        None,
-                        None,
-                        in_slice,
-                        pcm_out,
-                        subtile_frames,
-                    )
-                }
-            }
-            CMD_INPUT_PCM | CMD_INPUT_DSD | CMD_INPUT_PCM_INTERP | CMD_INPUT_DSD_INTERP => {
-                (|| {
-                    let processor = self.input_processor.as_mut().ok_or_else(|| {
-                        EngineError::InvalidTopology {
-                            message: "channel worker has no input DSP configuration".into(),
-                        }
-                    })?;
-                    let control_buffer = self.input_controls.as_ref().unwrap();
-                    let controls = unsafe { control_buffer.controls() };
-                    let eq = controls.eq;
-                    let loudness = controls.loudness.as_ref();
-                    let s2_hook = Some(PreCascadeHook {
-                        gain: controls.gain,
-                        gain_frames: controls.frame_gains.len(),
-                        controls: controls.hook.s2,
-                    });
-                    // The caller decimated into `in_buf`; the gains and SRC run in place.
-                    let in_buf = unsafe { &mut *self.buffers.in_buf.get() };
-                    let prepared = processor.finish(&mut in_buf[..input_len], controls)?;
-                    let frames = prepared.len();
-                    output_frames = frames;
-                    let pcm_buf = unsafe { &mut *self.buffers.pcm_out_buf.get() };
-                    let pcm_out = &mut pcm_buf[..frames * mult];
-                    // Two-pass peak analysis measures the cascade output: no modulator, and the
-                    // limiter is bypassed without advancing.
-                    let interpolate_only =
-                        matches!(cmd, CMD_INPUT_PCM_INTERP | CMD_INPUT_DSD_INTERP);
-                    let limiter = self.limiter.as_mut().filter(|_| !interpolate_only);
-                    if let Some(m) = self.modulator.as_mut().filter(|_| !interpolate_only) {
-                        let dsd_buf = unsafe { &mut *self.buffers.dsd_out_buf.get() };
-                        let dsd_bytes = pcm_out.len() / 8;
-                        let result = process_dsd_tile(
-                            &mut self.cascade,
-                            m,
-                            &mut self.pre,
-                            limiter,
-                            eq,
-                            loudness,
-                            s2_hook,
-                            prepared,
-                            pcm_out,
-                            &mut dsd_buf[..dsd_bytes],
-                            subtile_frames,
-                        );
-                        self.buffers
-                            .overload_count
-                            .store(m.overload_count(), Ordering::Relaxed);
-                        result
-                    } else {
-                        process_pcm_tile(
-                            &mut self.cascade,
-                            &mut self.pre,
-                            limiter,
-                            eq,
-                            loudness,
-                            s2_hook,
-                            prepared,
-                            pcm_out,
-                            subtile_frames,
-                        )
-                    }
-                })()
-            }
+            _ if self.modulates(cmd) => self.dsd_tile(cmd, input_len).and_then(|tile| {
+                output_frames = tile.frames();
+                tile.run()
+            }),
+            CMD_PCM | CMD_DSD | CMD_INPUT_PCM | CMD_INPUT_DSD | CMD_INPUT_PCM_INTERP
+            | CMD_INPUT_DSD_INTERP => cascade_input(
+                self.input_processor.as_mut(),
+                self.input_controls.as_deref(),
+                &self.buffers,
+                cmd,
+                input_len,
+            )
+            .and_then(|(input, controls)| {
+                output_frames = input.len();
+                // SAFETY: the worker owns its channels' buffers between its acquire/release barriers.
+                let pcm = unsafe { &mut *self.buffers.pcm_out_buf.get() };
+                // Two-pass peak analysis measures the cascade output: no modulator, and the
+                // limiter is bypassed without advancing.
+                let interpolate_only = matches!(cmd, CMD_INPUT_PCM_INTERP | CMD_INPUT_DSD_INTERP);
+                process_pcm_tile(
+                    &mut self.cascade,
+                    &mut self.pre,
+                    self.limiter.as_mut().filter(|_| !interpolate_only),
+                    controls,
+                    input,
+                    &mut pcm[..input.len() * self.mult],
+                    self.subtile_frames,
+                )
+            }),
             _ => Ok(()),
         };
+        self.publish(cmd);
+        (result, output_frames)
+    }
+
+    /// [`run`](Self::run) for two channels whose modulators `cmd` runs, in step ([`DsdTile`]).
+    fn run_pair(
+        a: &mut Self,
+        b: &mut Self,
+        cmd: u32,
+        input_len: usize,
+    ) -> [(Result<(), EngineError>, usize); 2] {
+        let tiles = (a.dsd_tile(cmd, input_len), b.dsd_tile(cmd, input_len));
+        let frames =
+            |tile: &Result<DsdTile<'_>, EngineError>| tile.as_ref().map_or(0, |tile| tile.frames());
+        let (frames_a, frames_b) = (frames(&tiles.0), frames(&tiles.1));
+        let [result_a, result_b] = match tiles {
+            (Ok(a), Ok(b)) => DsdTile::run_pair(a, b),
+            (a, b) => [a.and_then(DsdTile::run), b.and_then(DsdTile::run)],
+        };
+        a.publish(cmd);
+        b.publish(cmd);
+        [(result_a, frames_a), (result_b, frames_b)]
+    }
+
+    /// Publishes the counters `cmd` may have advanced.
+    fn publish(&self, cmd: u32) {
+        if let Some(m) = self.modulator.as_ref().filter(|_| self.modulates(cmd)) {
+            self.buffers
+                .overload_count
+                .store(m.overload_count(), Ordering::Relaxed);
+        }
         if let Some(stage) = &self.limiter
             && matches!(cmd, CMD_PCM | CMD_DSD | CMD_INPUT_PCM | CMD_INPUT_DSD)
         {
             self.buffers.limiter_stats.store(stage.limiter.stats());
         }
-        (result, output_frames)
     }
 }
 
@@ -1167,8 +1126,9 @@ fn distribute_states(states: Vec<ChannelState>, workers: usize) -> Vec<Vec<Chann
     groups
 }
 
-/// Runs one command over every channel a worker owns. Returns the first error and the
-/// produced frame count (all of a worker's channels must agree).
+/// Runs one command over every channel a worker owns, modulating channels two at a time. Returns
+/// the first error in channel order and the produced frame count (all of a worker's channels must
+/// agree).
 fn run_channels(
     states: &mut [ChannelState],
     cmd: u32,
@@ -1176,8 +1136,7 @@ fn run_channels(
 ) -> (Result<(), EngineError>, usize) {
     let mut result = Ok(());
     let mut frames = None;
-    for state in states.iter_mut() {
-        let (r, f) = state.run(cmd, input_len);
+    let mut absorb = |(r, f): (Result<(), EngineError>, usize)| {
         if let Err(e) = r
             && result.is_ok()
         {
@@ -1191,6 +1150,20 @@ fn run_channels(
                 ));
             }
             _ => {}
+        }
+    };
+    for pair in states.chunks_mut(2) {
+        match pair {
+            [a, b] if a.modulates(cmd) && b.modulates(cmd) => {
+                ChannelState::run_pair(a, b, cmd, input_len)
+                    .into_iter()
+                    .for_each(&mut absorb);
+            }
+            _ => {
+                for state in pair {
+                    absorb(state.run(cmd, input_len));
+                }
+            }
         }
     }
     (result, frames.unwrap_or(0))
@@ -2918,7 +2891,7 @@ mod tests {
                         let actual_dsd = &mut actual_dsd[..frames * mult / 8];
                         whole.process_tile(&input, expected_pcm).unwrap();
                         let expected = expected_mod.process_tile_bytes(expected_pcm, expected_dsd);
-                        let actual = process_dsd_tile(
+                        let actual = DsdTile::new(
                             &mut tiled,
                             &mut actual_mod,
                             &mut PreCascade::new(
@@ -2931,14 +2904,13 @@ mod tests {
                                 None,
                             ),
                             None,
-                            EqControls::none(),
-                            None,
-                            None,
+                            TileControls::none(),
                             &input,
                             actual_pcm,
                             actual_dsd,
                             subtile_frames,
-                        );
+                        )
+                        .run();
                         match (expected, actual) {
                             (Ok(()), Ok(())) => {}
                             (Err(e), Err(EngineError::Modulator(a))) => {
@@ -2977,7 +2949,7 @@ mod tests {
                             &mut expected_dsd[..96 * mult / 8],
                         )
                         .unwrap();
-                    process_dsd_tile(
+                    DsdTile::new(
                         &mut tiled,
                         &mut actual_mod,
                         &mut PreCascade::new(
@@ -2990,19 +2962,103 @@ mod tests {
                             None,
                         ),
                         None,
-                        EqControls::none(),
-                        None,
-                        None,
+                        TileControls::none(),
                         &input,
                         &mut actual_pcm[..96 * mult],
                         &mut actual_dsd[..96 * mult / 8],
                         subtile_frames,
                     )
+                    .run()
                     .unwrap();
                     assert_eq!(&actual_dsd[..96 * mult / 8], &expected_dsd[..96 * mult / 8]);
                 }
             }
         }
+    }
+
+    /// Two DSD channels on the calling thread, with an input stage.
+    fn inline_pair() -> ChannelWorkerPool {
+        ChannelWorkerPool::new_with_input(
+            2,
+            FilterPhase::Linear,
+            AppliedApodization::Off,
+            6,
+            PcmRateHz::PCM_44100,
+            64,
+            Some(TargetDsdConfig {
+                bit_rate: DsdBitRateHz::DSD64,
+                modulator_order: 5,
+                modulator_ntf: ModulatorNtf::Reference,
+                dither: DitherType::Tpdf,
+                overload_policy: OverloadPolicy::MuteRecover,
+                seed_base: 7,
+            }),
+            Some(InputDspConfig {
+                pcm_decimation_stages: 0,
+                dsd: None,
+                resampling: InputResampling::None,
+            }),
+            Some(WorkerSetup {
+                workers: Some(0),
+                ..WorkerSetup::default()
+            }),
+            TileProcessorExtras::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_input_stage_error_leaves_the_other_channel_running() {
+        let gains = [FrameGain::Preserve; 64];
+        let input: Vec<f64> = (0..64).map(|i| 0.3 * (i as f64 * 0.1).sin()).collect();
+        let dispatch = |pool: &mut ChannelWorkerPool| {
+            let controls = InputTileControls {
+                frame_gains: &gains,
+                gain: GainRamp::constant(1.0),
+                drift_ppm: 0.0,
+                eq: EqControls::none(),
+                loudness: None,
+                crossfeed: None,
+                hook: HookControls::none(),
+                dsd_safety_margin_db: 0.0,
+            };
+            pool.process_input_pcm(&[&input, &input], controls)
+        };
+        let mut healthy = inline_pair();
+        dispatch(&mut healthy).unwrap();
+        for failing in [0, 1] {
+            let mut pool = inline_pair();
+            pool.inline_states[failing].input_processor = None;
+            assert!(matches!(
+                dispatch(&mut pool),
+                Err(EngineError::InvalidTopology { .. })
+            ));
+            let state = |pool: &ChannelWorkerPool, channel: usize| {
+                let modulator = pool.inline_states[channel].modulator.as_ref().unwrap();
+                modulator.state_slice().to_vec()
+            };
+            assert_eq!(state(&pool, 1 - failing), state(&healthy, 1 - failing));
+            assert!(state(&pool, failing).iter().all(|x| *x == 0.0));
+        }
+    }
+
+    #[test]
+    fn the_first_channels_error_is_reported() {
+        let mut pool = inline_pair();
+        for (state, capacity) in pool.inline_states.iter_mut().zip([1, 2]) {
+            state.cascade =
+                HalfBandCascade::new(FilterPhase::Linear, AppliedApodization::Off, 6, capacity);
+        }
+        let input = [0.1; 64];
+        let error = pool.process_tile_dsd(&[&input, &input]).unwrap_err();
+        let first = pool.inline_states[0]
+            .cascade
+            .process_tile(&input, &mut [0.0; 64 * 64])
+            .unwrap_err();
+        assert_eq!(
+            format!("{error:?}"),
+            format!("{:?}", EngineError::from(first))
+        );
     }
 
     #[test]
@@ -3383,9 +3439,10 @@ mod tests {
             for (index, tile) in input.chunks(SUBTILE).enumerate() {
                 out.extend_from_slice(pre.process(
                     tile,
-                    EqControls::current(chain),
-                    None,
-                    None,
+                    &TileControls {
+                        eq: EqControls::current(chain),
+                        ..TileControls::none()
+                    },
                     index * SUBTILE,
                     input.len(),
                 ));
@@ -3456,7 +3513,7 @@ mod tests {
         );
         let tile = [0.25, -0.5, 1.0];
         assert!(std::ptr::eq(
-            pre.process(&tile, EqControls::none(), None, None, 0, tile.len()),
+            pre.process(&tile, &TileControls::none(), 0, tile.len()),
             &tile[..]
         ));
     }

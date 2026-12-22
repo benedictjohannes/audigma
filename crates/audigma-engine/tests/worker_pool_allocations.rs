@@ -10,6 +10,7 @@ use audigma_dsp::{
 };
 use audigma_engine::GainRamp;
 use audigma_engine::TileProcessorExtras;
+use audigma_engine::WorkerSetup;
 use audigma_engine::lifecycle::FrameGain;
 use audigma_engine::traits::DsdDecodeConfig;
 use audigma_engine::worker::{ChannelWorkerPool, TargetDsdConfig};
@@ -51,7 +52,15 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[test]
 fn test_dsd_subtiles_allocate_nothing_in_steady_state() {
-    for (order, limiter) in [(5, false), (7, false), (5, true)] {
+    // One worker per channel, then both channels on one worker (modulated as a pair).
+    for (order, limiter, workers) in [
+        (5, false, None),
+        (7, false, None),
+        (5, true, None),
+        (5, false, Some(1)),
+        (7, false, Some(0)),
+        (5, true, Some(1)),
+    ] {
         let mut pool = ChannelWorkerPool::new_with_input(
             2,
             FilterPhase::Linear,
@@ -68,7 +77,10 @@ fn test_dsd_subtiles_allocate_nothing_in_steady_state() {
                 seed_base: 424242,
             }),
             None,
-            None,
+            Some(WorkerSetup {
+                workers,
+                ..WorkerSetup::default()
+            }),
             TileProcessorExtras {
                 limiter,
                 ..TileProcessorExtras::default()
@@ -109,7 +121,7 @@ fn test_dsd_subtiles_allocate_nothing_in_steady_state() {
 // Keep all accounting in the same test: concurrent test setup would otherwise
 // be counted by the process-wide allocator, despite using separate worker pools.
 fn check_input_dsp_allocations() {
-    for order in [5, 7] {
+    for (order, workers) in [(5, None), (7, None), (5, Some(1))] {
         let mut pool = ChannelWorkerPool::new_with_input(
             2,
             FilterPhase::Linear,
@@ -137,7 +149,10 @@ fn check_input_dsp_allocations() {
                     max_correction_ppm: 500.0,
                 },
             }),
-            None,
+            Some(WorkerSetup {
+                workers,
+                ..WorkerSetup::default()
+            }),
             TileProcessorExtras::default(),
         )
         .unwrap();
