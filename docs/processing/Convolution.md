@@ -171,6 +171,13 @@ Measured on the reference machine (AMD Ryzen AI 7 350, x86-64; the setup of [doc
 DSD64 → DSD256 falls from 10.1 to 7.5 times real time with a 2 s IR, and DSD64 → DSD512 from 5.3 to 4.5 (both run the stage at 176.4 kHz).
 
 - **With workers** (one per channel) each worker carries one channel's figures: the worst of the table, 38 %, is within the 70 % p99.9 goal.
-- **Stereo inline** carries both channels on one thread, about twice a row. DSD64 → DSD256 with a 2 s IR is then about 48 % and fits. **DSD512 from a high-rate source with an IR over about 1 s exceeds the goal inline**: DSD64 → DSD512 with a 2 s IR is about 76 % (about 59 % without an IR; extrapolated from the one-channel run, 2.2 times real time). Use workers or a shorter IR there.
+- **Stereo inline** carries both channels on one thread, which costs less than twice a row because their modulators run as a pair. Measured in stereo (`--channels 2`, a different IR per channel, same heavy configuration, on a quiet machine), p99.9 of the tile budget and throughput:
+
+  | Input → output | No IR | 1 s | 2 s |
+  |---|---:|---:|---:|
+  | DSD64 → DSD256 | 21.8 % / 6.6x | 30.8 % / 5.2x | 32.4 % / 4.3x |
+  | DSD64 → DSD512 | 37.3 % / 3.5x | 49.1 % / 3.0x | 49.7 % / 2.7x |
+
+  All of them meet the goal for stereo on one core (at least 2x real time, p99.9 at most 70 %). Sources that run the stage above 176.4 kHz cost more and were not measured in stereo.
 
 An embedder budgets its own platform from the per-unit figures above.
