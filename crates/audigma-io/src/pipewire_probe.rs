@@ -7,37 +7,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use pipewire as pw;
-use serde::{Deserialize, Serialize};
 
 use crate::pipewire::{AUDIGMA_NODE_PROP, AUDIGMA_SINK_PREFIX};
-
-/// One `Audio/Sink` node found in the registry.
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PipeWireSinkInfo {
-    /// Registry object id (changes between sessions; not usable in configuration).
-    pub id: u32,
-    /// `node.name`, the value for `output.target_node`.
-    pub node_name: String,
-    /// `node.description`, or `node.nick` when no description is set.
-    pub description: Option<String>,
-    /// `device.api` of the backing device (e.g. `alsa`), when the node has one.
-    pub device_api: Option<String>,
-    /// ALSA card index (`alsa.card`); matches `AlsaCardReport::index` from the ALSA probe.
-    pub alsa_card: Option<u32>,
-    /// ALSA card name (`alsa.card_name`).
-    pub alsa_card_name: Option<String>,
-    /// ALSA path of the node (`api.alsa.path`, e.g. `hw:Generic,9`).
-    pub alsa_path: Option<String>,
-}
-
-/// Result of a PipeWire registry probe.
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PipeWireProbeReport {
-    /// Sinks other than audigma's own virtual sinks, ordered by `node.name`.
-    pub sinks: Vec<PipeWireSinkInfo>,
-}
+use crate::pipewire_report::{PipeWireProbeReport, PipeWireSinkInfo};
 
 /// Builds a sink entry from the full node properties (node info, not the registry
 /// announcement). `None` when the node is not an `Audio/Sink`, has no name, or is one of

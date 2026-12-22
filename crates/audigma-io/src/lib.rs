@@ -7,6 +7,7 @@ pub mod file;
 pub mod pipewire;
 #[cfg(feature = "pipewire")]
 pub mod pipewire_probe;
+pub mod pipewire_report;
 #[cfg(feature = "pipewire")]
 pub mod pipewire_watch;
 pub mod runtime;
@@ -19,10 +20,8 @@ pub mod wait;
 pub use self::pipewire::{PipeWireError, PipeWirePcmOutput, PipeWireVirtualSink};
 #[cfg(feature = "pipewire")]
 pub use self::pipewire_probe::{
-    PipeWireProbeReport, PipeWireSinkInfo, link_targets, output_link_targets, probe_pipewire_sinks,
-    sink_from_props,
+    link_targets, output_link_targets, probe_pipewire_sinks, sink_from_props,
 };
-#[cfg(feature = "pipewire")]
 #[cfg(feature = "pipewire")]
 pub use self::pipewire_watch::PipeWireSinkWatcher;
 pub use alsa::{
@@ -34,6 +33,7 @@ pub use alsa::{
 #[cfg(feature = "dbus")]
 pub use dbus::{DBusError, DeviceReservation, rtkit_make_realtime};
 pub use file::{FileAudioInput, FileAudioOutput};
+pub use pipewire_report::{PipeWireProbeReport, PipeWireSinkInfo};
 pub use stdio::{StdioAudioInput, StdioAudioOutput};
 
 #[cfg(target_os = "linux")]

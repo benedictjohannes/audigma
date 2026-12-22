@@ -28,7 +28,8 @@ audigma-configurator = { path = "crates/audigma-configurator", version = "0.0.2"
 audigma-dsp = { path = "crates/audigma-dsp", version = "0.0.2" }
 audigma-engine = { path = "crates/audigma-engine", version = "0.0.2" }
 audigma-format = { path = "crates/audigma-format", version = "0.0.2" }
-audigma-io = { path = "crates/audigma-io", version = "0.0.2" }
+# Without its default features, so that the backend features of `audigma` can turn a backend off.
+audigma-io = { path = "crates/audigma-io", version = "0.0.2", default-features = false }
 audigma-log = { path = "crates/audigma-log", version = "0.0.2" }
 audigma-settings = { path = "crates/audigma-settings", version = "0.0.2" }
 

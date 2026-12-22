@@ -21,7 +21,14 @@ pub fn probe_alsa() -> Result<AlsaProbeReport, String> {
 
 /// Runs the PipeWire registry probe (`pipewire-sinks`).
 pub fn probe_pipewire() -> Result<PipeWireProbeReport, String> {
-    audigma_io::probe_pipewire_sinks()
+    #[cfg(feature = "pipewire")]
+    {
+        audigma_io::probe_pipewire_sinks()
+    }
+    #[cfg(not(feature = "pipewire"))]
+    {
+        Err("built without PipeWire support".to_string())
+    }
 }
 
 /// Runs both probes.

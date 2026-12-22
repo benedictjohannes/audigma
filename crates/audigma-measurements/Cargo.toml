@@ -18,5 +18,4 @@ audigma-settings.workspace = true
 audigma-engine.workspace = true
 rtrb = { workspace = true }
 # Only the CPU topology / affinity code is used (benchmark pinning), not the live backends.
-# Not `workspace = true`: a member cannot turn off a workspace dependency's default features.
-audigma-io = { path = "../audigma-io", default-features = false }
+audigma-io.workspace = true

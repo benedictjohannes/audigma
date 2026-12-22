@@ -12,6 +12,7 @@ description = "Configurator core for audigma: schema pipeline, assists, draft an
 [features]
 default = []
 tui = ["dep:ratatui"]
+pipewire = ["audigma-io/pipewire"]
 
 [dependencies]
 ratatui = { workspace = true, optional = true }

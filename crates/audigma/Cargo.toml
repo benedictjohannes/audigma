@@ -21,7 +21,7 @@ tui = ["audigma-configurator/tui"]
 web = []
 alsa = ["audigma-io/alsa"]
 dbus = ["audigma-io/dbus"]
-pipewire = ["audigma-io/pipewire"]
+pipewire = ["audigma-io/pipewire", "audigma-configurator/pipewire"]
 
 [dependencies]
 audigma-configurator.workspace = true
