@@ -6,19 +6,42 @@
 //! - `CrfbModulator5` (aliased as `CrfbModulator`): 5th-order CRFB modulator with 2 resonator feedback couplings.
 //! - `CrfbModulator7`: 7th-order CRFB modulator with 3 resonator feedback couplings.
 //! - `Modulator`: Runtime-selectable enum dispatching at tile boundaries with zero per-sample overhead.
+//! - `Modulator::process_pair_bytes`: two channels in one `f64x2` vector (SSE2 / NEON),
+//!   bit-identical to one call per channel.
 //! - `TpdfDither`: Fast zero-allocation PRNG generating triangular probability density dither.
 //! - Overload protection (`OverloadPolicy::MuteRecover` and `OverloadPolicy::Error`),
 //!   resetting integrators and substituting balanced DSD idle (`0x69`) upon instability.
+
+mod feed;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod lane;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod pair;
+#[cfg(test)]
+mod pair_tests;
 
 use crate::config::{DitherType, ModulatorNtf, OverloadPolicy};
 use crate::defaults::{DSD_IDLE_BYTE, DSD_IDLE_U32_BE};
 use crate::rates::DsdBitRateHz;
 use crate::tables::{CrfbCoefficients5, CrfbCoefficients7};
+use feed::DitherFeed;
 use smallvec::SmallVec;
 use thiserror::Error;
 
 /// Maximum integrator state magnitude before triggering overload protection.
 pub const STABILITY_THRESHOLD: f64 = 50.0;
+
+/// Output bytes (8 dither samples each per channel) whose dither is made in one go where it is made
+/// ahead of the modulator loop: large enough to amortise the switch, small enough to stay in L1.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const DITHER_CHUNK_BYTES: usize = 64;
+
+/// Xorshift64* multiplier of [`TpdfDither`].
+const DITHER_MUL: u64 = 0x2545_f491_4f6c_dd1d;
+/// State offset of [`TpdfDither`]'s second uniform variable.
+const DITHER_GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+/// `2^-32`.
+const DITHER_U32_INV: f64 = 1.0 / 4_294_967_296.0;
 
 /// True when any state has a magnitude above the stability threshold or is NaN.
 ///
@@ -117,18 +140,17 @@ impl TpdfDither {
         x ^= x << 25;
         x ^= x >> 27;
         self.state = x;
-        let r1 = (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as u32;
+        let r1 = (x.wrapping_mul(DITHER_MUL) >> 32) as u32;
 
-        let mut y = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut y = x.wrapping_add(DITHER_GOLDEN);
         y ^= y >> 12;
         y ^= y << 25;
         y ^= y >> 27;
-        let r2 = (y.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as u32;
+        let r2 = (y.wrapping_mul(DITHER_MUL) >> 32) as u32;
 
         // Two uniform random variables in [-0.5, 0.5]
-        const U32_INV: f64 = 1.0 / 4_294_967_296.0;
         let sum = (r1 as u64 + r2 as u64) as f64;
-        (sum * U32_INV - 1.0) * self.amplitude
+        (sum * DITHER_U32_INV - 1.0) * self.amplitude
     }
 }
 
@@ -172,6 +194,7 @@ pub trait CrfbCore: std::fmt::Debug + Clone + Send + 'static {
     /// The operation order is mirrored exactly by `tools/design/dsm_analysis.crfb_step`
     /// (`simulate_crfb`) and the MSA kernel in `design_crfb.py`; changing it in one place breaks
     /// the bit-exact check (`Design.md §8`). Synthesis rejects any `gamma_k < 0`.
+    /// The two-channel vector step (`modulator/pair.rs`) mirrors it too, lane by lane.
     ///
     /// Returns the new state and `true` if an overload/NaN condition occurred.
     fn step(coeffs: &Self::Coeffs, state: &Self::State, u: f64, v: f64) -> (Self::State, bool);
@@ -415,21 +438,44 @@ impl<C: CrfbCore> GenericCrfbModulator<C> {
         }
 
         let mut state = self.state;
-        let mut dither = self.dither.clone();
+        let mut dither = DitherFeed::new(self.dither.clone());
         let mut overload_count = self.overload_count;
         let coeffs = self.coeffs;
 
-        for (byte_idx, out_byte) in out_bytes[..required_bytes].iter_mut().enumerate() {
-            let in_off = byte_idx * 8;
+        let bytes = out_bytes[..required_bytes]
+            .iter_mut()
+            .zip(input.as_chunks::<8>().0);
+        for (byte_idx, (out_byte, samples)) in bytes.enumerate() {
+            dither.start_byte(byte_idx, required_bytes);
+
+            // On aarch64 the overload flags of a byte are tested once, which keeps a branch per
+            // step out of the loop. A flagged byte (rare) is run again from its start by the loop
+            // below, which handles each overload at its step. The dither feed repeats its samples.
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mut next = state;
+                let mut byte = 0u8;
+                let mut flagged = false;
+                for (bit_idx, &u) in samples.iter().enumerate() {
+                    let y = C::quantizer_input(&next) + dither.sample(bit_idx);
+                    let (new_state, overloaded) = C::step(&coeffs, &next, u, y);
+                    next = new_state;
+                    flagged |= overloaded;
+                    byte = (byte << 1) | (!y.is_sign_negative()) as u8;
+                }
+                if !flagged {
+                    state = next;
+                    *out_byte = byte;
+                    continue;
+                }
+                std::hint::cold_path();
+            }
+
             let byte_initial_overloads = overload_count;
             let mut byte = 0u8;
 
-            for bit_idx in 0..8 {
-                let u = input[in_off + bit_idx];
-                let dither_val = match dither {
-                    Some(ref mut d) => d.next_sample(),
-                    None => 0.0,
-                };
+            for (bit_idx, &u) in samples.iter().enumerate() {
+                let dither_val = dither.sample(bit_idx);
 
                 let y = C::quantizer_input(&state) + dither_val;
                 // Sign-bit comparator: `v = y` carries the decision `copysign(1, y)` into `step`, branch-free.
@@ -445,7 +491,7 @@ impl<C: CrfbCore> GenericCrfbModulator<C> {
                         }
                         OverloadPolicy::Error => {
                             self.state = state;
-                            self.dither = dither;
+                            self.dither = dither.after_step(byte_idx, bit_idx);
                             self.overload_count = overload_count;
                             let mut state_vec = SmallVec::new();
                             state_vec.extend_from_slice(new_state.as_ref());
@@ -472,7 +518,7 @@ impl<C: CrfbCore> GenericCrfbModulator<C> {
         }
 
         self.state = state;
-        self.dither = dither;
+        self.dither = dither.finish();
         self.overload_count = overload_count;
 
         Ok(())
@@ -711,6 +757,36 @@ impl Modulator {
         match self {
             Self::Order5(m) => m.process_tile_bytes(input, out_bytes),
             Self::Order7(m) => m.process_tile_bytes(input, out_bytes),
+        }
+    }
+
+    /// [`Self::process_tile_bytes`] for two channels at once.
+    ///
+    /// Per channel, the result, the output bytes and everything left in the modulator (integrators,
+    /// dither generator, overload count) are exactly those of a call on that channel alone; `out`
+    /// beyond `input.len() / 8` bytes is not touched. Both channels share one vector (SSE2 on
+    /// x86-64, NEON on aarch64) when they have the same order and coefficients, both or neither
+    /// have dither, the inputs are equally long and both calls pass the alignment and size checks.
+    /// In every other case, and on other targets, they run one after the other. The overload
+    /// policies may differ.
+    pub fn process_pair_bytes(
+        pair: [&mut Modulator; 2],
+        input: [&[f64]; 2],
+        out: [&mut [u8]; 2],
+    ) -> [Result<(), ModulatorError>; 2] {
+        match pair {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            [Self::Order5(a), Self::Order5(b)] => pair::process([a, b], input, out),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            [Self::Order7(a), Self::Order7(b)] => pair::process([a, b], input, out),
+            [a, b] => {
+                let [input_a, input_b] = input;
+                let [out_a, out_b] = out;
+                [
+                    a.process_tile_bytes(input_a, out_a),
+                    b.process_tile_bytes(input_b, out_b),
+                ]
+            }
         }
     }
 
