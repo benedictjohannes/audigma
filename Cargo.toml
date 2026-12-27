@@ -45,7 +45,7 @@ clap_complete = "4.6"
 clap_mangen = "0.3"
 symphonia = { version = "0.6", default-features = false, features = ["wav", "flac", "pcm", "opt-simd"] }
 hound = "3.5"
-rusty_flac = "0.5.0"
+rusty_flac = "0.7.1"
 alsa = "0.12"
 rtrb = "0.4.0"
 smallvec = "1.16"

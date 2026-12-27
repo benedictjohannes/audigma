@@ -2,8 +2,9 @@
 //!
 //! Writes 16, 24 or 32-bit integer PCM with the full encoder (LPC, stereo decorrelation, exact
 //! predictor search at 32 bit). Sample rates
-//! up to 1,048,575 Hz are representable in the STREAMINFO header; rates above 96 kHz and
-//! 32-bit depth are outside the FLAC "subset", so player support varies.
+//! up to 1,048,575 Hz are representable in the STREAMINFO header, but 705.6 and 768 kHz do not fit
+//! a frame header, which puts them outside the FLAC streamable subset (RFC 9639 section 7).
+//! Player support for 32-bit depth and high rates varies either way.
 
 use crate::FormatError;
 use crate::metadata::AudioMetadata;
@@ -179,7 +180,7 @@ mod tests {
                 let want_l: Vec<i32> = l.iter().map(|&x| q.quantize(0, x)).collect();
                 let want_r: Vec<i32> = r.iter().map(|&x| q.quantize(1, x)).collect();
 
-                let (info, planes) = rusty_flac::decode(&out).unwrap();
+                let (info, planes) = rusty_flac::decode_verified(&out).unwrap();
                 assert_eq!(info.bits_per_sample as usize, bits);
                 assert_eq!(planes[0], want_l, "{bits} bit {dither:?} left");
                 assert_eq!(planes[1], want_r, "{bits} bit {dither:?} right");
