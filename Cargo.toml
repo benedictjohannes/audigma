@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/benedictjohannes/audigma"
@@ -24,14 +24,14 @@ categories = ["multimedia::audio"]
 # Internal crates. Every one carries `version` so `cargo publish` accepts it; the release bumps
 # `[workspace.package] version` and these entries together (see `AGENTS.md`).
 [workspace.dependencies]
-audigma-configurator = { path = "crates/audigma-configurator", version = "0.0.2" }
-audigma-dsp = { path = "crates/audigma-dsp", version = "0.0.2" }
-audigma-engine = { path = "crates/audigma-engine", version = "0.0.2" }
-audigma-format = { path = "crates/audigma-format", version = "0.0.2" }
+audigma-configurator = { path = "crates/audigma-configurator", version = "0.0.3" }
+audigma-dsp = { path = "crates/audigma-dsp", version = "0.0.3" }
+audigma-engine = { path = "crates/audigma-engine", version = "0.0.3" }
+audigma-format = { path = "crates/audigma-format", version = "0.0.3" }
 # Without its default features, so that the backend features of `audigma` can turn a backend off.
-audigma-io = { path = "crates/audigma-io", version = "0.0.2", default-features = false }
-audigma-log = { path = "crates/audigma-log", version = "0.0.2" }
-audigma-settings = { path = "crates/audigma-settings", version = "0.0.2" }
+audigma-io = { path = "crates/audigma-io", version = "0.0.3", default-features = false }
+audigma-log = { path = "crates/audigma-log", version = "0.0.3" }
+audigma-settings = { path = "crates/audigma-settings", version = "0.0.3" }
 
 # Third-party crates.
 serde = { version = "1.0", features = ["derive"] }

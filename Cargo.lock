@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "audigma"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "audigma-configurator",
  "audigma-dsp",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-configurator"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "audigma-dsp",
  "audigma-engine",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-dsp"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "realfft",
  "rustfft",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-engine"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "audigma-dsp",
  "audigma-format",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-format"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "audigma-dsp",
  "hound",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-io"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "alsa",
  "audigma-dsp",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-log"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "rtrb",
  "serde",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-measurements"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "audigma-dsp",
  "audigma-engine",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "audigma-settings"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "audigma-dsp",
  "audigma-format",
