@@ -362,7 +362,7 @@ impl ClockDriftController {
             num += (b.t - mt) * (b.fill - mf);
             den += (b.t - mt) * (b.t - mt);
         }
-        (den > 0.0).then(|| num / den * 1e6 + sp / n)
+        (den > 0.0).then_some(num / den * 1e6 + sp / n)
     }
 }
 

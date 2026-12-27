@@ -187,7 +187,7 @@ impl DeviceReservation {
 
             request_release(&conn, name, &object_path)
                 .await
-                .map_err(&refused)?;
+                .map_err(refused)?;
             // WirePlumber requests the name again as soon as it released it, so replace it.
             let flags = flags | RequestNameFlags::REPLACE_EXISTING;
             match conn.request_name_with_flags(name, flags).await {
