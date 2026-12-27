@@ -6,11 +6,11 @@
 //!   request sound servers (WirePlumber / PipeWire) yield the ALSA hardware DAC, and restores ownership
 //!   when dropped.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use thiserror::Error;
 use zbus::connection::Builder;
 use zbus::connection::Connection;
+use zbus::fdo::{self, RequestNameFlags};
 use zbus::interface;
 
 /// Errors arising from D-Bus interactions.
@@ -19,8 +19,9 @@ pub enum DBusError {
     #[error("D-Bus connection error: {0}")]
     Connection(#[from] zbus::Error),
 
-    #[error("Device reservation error for {device_name}: {reason}")]
-    ReservationFailed { device_name: String, reason: String },
+    /// Another application holds the device and did not agree to release it.
+    #[error("{device_name} is reserved by another application: {reason}")]
+    ReservationRefused { device_name: String, reason: String },
 
     #[error("RealtimeKit request rejected: {0}")]
     RealtimeKitFailed(String),
@@ -68,11 +69,17 @@ pub fn rtkit_make_realtime(priority: u32) -> Result<(), DBusError> {
     })
 }
 
+/// The protocol's "always wins" priority. audigma never yields the DAC mid-stream, and only an
+/// owner of this priority may refuse every release request and disallow replacement of its name;
+/// any other has to watch for the loss of the name and give up the device.
+const RESERVATION_PRIORITY: i32 = i32::MAX;
+
+/// How long the current owner may take to release the device (as in the reference implementation).
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// D-Bus interface implementation for `org.freedesktop.ReserveDevice1`.
 struct ReserveDeviceInterface {
-    priority: i32,
     application_name: String,
-    release_requested: Arc<AtomicBool>,
 }
 
 #[interface(name = "org.freedesktop.ReserveDevice1")]
@@ -80,7 +87,7 @@ impl ReserveDeviceInterface {
     /// Priority property of the reservation holder.
     #[zbus(property)]
     fn priority(&self) -> i32 {
-        self.priority
+        RESERVATION_PRIORITY
     }
 
     /// Application name property.
@@ -95,11 +102,37 @@ impl ReserveDeviceInterface {
         &self.application_name
     }
 
-    /// Called by another client requesting us to yield the device.
-    fn request_release(&mut self, _priority: i32) -> bool {
-        self.release_requested.store(true, Ordering::SeqCst);
-        // By default for audigma during active exclusive streaming, do not yield to lower priority
+    /// Called by another client requesting us to yield the device: always refused.
+    fn request_release(&self, _priority: i32) -> bool {
         false
+    }
+}
+
+/// Asks the current owner of `name` to release the device. `Err` holds why it did not: the
+/// protocol counts a missing method, no reply and a timeout as refusals.
+async fn request_release(conn: &Connection, name: &str, path: &str) -> Result<(), String> {
+    let reply = conn
+        .call_method(
+            Some(name),
+            path,
+            Some("org.freedesktop.ReserveDevice1"),
+            "RequestRelease",
+            &RESERVATION_PRIORITY,
+        )
+        .await;
+    match reply.and_then(|msg| msg.body().deserialize::<bool>()) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("release request denied".to_string()),
+        // The owner left between our request for the name and this call.
+        Err(zbus::Error::FDO(e))
+            if matches!(
+                *e,
+                fdo::Error::ServiceUnknown(_) | fdo::Error::NameHasNoOwner(_)
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(format!("release request failed: {e}")),
     }
 }
 
@@ -107,54 +140,77 @@ impl ReserveDeviceInterface {
 ///
 /// When instantiated, acquires `org.freedesktop.ReserveDevice1.Audio<card_index>` on the session bus.
 /// WirePlumber monitors this well-known bus name and suspends its ALSA PCM monitor while held.
+/// No other application can take the name while it is held.
 /// When dropped, the name is automatically released and WirePlumber restores desktop routing.
 pub struct DeviceReservation {
+    card_index: u32,
     device_name: String,
     well_known_name: String,
     conn: Option<Connection>,
-    release_requested: Arc<AtomicBool>,
 }
 
 impl DeviceReservation {
     /// Attempts to acquire device reservation for an ALSA card (e.g. `card_index = 0` -> `Audio0`).
     ///
-    /// Priority is set high (e.g. `priority = 100`) so sound servers (PipeWire/WirePlumber, default ~0-50)
-    /// yield exclusive ownership of the hardware.
-    pub fn acquire(card_index: u32, app_name: &str, priority: i32) -> Result<Self, DBusError> {
+    /// A current owner is asked to release the device first, so that it closes the device before
+    /// the name changes hands. [`DBusError::ReservationRefused`] means that it keeps the device,
+    /// which must then not be opened.
+    pub fn acquire(card_index: u32, app_name: &str) -> Result<Self, DBusError> {
         let device_name = format!("Audio{card_index}");
         let well_known_name = format!("org.freedesktop.ReserveDevice1.{device_name}");
         let object_path = format!("/org/freedesktop/ReserveDevice1/{device_name}");
 
-        let release_requested = Arc::new(AtomicBool::new(false));
         let iface = ReserveDeviceInterface {
-            priority,
             application_name: app_name.to_string(),
-            release_requested: release_requested.clone(),
+        };
+        let refused = |reason: String| DBusError::ReservationRefused {
+            device_name: device_name.clone(),
+            reason,
         };
 
         // The interface must keep answering after this returns: zbus's default runtime hands a
         // live connection to a helper thread. Its `tokio` feature would not (it serves only while
         // a thread is inside `block_on`), so no crate in the build may enable it.
         let conn = zbus::block_on(async {
-            Builder::session()
-                .name(well_known_name.as_str())
+            let conn = Builder::session()
+                .method_timeout(RELEASE_TIMEOUT)
                 .serve_at(object_path.as_str(), iface)
                 .build()
+                .await?;
+            let name = well_known_name.as_str();
+            let flags = RequestNameFlags::DO_NOT_QUEUE;
+            match conn.request_name_with_flags(name, flags).await {
+                Ok(_) => return Ok(conn),
+                Err(zbus::Error::NameTaken) => {}
+                Err(e) => return Err(e.into()),
+            }
+
+            request_release(&conn, name, &object_path)
                 .await
+                .map_err(&refused)?;
+            // WirePlumber requests the name again as soon as it released it, so replace it.
+            let flags = flags | RequestNameFlags::REPLACE_EXISTING;
+            match conn.request_name_with_flags(name, flags).await {
+                Ok(_) => Ok(conn),
+                Err(zbus::Error::NameTaken) => {
+                    Err(refused("released, but the name is still taken".to_string()))
+                }
+                Err(e) => Err(DBusError::from(e)),
+            }
         })?;
 
         Ok(Self {
+            card_index,
             device_name,
             well_known_name,
             conn: Some(conn),
-            release_requested,
         })
     }
 
-    /// Returns whether another client on the bus has requested release of this device.
+    /// Returns the ALSA index of the reserved card.
     #[inline]
-    pub fn is_release_requested(&self) -> bool {
-        self.release_requested.load(Ordering::SeqCst)
+    pub fn card_index(&self) -> u32 {
+        self.card_index
     }
 
     /// Returns the reserved device name (e.g. `Audio0`).

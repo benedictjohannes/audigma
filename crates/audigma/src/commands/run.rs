@@ -19,7 +19,7 @@ use audigma_io::alsa::{
     resolve_card_index, wait_for_alsa_device,
 };
 #[cfg(feature = "dbus")]
-use audigma_io::dbus::DeviceReservation;
+use audigma_io::dbus::{DBusError, DeviceReservation};
 #[cfg(feature = "pipewire")]
 use audigma_io::pipewire::{PipeWirePcmOutput, PipeWireVirtualSink};
 use audigma_settings::DeviceWaitExpiry;
@@ -30,6 +30,63 @@ use super::resolve_config_path;
 use crate::error::CliError;
 use crate::ipc::{ControlServer, Instance};
 use crate::live_config::{self, ApplySource, DaemonConfig};
+
+/// Reserves the card of `device`, unless `held` already does. Returns whether the device may be
+/// opened: not while another application refuses to release it, but also without a reservation
+/// where there is no session bus to ask on.
+///
+/// `refused` is the wait on a refusing owner, kept between calls: the first refusal is logged,
+/// later ones with backoff.
+#[cfg(feature = "dbus")]
+fn ensure_reservation(
+    held: &mut Option<DeviceReservation>,
+    refused: &mut Option<(Instant, WaitTickBackoff)>,
+    device: &str,
+) -> bool {
+    let card = resolve_card_index(device).unwrap_or(0);
+    if held.as_ref().is_some_and(|res| res.card_index() == card) {
+        return true;
+    }
+    *held = None;
+    match DeviceReservation::acquire(card, "audigma") {
+        Ok(res) => {
+            tracing::info!(
+                target: "audigma::daemon",
+                event = audigma_log::DEVICE_LOCK,
+                acquired = true,
+                card,
+                name = res.well_known_name(),
+                "device lock acquired via D-Bus org.freedesktop.ReserveDevice1"
+            );
+            *held = Some(res);
+            *refused = None;
+            true
+        }
+        Err(e) => {
+            let is_refusal = matches!(e, DBusError::ReservationRefused { .. });
+            let log = match refused {
+                Some((since, backoff)) if is_refusal => {
+                    backoff.should_log(since.elapsed().as_secs())
+                }
+                _ => {
+                    *refused = is_refusal.then(|| (Instant::now(), WaitTickBackoff::new()));
+                    true
+                }
+            };
+            if log {
+                tracing::warn!(
+                    target: "audigma::daemon",
+                    event = audigma_log::DEVICE_LOCK,
+                    acquired = false,
+                    card,
+                    error = %e,
+                    "failed to acquire D-Bus reservation"
+                );
+            }
+            !is_refusal
+        }
+    }
+}
 
 /// Atomic pointer to the daemon running flag for signal handler shutdown.
 static DAEMON_RUNNING_PTR: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
@@ -723,41 +780,20 @@ fn run_session(
 
                     // D-Bus device reservation if exclusive ALSA output is selected
                     #[cfg(feature = "dbus")]
-                    let mut _reservation: Option<DeviceReservation> =
-                        if out_cfg.backend == Some(OutputBackend::Alsa) && out_cfg.reserve_device.unwrap_or(true) {
-                            let card_idx = out_cfg
-                                .device
-                                .as_deref()
-                                .and_then(resolve_card_index)
-                                .unwrap_or(0);
-
-                            match DeviceReservation::acquire(card_idx, "audigma", 100) {
-                                Ok(res) => {
-                                    tracing::info!(
-                                        target: "audigma::daemon",
-                                        event = audigma_log::DEVICE_LOCK,
-                                        acquired = true,
-                                        card = card_idx,
-                                        name = res.well_known_name(),
-                                        "device lock acquired via D-Bus org.freedesktop.ReserveDevice1"
-                                    );
-                                    Some(res)
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        target: "audigma::daemon",
-                                        event = audigma_log::DEVICE_LOCK,
-                                        acquired = false,
-                                        card = card_idx,
-                                        error = %e,
-                                        "failed to acquire D-Bus reservation"
-                                    );
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        };
+                    let reserve_device = out_cfg.backend == Some(OutputBackend::Alsa)
+                        && out_cfg.reserve_device.unwrap_or(true);
+                    #[cfg(feature = "dbus")]
+                    let mut reservation: Option<DeviceReservation> = None;
+                    #[cfg(feature = "dbus")]
+                    let mut reservation_refused: Option<(Instant, WaitTickBackoff)> = None;
+                    // Whether the reservation has to be settled before the output is opened.
+                    #[cfg(feature = "dbus")]
+                    let mut reservation_pending = reserve_device
+                        && !ensure_reservation(
+                            &mut reservation,
+                            &mut reservation_refused,
+                            out_cfg.device.as_deref().unwrap_or("default"),
+                        );
 
                     // Prepare and Run Live Pipeline
                     // The settings and the convolution bank read together: `pipeline` is prepared
@@ -1001,35 +1037,20 @@ fn run_session(
                                     input_driver = Some(create_input_driver(in_cfg)?);
                                 }
 
-                                // Re-acquire D-Bus device reservation if needed
+                                // The device may have arrived under another card index.
                                 #[cfg(feature = "dbus")]
-                                if out_cfg.backend == Some(OutputBackend::Alsa)
-                                    && out_cfg.reserve_device.unwrap_or(true)
                                 {
-                                    let card_idx = resolve_card_index(&target_device).unwrap_or(0);
-                                    match DeviceReservation::acquire(card_idx, "audigma", 100) {
-                                        Ok(res) => {
-                                            tracing::info!(
-                                                target: "audigma::daemon",
-                                                event = audigma_log::DEVICE_LOCK,
-                                                acquired = true,
-                                                card = card_idx,
-                                                name = res.well_known_name(),
-                                                "re-acquired D-Bus device reservation"
-                                            );
-                                            _reservation = Some(res);
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                target: "audigma::daemon",
-                                                event = audigma_log::DEVICE_LOCK,
-                                                acquired = false,
-                                                card = card_idx,
-                                                error = %e,
-                                                "failed to re-acquire D-Bus reservation"
-                                            );
-                                        }
-                                    }
+                                    reservation_pending = reserve_device;
+                                }
+                            }
+
+                            #[cfg(feature = "dbus")]
+                            if reservation_pending {
+                                reservation_pending =
+                                    !ensure_reservation(&mut reservation, &mut reservation_refused, &target_device);
+                                if reservation_pending {
+                                    std::thread::sleep(Duration::from_millis(500));
+                                    continue;
                                 }
                             }
 
@@ -1216,7 +1237,8 @@ fn run_session(
                                         acquired = false,
                                         "releasing D-Bus reservation for disconnected device"
                                     );
-                                    _reservation = None; // Release D-Bus reservation while device is gone
+                                    reservation = None; // Release D-Bus reservation while device is gone
+                                    reservation_pending = reserve_device;
                                 }
                                 control.set_state(DaemonState::WaitingForDevice);
                                 control.set_disconnect_info(Some(target_device.clone()), Some(0));
@@ -1271,8 +1293,8 @@ const DEVICE_WAIT_TICK_DOUBLING_MAX_SECS: u64 = 1024;
 const DEVICE_WAIT_TICK_HALF_HOUR_SECS: u64 = 1800;
 const DEVICE_WAIT_TICK_MAX_SECS: u64 = 3600;
 
-/// Backoff for `device_wait_tick` logs: the gap between ticks is 1s, 2s, 4s, ..., 1024s,
-/// then 1800s, then 3600s (hourly) for as long as the wait lasts.
+/// Backoff for logs of a wait (`device_wait_tick`, a refused reservation): the gap between ticks
+/// is 1s, 2s, 4s, ..., 1024s, then 1800s, then 3600s (hourly) for as long as the wait lasts.
 struct WaitTickBackoff {
     next_log_secs: u64,
     interval_secs: u64,

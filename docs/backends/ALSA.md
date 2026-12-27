@@ -6,6 +6,8 @@ ALSA is audigma's exclusive output (`[output] backend = "alsa"`, `output.device`
 
 To avoid `Device or resource busy` lockouts without permanent desktop configuration changes, audigma acquires the DAC through the standard D-Bus device reservation protocol (`org.freedesktop.ReserveDevice1`), enabled by default (`reserve_device = true`). WirePlumber releases the device while audigma holds it and restores normal desktop routing when audigma stops, pauses or loses the device. For headless setups without a desktop sound server, set `reserve_device = false`.
 
+audigma reserves with the protocol's highest priority (`INT32_MAX`): it asks the current owner to release the device, and while it holds the reservation it refuses every release request and its name cannot be replaced. If the owner refuses (e.g. another audigma instance on the same DAC), audigma does not open the device and asks again every 500 ms. Without a reachable session bus it opens the device unreserved.
+
 ## 2. Device Loss & Arrival
 
 - **Loss** is detected by the output write path: a write returning `ENODEV`, `EBADFD` or `EIO` moves the daemon to `WaitingForDevice` at once.
