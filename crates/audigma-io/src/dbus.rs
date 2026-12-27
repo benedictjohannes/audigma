@@ -132,10 +132,13 @@ impl DeviceReservation {
             release_requested: release_requested.clone(),
         };
 
+        // The interface must keep answering after this returns: zbus's default runtime hands a
+        // live connection to a helper thread. Its `tokio` feature would not (it serves only while
+        // a thread is inside `block_on`), so no crate in the build may enable it.
         let conn = zbus::block_on(async {
-            Builder::session()?
-                .name(well_known_name.as_str())?
-                .serve_at(object_path.as_str(), iface)?
+            Builder::session()
+                .name(well_known_name.as_str())
+                .serve_at(object_path.as_str(), iface)
                 .build()
                 .await
         })?;

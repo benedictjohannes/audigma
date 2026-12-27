@@ -3,12 +3,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use audigma_engine::{DaemonControlHandle, DaemonState};
 use audigma_settings::SystrayMode;
 use ksni::Orientation;
 use ksni::blocking::{Handle, TrayMethods};
-use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
+use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, Submenu};
 
 use super::model::{
     ConvolutionMenu, CrossfeedMenu, EqMenu, LoudnessMenu, MenuEntry, ScrollAccumulator, TrayAction,
@@ -71,7 +72,7 @@ impl ksni::Tray for DaemonTray {
         }
     }
 
-    fn scroll(&mut self, delta: i32, orientation: Orientation) {
+    fn scroll(&mut self, delta: i32, orientation: Orientation, _xdg_token: Option<String>) {
         if orientation != Orientation::Vertical {
             return;
         }
@@ -82,14 +83,14 @@ impl ksni::Tray for DaemonTray {
     }
 
     /// Middle-click: toggle mute.
-    fn secondary_activate(&mut self, _x: i32, _y: i32) {
+    fn secondary_activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
         let t = self.control.get_telemetry();
         if t.state != DaemonState::Stopped {
             self.control.set_muted(!t.is_muted);
         }
     }
 
-    fn watcher_online(&self) {
+    fn tray_available(&self) {
         self.host_available.store(true, Ordering::Relaxed);
         tracing::info!(
             target: "audigma::daemon",
@@ -98,7 +99,7 @@ impl ksni::Tray for DaemonTray {
         );
     }
 
-    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+    fn tray_unavailable(&self, reason: ksni::Error) -> bool {
         self.host_available.store(false, Ordering::Relaxed);
         tracing::info!(
             target: "audigma::daemon",
@@ -161,7 +162,7 @@ fn menu_items(entries: Vec<MenuEntry>) -> Vec<MenuItem<DaemonTray>> {
             } => StandardItem {
                 label: menu_label(&label),
                 enabled,
-                activate: Box::new(move |tray: &mut DaemonTray| {
+                activate: Box::new(move |tray: &mut DaemonTray, _xdg_token| {
                     spawn_action(tray, action.clone());
                 }),
                 ..Default::default()
@@ -171,7 +172,7 @@ fn menu_items(entries: Vec<MenuEntry>) -> Vec<MenuItem<DaemonTray>> {
                 label,
                 entries,
                 enabled,
-            } => SubMenu {
+            } => Submenu {
                 label: menu_label(&label),
                 enabled,
                 submenu: menu_items(entries),
@@ -195,7 +196,7 @@ fn menu_items(entries: Vec<MenuEntry>) -> Vec<MenuItem<DaemonTray>> {
                     options.into_iter().map(|option| option.action).collect();
                 RadioGroup {
                     selected,
-                    select: Box::new(move |tray: &mut DaemonTray, index: usize| {
+                    select: Box::new(move |tray: &mut DaemonTray, index: usize, _xdg_token| {
                         let Some(action) = actions.get(index) else {
                             return;
                         };
@@ -262,6 +263,8 @@ impl LinuxTray {
         // `required` fails on a missing watcher or host.
         let handle = tray
             .assume_sni_available(mode == SystrayMode::Auto)
+            // No callback uses the activation token, so do not delay them waiting for it.
+            .xdg_token_timeout(Duration::ZERO)
             .spawn()
             .map_err(|e| format!("cannot register the tray icon: {e}"))?;
 
@@ -302,7 +305,7 @@ fn refresh_loop(
     instance: String,
 ) {
     let mut last: Option<TrayModel> = None;
-    while !stop.load(Ordering::Relaxed) && !handle.is_closed() {
+    while !stop.load(Ordering::Relaxed) && !handle.is_stopped() {
         let model = TrayModel::from_telemetry(&instance, &control.get_telemetry());
         if last.as_ref() != Some(&model) {
             let m = model.clone();
