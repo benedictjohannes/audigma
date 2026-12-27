@@ -628,7 +628,10 @@ fn probe_alsa_devices_native() -> Result<AlsaProbeReport, String> {
 
         let mut devices = Vec::new();
 
-        for dev_idx in alsa::ctl::DeviceIter::new(&ctl) {
+        // An error (the card was unplugged) ends the list; the devices found so far are reported.
+        let dev_indices = alsa::ctl::PcmDeviceIter::new(&ctl)
+            .map_while(|dev| dev.ok().and_then(|idx| i32::try_from(idx).ok()));
+        for dev_idx in dev_indices {
             let dev_path = format!("hw:CARD={card_id},DEV={dev_idx}");
             let fallback_path = format!("hw:{card_idx},{dev_idx}");
 
